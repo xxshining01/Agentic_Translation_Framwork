@@ -38,17 +38,31 @@ INQUIRY_PATTERNS = [
     r'เห็น.*ไหม', r'ไปไหน', r'ตามหา', r'อยู่ไหน', r'เจอ.*บ้าง'
 ]
 
-def build_dynamic_entity_map(workspace_root=WORKSPACE_ROOT):
+def build_dynamic_entity_map(workspace_root=WORKSPACE_ROOT, tlas_dir=None):
     """
     Universally discovers entities and all their lexical markers from disk:
-    1. data/tlas/tlas_glossary.json (Characters section)
-    2. data/tlas/profiles/*.json (profile aliases, display_names, relationships)
-    3. data/tlas/global_pronoun_matrix.json (specific pairwise target references)
+    1. output_tlas_dir/tlas_glossary.json (or data/tlas/tlas_glossary.json)
+    2. output_tlas_dir/profiles/*.json (or data/tlas/profiles/*.json)
+    3. output_tlas_dir/global_pronoun_matrix.json
     """
     entity_map = {}
+
+    if not tlas_dir:
+        manifest_path = os.path.join(workspace_root, "data", "project_manifest.json")
+        if os.path.exists(manifest_path):
+            try:
+                with open(manifest_path, "r", encoding="utf-8") as mf:
+                    tlas_dir = json.load(mf).get("output_tlas_dir")
+            except Exception:
+                pass
+    if not tlas_dir:
+        tlas_dir = os.path.join(workspace_root, "data", "tlas")
     
     # 1. Master Glossary
-    glossary_path = os.path.join(workspace_root, "data", "tlas", "tlas_glossary.json")
+    glossary_path = os.path.join(tlas_dir, "tlas_glossary.json")
+    if not os.path.exists(glossary_path):
+        glossary_path = os.path.join(workspace_root, "data", "tlas", "tlas_glossary.json")
+
     if os.path.exists(glossary_path):
         try:
             with open(glossary_path, "r", encoding="utf-8") as f:
@@ -69,7 +83,10 @@ def build_dynamic_entity_map(workspace_root=WORKSPACE_ROOT):
             print(f"[!] Warning reading glossary for entity map: {e}")
 
     # 2. Character Profiles
-    profiles_dir = os.path.join(workspace_root, "data", "tlas", "profiles")
+    profiles_dir = os.path.join(tlas_dir, "profiles")
+    if not os.path.exists(profiles_dir):
+        profiles_dir = os.path.join(workspace_root, "data", "tlas", "profiles")
+
     if os.path.exists(profiles_dir):
         for pf in glob.glob(os.path.join(profiles_dir, "*.json")):
             try:

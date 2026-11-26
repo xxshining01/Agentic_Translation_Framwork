@@ -40,154 +40,16 @@ elif sys.stdout and hasattr(sys.stdout, "buffer"):
         pass
 
 
-class RecursiveJsonUnpacker:
-    """โมดูลแกะข้อมูล JSON ที่ซ้อนทับกันหลายชั้นใน parameters ของ plugins.js"""
-    @classmethod
-    def is_json_string(cls, val: Any) -> bool:
-        if not isinstance(val, str):
-            return False
-        stripped = val.strip()
-        return (stripped.startswith("{") and stripped.endswith("}")) or (stripped.startswith("[") and stripped.endswith("]"))
+ROOT_DIR = os.path.abspath(os.path.dirname(__file__))
+if ROOT_DIR not in sys.path:
+    sys.path.insert(0, ROOT_DIR)
 
-    @classmethod
-    def unpack(cls, data: Any, current_path: List[Union[str, int]]) -> List[Tuple[List[Union[str, int]], str]]:
-        results: List[Tuple[List[Union[str, int]], str]] = []
-
-        if isinstance(data, dict):
-            for k, v in data.items():
-                new_path = current_path + [k]
-                if cls.is_json_string(v):
-                    try:
-                        parsed = json.loads(v)
-                        results.extend(cls.unpack(parsed, new_path))
-                        continue
-                    except Exception:
-                        pass
-                results.extend(cls.unpack(v, new_path))
-        elif isinstance(data, list):
-            for idx, item in enumerate(data):
-                new_path = current_path + [idx]
-                if cls.is_json_string(item):
-                    try:
-                        parsed = json.loads(item)
-                        results.extend(cls.unpack(parsed, new_path))
-                        continue
-                    except Exception:
-                        pass
-                results.extend(cls.unpack(item, new_path))
-        elif isinstance(data, str):
-            if data.strip():
-                results.append((current_path, data))
-
-        return results
-
-
-class SemanticParameterClassifier:
-    """โมดูลคัดกรองความปลอดภัย: สกัดเฉพาะ Human-Readable UI Text ออกจากโค้ดและคอนฟิกเทคนิค"""
-    DISALLOWED_KEY_SUFFIXES: Set[str] = {
-        ":bool", ":css", ":color", ":file", ":img", ":image",
-        ":variable", ":switch", ":id", ":i", ":e"
-    }
-
-    SYSTEM_KEYS_BLACKLIST: Set[str] = {
-        "name", "status", "description", "folder", "filename", "skin",
-        "fontFace", "formula", "renderingMode", "alwaysDash", "key",
-        "right click", "show on new page", "pause until visible",
-        "redZoneFillColor:str", "backColor:css", "mask", "fill", "foreground"
-    }
-
-    JAVASCRIPT_CODE_PATTERNS: List[str] = [
-        r"Graphics\.", r"Window_Base\.", r"\.prototype\.",
-        r"\bfunction\b", r"=>", r"[+\-*/]\s*\d+", r"===|!==|&&|\|\|",
-        r"^#[0-9a-fA-F]{3,8}$", r"^rgba?\(",
-        r"^(?:true|false|auto|left|center|right|on|off|control|shift|alt|tab|enter|escape|space|relative|absolute)$"
-    ]
-
-    ALLOWED_KEY_KEYWORDS: List[str] = [
-        "Text", "Title", "Name", "Command", "Format", "Label", "Message",
-        "Prompt", "Read", "Cancel", "Close", "Word", "Period", "Option",
-        "morningPeriod", "dayPeriod", "eveningPeriod", "nightPeriod", "daysWeek", "months", "seasons",
-        "anotherData", "anotherDataList", "mode", "Menu", "Help", "Vocab"
-    ]
-
-    BLACK_KEY_PATTERNS: List[str] = [
-        "iconname", "icon", "image", "skin", "font", "key", "position",
-        "lunatic mode", "eval", "code", "switch", "variable", "folder", "filename",
-        "キー", "タイプ", "座標"
-    ]
-
-    @classmethod
-    def is_translatable_ui_string(cls, key_path: List[Union[str, int]], value: str) -> Tuple[bool, str]:
-        val_clean = value.strip()
-        if not val_clean:
-            return False, "Empty string"
-
-        path_str = ".".join(str(p) for p in key_path).lower()
-        leaf_key = str(key_path[-1]) if key_path else ""
-        leaf_key_lower = leaf_key.lower()
-
-        # 1. Reject Lunatic Mode และบล็อกโค้ดสคริปต์
-        if "lunatic mode" in path_str or "eval" in path_str:
-            return False, "Lunatic Mode / script block"
-
-        # 2. Reject คอมเมนต์ในโค้ด
-        if val_clean.startswith("//") or val_clean.startswith("/*") or "console.log" in val_clean:
-            return False, "Code comment or console call"
-
-        # 3. Reject ตาม Suffix ที่ระบุชนิดตัวแปรเกม
-        for sfx in cls.DISALLOWED_KEY_SUFFIXES:
-            if leaf_key.endswith(sfx):
-                return False, f"Key suffix '{sfx}' is engine data"
-
-        # 4. Reject ตาม System Blacklist
-        is_whitelisted_name_context = leaf_key == "name" and any(
-            w in path_str for w in ["daysweek", "morningperiod", "dayperiod", "eveningperiod", "nightperiod", "period", "quest", "anotherdata", "anotherdatalist", "another", "menu", "command"]
-        )
-        if leaf_key in cls.SYSTEM_KEYS_BLACKLIST and not is_whitelisted_name_context:
-            return False, f"Key '{leaf_key}' is in system blacklist"
-        for bk in cls.BLACK_KEY_PATTERNS:
-            if bk in leaf_key_lower:
-                return False, f"Key contains blacklisted term '{bk}'"
-
-        # 5. Reject โค้ด JavaScript และสูตรคำนวณ
-        for pat in cls.JAVASCRIPT_CODE_PATTERNS:
-            if re.search(pat, val_clean):
-                return False, f"Matches code pattern '{pat}'"
-        if "this.fittingheight" in val_clean.lower() or "window_base" in val_clean.lower():
-            return False, "JavaScript function call"
-
-        # 6. Reject Format วันเวลา
-        if re.match(r"^[%YMDdhms:, \-_/]+$", val_clean):
-            return False, "Date/time format specification"
-
-        # 7. Reject ตัวเลขหรือสัญลักษณ์ล้วน
-        if re.match(r"^[-+]?\d*\.?\d+$", val_clean):
-            return False, "Numeric value"
-        if re.match(r"^[\s\-_.\*~!?,:;\"'()\[\]{}|\\/]+$", val_clean):
-            return False, "Pure symbols"
-
-        # 8. กรองแท็กควบคุมเพียวๆ เช่น \c[6], \i[160]%1
-        clean_text_only = re.sub(r"\\[a-zA-Z]+(?:\[\d+\])?", "", val_clean)
-        clean_text_only = re.sub(r"%\d+", "", clean_text_only)
-        clean_text_only = re.sub(r"[\s\-_.\*~!?,:;\"'()\[\]{}|\\/]+", "", clean_text_only).strip()
-
-        if not clean_text_only:
-            return False, "Only control tags/format without human language"
-
-        # 9. ต้องมีอักขระภาษาธรรมชาติอย่างน้อย 1 ตัว
-        if not re.search(r"[a-zA-Z\u0E00-\u0E7F\u3040-\u309F\u30A0-\u30FF\u4E00-\u9FFF]", clean_text_only):
-            return False, "No natural language letters"
-
-        # 10. ตรวจสอบ Whitelist Keywords ใน Path หรือ Key หรือรูปแบบข้อความ RPG Maker
-        has_whitelist = any(kw.lower() in leaf_key_lower or kw.lower() in path_str for kw in cls.ALLOWED_KEY_KEYWORDS)
-        has_rpgm_text_marker = bool(re.search(r"(?:\\[iIcC]\[\d+\]|%\d+|Quests|Objective|Reward|Description|Subtext)", val_clean))
-        # ถ้ามีอักษร CJK ญี่ปุ่นชัดเจน ให้ยอมรับทันที
-        has_cjk = bool(re.search(r"[\u3040-\u309F\u30A0-\u30FF\u4E00-\u9FFF]", val_clean))
-
-        if has_whitelist or has_rpgm_text_marker or has_cjk:
-            return True, "Valid UI text"
-
-        return False, "Unmatched general string"
+from src.atf.tools.extract_plugin_texts import (
+    PluginASTParser,
+    RecursiveJsonUnpacker,
+    SemanticParameterClassifier,
+    ATFPluginCSVBridge,
+)
 
 
 class CodeScriptScanner:
@@ -324,18 +186,6 @@ def find_js_directory(game_dir: str) -> Optional[Tuple[str, str, List[str]]]:
     return chosen_js_dir, plugins_js_path, plugin_files
 
 
-def format_path_string(path: List[Union[str, int]]) -> str:
-    tokens = []
-    for p in path:
-        if isinstance(p, int):
-            tokens.append(f"[{p}]")
-        elif " " in str(p) or "-" in str(p):
-            tokens.append(f"['{p}']")
-        else:
-            tokens.append(f".{p}" if tokens else str(p))
-    return "".join(tokens)
-
-
 def extract_all_plugins(game_dir: str, output_csv: str) -> bool:
     """แกนหลักในการสกัดข้อความ UI จากทุกไฟล์ใน /js ออกสู่ไฟล์ CSV"""
     detection = find_js_directory(game_dir)
@@ -351,7 +201,7 @@ def extract_all_plugins(game_dir: str, output_csv: str) -> bool:
     print("=" * 75)
 
     entries: List[Dict[str, Any]] = []
-    seen_unique: Set[Tuple[str, str]] = set()  # (original, speaker)
+    seen_code_unique: Set[Tuple[str, str]] = set()  # (original, speaker) สำหรับ code literals
 
     # -------------------------------------------------------------
     # ส่วนที่ 1: สกัดจาก www/js/plugins.js (Configured Parameters)
@@ -360,37 +210,28 @@ def extract_all_plugins(game_dir: str, output_csv: str) -> bool:
     if plugins_js and os.path.exists(plugins_js):
         print("\n⏳ [1/2] กำลังสกัดค่าพารามิเตอร์จาก plugins.js...")
         try:
-            with open(plugins_js, "r", encoding="utf-8", errors="ignore") as f:
-                content = f.read()
+            plugins_data = PluginASTParser.parse_plugins_file(plugins_js)
+            for p_idx, plugin in enumerate(plugins_data):
+                p_name = plugin.get("name", f"Plugin_{p_idx}")
+                params = plugin.get("parameters", {})
+                if not params or not isinstance(params, dict):
+                    continue
 
-            match = re.search(r"var\s+\$plugins\s*=\s*(\[[\s\S]*\])\s*;?", content)
-            if match:
-                raw_json = match.group(1)
-                plugins_data = json.loads(raw_json)
-
-                for plugin in plugins_data:
-                    p_name = plugin.get("name", "UnknownPlugin")
-                    p_status = plugin.get("status", False)
-                    params = plugin.get("parameters", {})
-
-                    unpacked = RecursiveJsonUnpacker.unpack(params, [])
-                    for key_path, raw_value in unpacked:
-                        is_ui, reason = SemanticParameterClassifier.is_translatable_ui_string(key_path, raw_value)
-                        if is_ui:
-                            dedupe_key = (raw_value.strip(), p_name)
-                            if dedupe_key not in seen_unique:
-                                seen_unique.add(dedupe_key)
-                                path_repr = format_path_string(key_path)
-                                entries.append({
-                                    "original": raw_value,
-                                    "initial": "",
-                                    "filename": "plugins.js",
-                                    "note": f"{p_name}.parameters{path_repr}",
-                                    "role": "UI/Plugin",
-                                    "speaker": p_name,
-                                    "displayable": "Yes"
-                                })
-                                plugins_js_count += 1
+                unpacked = RecursiveJsonUnpacker.unpack(params, [p_name, "parameters"])
+                for key_path, raw_value in unpacked:
+                    is_ui, reason = SemanticParameterClassifier.is_translatable_ui_string(key_path, raw_value)
+                    if is_ui:
+                        note_path = ATFPluginCSVBridge.format_path_string(key_path)
+                        entries.append({
+                            "original": raw_value,
+                            "initial": "",
+                            "filename": "plugins.js",
+                            "note": note_path,
+                            "role": "UI/Plugin",
+                            "speaker": p_name,
+                            "displayable": "Yes"
+                        })
+                        plugins_js_count += 1
             print(f"   ✔ สกัดข้อความ UI จาก plugins.js ได้: {plugins_js_count} รายการ")
         except Exception as e:
             print(f"   ⚠️ ไม่สามารถอ่าน plugins.js ได้อย่างสมบูรณ์: {e}")
@@ -407,8 +248,8 @@ def extract_all_plugins(game_dir: str, output_csv: str) -> bool:
         extracted_strings = CodeScriptScanner.extract_strings_from_js(p_file)
         for line_no, str_val, code_snippet in extracted_strings:
             dedupe_key = (str_val.strip(), p_name)
-            if dedupe_key not in seen_unique:
-                seen_unique.add(dedupe_key)
+            if dedupe_key not in seen_code_unique:
+                seen_code_unique.add(dedupe_key)
                 entries.append({
                     "original": str_val,
                     "initial": "",

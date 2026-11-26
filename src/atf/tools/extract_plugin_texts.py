@@ -131,15 +131,33 @@ class SemanticParameterClassifier:
     ALLOWED_KEY_KEYWORDS: List[str] = [
         "Text", "Title", "Name", "Command", "Format", "Label", "Message",
         "Prompt", "Read", "Cancel", "Close", "Word", "Period", "Option",
+        "Description", "Objectives", "Rewards", "Subtext", "Difficulty",
+        "Menu", "Help", "Vocab",
         "morningPeriod", "dayPeriod", "eveningPeriod", "nightPeriod", "daysWeek", "months", "seasons",
         "anotherData", "anotherDataList", "mode"
     ]
+
+    QUEST_CONTEXT_KEYS: Set[str] = {"type", "from", "location"}
 
     BLACK_KEY_PATTERNS: List[str] = [
         "iconname", "icon", "image", "skin", "font", "key", "position",
         "lunatic mode", "eval", "code", "switch", "variable", "folder", "filename",
         "キー", "タイプ", "座標"
     ]
+
+    @classmethod
+    def is_json_note_string(cls, val_clean: str) -> bool:
+        """
+        ตรวจจับโครงสร้าง @type note / @type note[] ของ RPG Maker MV/MZ
+        ซึ่งเก็บเป็น JSON-encoded string ครอบด้วย "..." และมีข้อความที่ไม่ว่างอยู่ภายใน
+        """
+        if not (val_clean.startswith('"') and val_clean.endswith('"') and len(val_clean) >= 2):
+            return False
+        try:
+            parsed = json.loads(val_clean)
+            return isinstance(parsed, str) and bool(parsed.strip())
+        except Exception:
+            return False
 
     @classmethod
     def is_translatable_ui_string(cls, key_path: List[Union[str, int]], value: str) -> Tuple[bool, str]:
@@ -204,11 +222,16 @@ class SemanticParameterClassifier:
         if not re.search(r"[a-zA-Z\u0E00-\u0E7F\u3040-\u309F\u30A0-\u30FF\u4E00-\u9FFF]", clean_text_only):
             return False, "No natural language letters"
 
-        # 10. ตรวจสอบ Whitelist Keywords ใน Path หรือ Key หรือรูปแบบข้อความ RPG Maker
-        has_whitelist = any(kw.lower() in leaf_key_lower or kw.lower() in path_str for kw in cls.ALLOWED_KEY_KEYWORDS)
-        has_rpgm_text_marker = bool(re.search(r"(?:\\[iIcC]\[\d+\]|%\d+|Quests|Objective|Reward|Description|Subtext)", val_clean))
+        # 10. ตรวจสอบโครงสร้าง @type note เชิงสากล, Whitelist Keywords หรือรูปแบบข้อความ RPG Maker
+        if cls.is_json_note_string(val_clean):
+            return True, "Valid UI note text (@type note)"
 
-        if has_whitelist or has_rpgm_text_marker:
+        has_whitelist = any(kw.lower() in leaf_key_lower or kw.lower() in path_str for kw in cls.ALLOWED_KEY_KEYWORDS)
+        has_quest_context_key = leaf_key_lower in cls.QUEST_CONTEXT_KEYS and "quest" in path_str
+        has_rpgm_text_marker = bool(re.search(r"(?:\\[iIcC]\[\d+\]|%\d+|Quests|Objective|Reward|Description|Subtext)", val_clean))
+        has_cjk = bool(re.search(r"[\u3040-\u309F\u30A0-\u30FF\u4E00-\u9FFF]", val_clean))
+
+        if has_whitelist or has_quest_context_key or has_rpgm_text_marker or has_cjk:
             return True, "Valid UI text"
 
         return False, "Unmatched general string"

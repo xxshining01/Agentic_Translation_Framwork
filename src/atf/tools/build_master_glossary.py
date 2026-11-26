@@ -18,7 +18,7 @@ import sys
 import json
 import csv
 import re
-from typing import Dict, Any, List
+from typing import Dict, Any, List, Optional
 
 # Ensure UTF-8 output on Windows terminals
 if sys.stdout and hasattr(sys.stdout, "reconfigure"):
@@ -28,6 +28,16 @@ if sys.stdout and hasattr(sys.stdout, "reconfigure"):
         pass
 
 WORKSPACE_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../.."))
+SRC_DIR = os.path.join(WORKSPACE_ROOT, "src")
+if SRC_DIR not in sys.path:
+    sys.path.insert(0, SRC_DIR)
+
+from atf.core.speaker_tag_parser import (
+    detect_speaker_tag_style,
+    load_actor_id_map,
+    parse_speaker_tag,
+    split_speaker_and_action,
+)
 MANIFEST_PATH = os.path.join(WORKSPACE_ROOT, "data", "project_manifest.json")
 TEMPLATE_GLOSSARY_PATH = os.path.join(WORKSPACE_ROOT, "templates", "tlas_glossary.template.json")
 
@@ -105,35 +115,64 @@ def extract_game_entities(data_dir: str) -> Dict[str, List[str]]:
     return entities
 
 
-def extract_csv_speakers(csv_path: str) -> List[str]:
-    """สกัด Distinct Speakers จาก Speaker Tag ใน CSV (ป้องกันการอ่านชนคอลัมน์ Note)"""
+def extract_csv_speakers(
+    csv_path: str,
+    actor_id_map: Optional[Dict[str, str]] = None,
+    known_actors: Optional[List[str]] = None,
+):
+    """
+    สกัด Distinct Speakers, Speaker Action/State Suffixes และ Detected Speaker Tag Styles จาก CSV
+    รองรับทุกรูปแบบ (\\N<...>, \\Nr<...>, 【...】, <Name:>, <Name>, [Name]) แบบ Auto-Detect 100%
+    """
     speakers = set()
+    speaker_actions = set()
+    allowed_styles = []
     if not csv_path or not os.path.exists(csv_path):
-        return list(speakers)
+        return list(speakers), list(speaker_actions), allowed_styles
 
-    tag_regex = re.compile(r'^[【\[]([^】\]\r\n]+)[】\]]|^<([^:>]+):?>')
-    with open(csv_path, "r", encoding="utf-8") as f:
+    with open(csv_path, "r", encoding="utf-8-sig") as f:
         reader = list(csv.reader(f))
         if not reader:
-            return list(speakers)
-        
+            return list(speakers), list(speaker_actions), allowed_styles
+
         header_lower = [c.strip().lower() for c in reader[0]]
         speaker_idx = header_lower.index("speaker") if "speaker" in header_lower else -1
+        detected_set = detect_speaker_tag_style(row[0].strip() for row in reader[1:] if row and row[0].strip())
+        allowed_styles = sorted(list(detected_set))
+        print(f"[*] Auto-Detected Primary Speaker Tag Style(s): {allowed_styles}")
 
+        # Pass 1: เก็บฐานรายชื่อตัวละครที่ชัดเจนก่อน (เพื่อแยกวลี Action Suffix อย่าง "<Name> plays an audio...")
+        base_known = set(known_actors or [])
+        raw_tagged_inners = []
         for row in reader[1:]:
             if not row or not row[0].strip():
                 continue
             text = row[0].strip()
-            m = tag_regex.match(text)
-            if m:
-                spk = m.group(1) or m.group(2)
-                if spk and spk.strip():
-                    speakers.add(spk.strip())
+            has_tag, prefix, spk, _ = parse_speaker_tag(text, actor_id_map, allowed_styles=detected_set)
+            if has_tag:
+                m_inner = re.search(r"<([^>\r\n]+)>|【([^】]+)】|\[([^\]\r\n]+)\]", prefix)
+                inner = next((g for g in (m_inner.groups() if m_inner else ()) if g), "")
+                if inner:
+                    raw_tagged_inners.append(inner)
+                if spk and spk.strip() and not spk.strip().endswith("...") and not spk.strip().endswith("…"):
+                    base_known.add(spk.strip())
             elif speaker_idx != -1 and len(row) > speaker_idx:
                 spk_val = row[speaker_idx].strip()
                 if spk_val and spk_val not in ["None", "Speaker", ""]:
                     speakers.add(spk_val)
-    return sorted(list(speakers))
+                    base_known.add(spk_val)
+
+        # Pass 2: แยกชื่อตัวละครมาตรฐาน + Action Suffix ด้วยฐานชื่อที่สมบูรณ์
+        for inner in raw_tagged_inners:
+            _, canonical, act_suffix = split_speaker_and_action(
+                inner, actor_id_map=actor_id_map, known_characters=base_known
+            )
+            if canonical:
+                speakers.add(canonical)
+            if act_suffix:
+                speaker_actions.add(act_suffix)
+
+    return sorted(list(speakers)), sorted(list(speaker_actions)), allowed_styles
 
 
 def build_master_glossary():
@@ -150,25 +189,40 @@ def build_master_glossary():
     output_glossary = os.path.abspath(output_glossary)
 
     print("=" * 80)
-    print("      ATF UNIVERSAL MASTER GLOSSARY BUILDER (v6.0 - Zero Hardcode)      ")
+    print("      ATF UNIVERSAL MASTER GLOSSARY BUILDER (v6.1 - Zero Hardcode)      ")
     print("=" * 80)
     print(f"[*] Game Data Directory: {data_dir or '(Not specified)'}")
     print(f"[*] Dialogue Source CSV: {csv_path or '(Not specified)'}")
     print(f"[*] Target Glossary Out: {output_glossary}")
 
-    # โหลด Baseline Glossary เดิมที่ผู้ใช้เลือก (ถ้ามี)
+    # โหลด Baseline Glossary และ Glossary ปัจจุบัน (Non-Destructive Merge ไม่ทับคำแปลไทยเดิม!)
     baseline_glossary = {}
     if legacy_glossary_path and os.path.exists(legacy_glossary_path):
         print(f"[*] Loaded User Baseline Glossary: {legacy_glossary_path}")
         baseline_glossary = load_json_safe(legacy_glossary_path) or {}
+    existing_glossary = load_json_safe(output_glossary) or {}
+    if existing_glossary:
+        print(f"[*] Preserving existing translations from: {output_glossary}")
+
+    def _get_existing_entry(section: str, key: str) -> Dict[str, Any]:
+        for src in (existing_glossary, baseline_glossary):
+            sec = src.get(section, {})
+            if isinstance(sec, dict) and key in sec:
+                val = sec[key]
+                return val if isinstance(val, dict) else {"th": str(val)}
+        return {}
 
     # สกัดข้อมูลจริงจากเกม
     game_entities = extract_game_entities(data_dir)
-    csv_speakers = extract_csv_speakers(csv_path)
+    actor_id_map = load_actor_id_map(data_dir)
+    csv_speakers, speaker_actions, detected_styles = extract_csv_speakers(
+        csv_path, actor_id_map=actor_id_map, known_actors=game_entities["actors"]
+    )
 
     # รวมรายชื่อตัวละคร (Actors.json + CSV Speakers)
     all_characters = sorted(list(set(game_entities["actors"] + csv_speakers)))
     print(f"[✔] Extracted {len(all_characters)} Characters ({len(game_entities['actors'])} from Actors.json, {len(csv_speakers)} from Dialogue tags)")
+    print(f"[✔] Extracted {len(speaker_actions)} Speaker Action/State Suffixes")
     print(f"[✔] Extracted {len(game_entities['items'])} Items/Equipment")
     print(f"[✔] Extracted {len(game_entities['places'])} Places/Maps")
     print(f"[✔] Extracted {len(game_entities['skills'])} Skills")
@@ -177,14 +231,17 @@ def build_master_glossary():
     # ประกอบ Master Glossary
     glossary = {
         "_metadata": {
-            "version": "6.0",
+            "version": "6.1",
             "description": "ATF Game Master Glossary (Zero Hardcode Evidence-Based)",
+            "detected_speaker_styles": detected_styles,
             "total_characters": len(all_characters),
+            "total_speaker_actions": len(speaker_actions),
             "total_items": len(game_entities["items"]),
             "total_places": len(game_entities["places"]),
             "total_skills": len(game_entities["skills"])
         },
         "Characters": {},
+        "Speaker_Actions": {},
         "Items": {},
         "Places": {},
         "Skills": {},
@@ -192,58 +249,55 @@ def build_master_glossary():
     }
 
     # 1. Characters Section
-    base_chars = baseline_glossary.get("Characters", {})
     for char in all_characters:
-        th_val = ""
-        gender_val = "UNKNOWN"
-        role_val = "Dialogue Speaker"
-        
-        # ดึงจาก baseline ถ้ามี
-        if char in base_chars:
-            th_val = base_chars[char].get("th", "") if isinstance(base_chars[char], dict) else str(base_chars[char])
-            gender_val = base_chars[char].get("gender", "UNKNOWN") if isinstance(base_chars[char], dict) else "UNKNOWN"
-            role_val = base_chars[char].get("role", "Baseline") if isinstance(base_chars[char], dict) else "Baseline"
-        
-        glossary["Characters"][char] = {
-            "th": th_val,
-            "gender": gender_val,
-            "role": role_val,
+        prev = _get_existing_entry("Characters", char)
+        entry = {
+            "th": prev.get("th", ""),
+            "gender": prev.get("gender", "UNKNOWN"),
+            "role": prev.get("role", "Dialogue Speaker"),
             "source": "Actors.json" if char in game_entities["actors"] else "Dialogue Tag"
+        }
+        if prev.get("aliases"):
+            entry["aliases"] = prev["aliases"]
+        glossary["Characters"][char] = entry
+
+    # 1.5 Speaker_Actions Section (บริบท/กริยาต่อท้ายในกล่องชื่อ เช่น Thinking..., Reading..., plays an audio...)
+    for act in speaker_actions:
+        prev = _get_existing_entry("Speaker_Actions", act)
+        glossary["Speaker_Actions"][act] = {
+            "th": prev.get("th", ""),
+            "category": "Speaker Action / State Suffix"
         }
 
     # 2. Items Section
-    base_items = baseline_glossary.get("Items", {})
     for item in sorted(list(set(game_entities["items"]))):
-        th_val = base_items.get(item, {}).get("th", "") if isinstance(base_items.get(item), dict) else ""
+        prev = _get_existing_entry("Items", item)
         glossary["Items"][item] = {
-            "th": th_val,
+            "th": prev.get("th", ""),
             "category": "Item / Equipment"
         }
 
     # 3. Places Section
-    base_places = baseline_glossary.get("Places", {})
     for place in sorted(list(set(game_entities["places"]))):
-        th_val = base_places.get(place, {}).get("th", "") if isinstance(base_places.get(place), dict) else ""
+        prev = _get_existing_entry("Places", place)
         glossary["Places"][place] = {
-            "th": th_val,
+            "th": prev.get("th", ""),
             "category": "Map / Location"
         }
 
     # 4. Skills Section
-    base_skills = baseline_glossary.get("Skills", {})
     for sk in sorted(list(set(game_entities["skills"]))):
-        th_val = base_skills.get(sk, {}).get("th", "") if isinstance(base_skills.get(sk), dict) else ""
+        prev = _get_existing_entry("Skills", sk)
         glossary["Skills"][sk] = {
-            "th": th_val,
+            "th": prev.get("th", ""),
             "category": "Skill"
         }
 
     # 5. System UI Section
-    base_sys = baseline_glossary.get("System_UI", {})
     for term in sorted(list(set(game_entities["system"]))):
-        th_val = base_sys.get(term, {}).get("th", "") if isinstance(base_sys.get(term), dict) else ""
+        prev = _get_existing_entry("System_UI", term)
         glossary["System_UI"][term] = {
-            "th": th_val,
+            "th": prev.get("th", ""),
             "category": "System UI"
         }
 

@@ -439,11 +439,225 @@
   - ติดตั้งกลไก Periodic New Chat ทุกๆ 8-10 Batch และสั่ง New Chat ทันทีเมื่อเกิด Error ก่อนเริ่ม Retry
   - ติดตั้งระบบ State Persistence 100%: บันทึก `profile_analysis_checkpoint.json` และ `profile_analysis_log.jsonl` ทันทีทุก Batch พร้อมเขียนและอัปเดตไฟล์ Profile ลงดิสก์แบบ Real-time (Resume งานได้ทันที ไม่เสียโทเคนฟรี)
   - ผสานรวมข้อมูลตัวละครหลายฉาก (Multi-Scene Consolidation)
-- [x] **Task 28.9: Pure Universal Paradigm & Total Hardcode Eradication (v6.4)**
-  - บรรจุ `[RULE_PRE_DELIVERY_COMPLIANCE_AUDIT]` ลงใน `workspace-rules.md` และ `AGENTS.md`: บังคับตรวจซ้ำและรายงาน Rule Compliance ในทุกการตอบ
-  - กวาดล้าง Hardcode Dictionaries (`CANONICAL_ID_MAP`, `GROUND_TRUTH_IDENTITY`) ออกจาก `analyze_character_profiles.py` 100%
-  - พัฒนา Universal Character ID Generator (`generate_universal_character_id`): ใช้ SHA-256 Slug ไดนามิก รองรับทุกภาษาและทุกเอนจิน
-  - ขับเคลื่อน Demographics และ Pronouns จาก In-Scene LLM Linguistic Evidence ร่วมกับ `tlas_glossary.json` บนดิสก์ ไร้การเช็คชื่อตัวละครใดๆ ในโค้ด
+
+---
+
+### Phase 29: Two-Stage Decoupled Engine Architecture (Scene-Bounded Triad & Character-Centric Profiling)
+- [x] **Task 29.1: Universal Scene Event Splitting (`extract_scene_packets.py` v2.1)**
+  - ปรับปรุงการสกัด Scene Packets ให้ตัดแบ่งฉากเมื่อพบ Event Boundary (`EVxxx`, `日目`, Event numbers) แยกฉากย่อยใน Map เดียวกันให้เป็นอิสระจากกัน
+  - กักบริเวณตัวละครในแต่ละฉาก (`scene_presence`) ให้กระชับ สอดคล้องกับความเป็นจริงในเกม
+- [x] **Task 29.2: Stage 1 - Scene-Bounded AI Triad Resolver (`resolve_scene_triad_ai.py`)**
+  - พัฒนาเครื่องมือวิเคราะห์ Conversational Triad (Speaker, Listener, Third_Person, Role) ประจำฉากผ่าน ChatGPT Web Bridge
+  - Enforce Strict Scene Isolation (ซีนใครซีนมัน): กำหนดให้ Listener และ Third_Person ต้องเลือกจากตัวละครที่อยู่ในฉากนั้นเท่านั้น ป้องกันตัวละครข้ามฉากรั่วไหล 100%
+  - Enforce Contiguous Multi-Batch Context Memory: หากฉากยาวเกินขนาดแบตช์ ส่งบริบทบทสนทนาก่อนหน้าของ *ฉากเดียวกัน* แนบไปด้วย เพื่อรักษาความต่อเนื่องของการสนทนา
+  - ติดตั้ง State Persistence Checkpoint บันทึก `triad_resolution_checkpoint.json` และ log `triad_resolution.jsonl` ทุกแบตช์ รองรับ Resume
+  - ส่งออกผลลัพธ์สู่ `<output_tlas_dir>/triad_resolution_map.json`
+- [x] **Task 29.3: Stage 2 - Character-Centric Profiler (`analyze_character_profiles.py` v6.5)**
+  - เชื่อมต่อข้อมูล Triad Resolution จาก Stage 1 สู่การสกัดคลังบทพูด 3 มิติ (Spoken, Addressed, Mentioned) ของแต่ละตัวละคร Whitelist
+  - พัฒนาระบบ Character-Centric Prompting: ส่งคลังบทพูดของแต่ละตัวละครให้ ChatGPT วิเคราะห์แบบรายบุคคล (1 Turn ต่อ 1 ตัวละคร) ทำให้ AI รับรู้ภาพรวมทั้งเรื่อง 100% ขจัดปัญหาเพศ Unknown
+  - ผสานรวมผลลัพธ์เข้ากับ Master Profiles และขับเคลื่อน Pronoun Engine จาก `taxonomy.json` แบบ Pure Universal
+- [x] **Task 29.4: CLI & Pipeline Integration (`atf.py` & `generate_enriched_localization_csv.py`)**
+  - เพิ่มคำสั่ง `prepare-triad` (Alias: `triad`) ใน `atf.py` และบรรจุลงใน `prepare-all` อัตโนมัติ
+  - ปรับปรุง `generate_enriched_localization_csv.py` (Stage 3g) ให้อ่านและประยุกต์ใช้ผลลัพธ์จาก `triad_resolution_map.json` ลงใน Enriched CSV 10 คอลัมน์โดยตรง
+  - อัปเดตคู่มือแม่บท `docs/USER_MANUAL.md` ให้สะท้อนโครงสร้าง Two-Stage Decoupled Engine
+
+---
+
+### Phase 30: Full-Game AST & Story-Switch Driven Scene Dissection (v3.0)
+- [x] **Task 30.1: Full-Game AST Engine (`src/atf/tools/extract_scene_packets.py` v3.0)**
+  - ค้นพบกฎ Universal Sequential Export ของ Translator++: แถวบทสนทนาใน CSV ทุกไฟล์ของ Map เรียงลำดับ 1:1 ตาม Event ID, Event Page และ Dialogue Box (Code 101/401)
+  - พัฒนากลไกการคำนวณ New Boxes (Non-Deduplicated Boxes): พิสูจน์ทางคณิตศาสตร์ 100% ว่าจำนวน New Boxes ใน AST + Map Display Name ตรงกับจำนวนแถวบทสนทนาใน CSV ของทั้ง 22 Maps อย่างสมบูรณ์แบบ (1,167 แถว = 1,167 แถว, Diff = 0)
+  - สกัดความสัมพันธ์ของ Story Switches (`System.json`), Map Locations (`MapInfos.json`), Event Page Switches และ Sprite Graphics เข้าสู่ทุก Packet
+- [x] **Task 30.2: Clean Story Isolation & Zero Character Leakage**
+  - แยกเหตุการณ์ตัดฉากตาม Event Pages และ Switches เช่น `Map004` (Lobby) แยก `Page 2` (Sato & Yumi arrival - 6 characters) ออกจาก `Page 4` (Teacher & School Kids arrival - 7 characters) อย่างเด็ดขาด 0% Leakage
+  - แยก `Map001` (Inn Exterior) ออกเป็น Day 1 Arrival (`最初の回想`), Day 5 Endo Confrontation (`外に出る`), และ Hide-and-Seek with Kids (`見つかる` & `遠藤 回想入る③`)
+  - แยก `Map003` (Couples Room) ออกตาม Story Switches 6 ช่วงเวลาอย่างแม่นยำ
+  - จำแนกประเภท Packet เป็น `CUTSCENE` (56 Packets), `INSPECTION_AMBIENT` (30 Packets), และ `SYSTEM_DATABASE` (7 Packets) รวม 93 Packets
+- [x] **Task 30.3: Stage 1 Triad Resolver & Stage 2 Profiler Alignment**
+  - ปรับปรุง `resolve_scene_triad_ai.py` ให้ดึงข้อมูล Location, Event Name และ Story Switch มาประกอบเป็น Location Context ช่วยให้ LLM วิเคราะห์ Triad ได้แม่นยำขึ้นสูงสุด
+  - ตรวจสอบผ่าน `--dry-run` ยืนยัน 69 Coherent Dialogue Batches ครอบคลุม 1,137 แถวบทสนทนา และกักบริเวณตัวละครตามความเป็นจริง 100%
+  - บันทึก `rpgm_scenes_v5.json` สู่ดิสก์ปลายทางเรียบร้อย
+
+---
+
+### Phase 31: Context Limit Escape & Userscript New Chat Architecture (v2.8)
+- [x] **Task 31.1: Context Limit Banner Exclusion & True New Chat Element Scoping**
+  - วิเคราะห์รากเหง้าปัญหา "bridge พยายามมุดกลับไปทำงานในห้องแชตเก่า": ใน ChatGPT UI เมื่อหน้าต่างบริบทเต็ม จะมี Floating Banner พร้อมปุ่ม `[ แชตใหม่ ]` ใน `<main>` ซึ่งปุ่มนี้สร้าง Auto-Summary Prompt กวนใจ ไม่ใช่ Clean New Chat
+  - อัลกอริทึม `findGenuineNewChatButton()` ใน `atf_chatgpt_userscript.user.js`: บังคับกฎเหล็กว่าปุ่ม New Chat ต้องอยู่นอก `<main>` เสมอ (ใน `header`, `nav`, `aside`) และต้องไม่อยู่ใน container ประวัติแชต (`[data-testid*="history"]`, virtual list `div.overflow-y-auto`, `ol`, `ul`) ป้องกันการกดโดนแบนเนอร์หรือแชตเก่าที่ชื่อ "แชตใหม่" 100%
+- [x] **Task 31.2: Hard Navigation Decoupled State & Zero-Race Recovery (`sessionStorage`)**
+  - แก้ไขปัญหาเมื่อเกิด Hard Navigation (`window.location.href = 'https://chatgpt.com/'`): สคริปต์หน้าเก่าบันทึก Task ID ลงใน `sessionStorage` แล้วระงับการทำงานทันที ป้องกันไม่ให้ส่งข้อความเข้าไปใน DOM เก่าที่กำลังจะ Unload
+  - ติดตั้ง `handlePendingHardNavigation()` ตอนสคริปต์โหลดหน้าใหม่: รอจนกว่า `#prompt-textarea` ของหน้าใหม่จะโหลดขึ้นมาพร้อมใช้งาน 100% จากนั้นจึงส่งสัญญาณ `new_chat done` กลับไปยัง Python
+- [x] **Task 31.3: Python Proactive Limit Detection & Universal Error New Chat Recovery**
+  - ปรับปรุง `resolve_scene_triad_ai.py` และ `chatgpt_bridge_server.py`: ส่งต่อและอ่าน flag `chat_limit_reached` ทันทีที่ ChatGPT ส่งสัญญาณเตือนบริบทเต็ม เพื่อสั่ง New Chat ล่วงหน้าก่อนแบตช์ถัดไป
+  - ถอดตรรกะเดิมที่ดักเฉพาะข้อความ error string ออก: เมื่อเกิด API Error (เช่น HTTP 500 หรือ Timeout) ระบบจะสั่ง Emergency New Chat เสมอเพื่อรีเซ็ตห้องแชตที่ค้าง ป้องกันการ Retry ซ้ำ 5 ครั้งในห้องเดิมที่ถูกล็อก
+- [x] **Task 31.4: Triad Resolution Checkpoint Integrity Audit**
+  - ยืนยันสถานะความคืบหน้าบนดิสก์: สำเร็จแล้ว 46/69 Batches (681 แถวบทสนทนา) ปลอดภัย 100% ใน `triad_resolution_checkpoint.json`
+  - พร้อมรันต่อในแบตช์ที่ 47 ทันทีโดยไม่ต้องเริ่มใหม่
+
+---
+
+### Phase 32: Scoped Latest-Turn JSON Extraction & Thinking-Mode Resilience (v3.0)
+- [x] **Task 32.1: Strictly Scoped Latest Assistant Turn Extraction (`getLatestAssistantResponse()`)**
+  - วิเคราะห์รากเหง้าปัญหา "ChatGPT ส่งคำตอบกลับมาแล้วแต่ระบบดึงมาไม่ได้และค้างจนเกิด API Call Error":
+    1. *Global `<pre><code>` Search Priority Bug:* ใน v2.9 การค้นหา `mainScope.querySelectorAll('pre code, pre')` ทั่วทั้งหน้าก่อน `.markdown` ทำให้เมื่อ Turn ก่อนหน้าเป็น Code Block แต่ Turn ปัจจุบันส่ง JSON แบบ Plain Markdown (ไม่มี `<pre><code>`) สคริปต์จะดึง Code Block ของ Turn เก่ากลับมาเสมอ ทำให้ `currentText === initialResponse` ตลอดกาลจนครบเวลา Timeout
+    2. *Thinking Mode (`💡 คิด`) DOM & Timeout Collision:* เมื่อโหมด `คิด` ทำงาน ใน Assistant Turn จะมีบล็อกความคิดแบบพับเก็บ (`.markdown`) อยู่ด้านบนสุดของ Turn และใช้เวลาคิดนานเกิน 40 วินาที
+    3. *Baseline Drift on Inline New Chat:* การเก็บค่า `initialTurns` และ `initialResponse` ก่อนเรียก `setPromptAndSend()` ทำให้เมื่อเกิดการสลับเข้าห้องแชตใหม่ระหว่างเตรียมส่ง ค่า `initialTurns` ยังเป็นค่าสูงของห้องเก่า ส่งผลให้เงื่อนไข `currentTurns > initialTurns` ไม่เป็นจริง
+  - พัฒนา `getAssistantTurnContainers()` และ `extractResponseFromTurnContainer()` ใน `atf_chatgpt_userscript.user.js` (v3.0): จำกัดขอบเขตการสกัดคำตอบไว้เฉพาะใน Assistant Turn ตัวล่าสุดเท่านั้น และไล่ตรวจจากบล็อกล่างสุดขึ้นบนเพื่อข้ามบล็อก Thinking เสมอ
+- [x] **Task 32.2: Deterministic JSON Array Validation & Thinking Mode 180s Window**
+  - เพิ่ม `extractJsonPayloadIfPresent()` และ `isCompleteValidJsonArray()`: สกัดเฉพาะบล็อก `[ { ... } ]` ที่สมบูรณ์และตรวจสอบผ่าน `JSON.parse()` ทันทีที่ข้อความนิ่งสนิท (รองรับทั้ง Code Block และ Plain Paragraph ที่มี Markdown escapes `&#x20;` หรือ `\`)
+  - ขยายเพดานเวลารอโหมด `💡 คิด` จาก 40 วินาที เป็น 180 วินาที พร้อมอัปเดตสถานะสดบน Widget (`ChatGPT Thinking / Generating...` และ `Receiving response (... chars)...`) และเพิ่มข้อความแจ้งสถานะการส่งพร็อมพ์ใน Terminal ของ `resolve_scene_triad_ai.py`
+- [x] **Task 32.3: Batch 52 (`Map013_Event02_Page01`) Salvage & Checkpoint Persistence**
+  - บันทึกผลลัพธ์การวิเคราะห์ Triad ของ Batch 52 (`Map013_Event02_Page01`, `csv_row` 915..931 จำนวน 17 แถว) ที่ ChatGPT สร้างเสร็จแล้วลงใน `triad_resolution_checkpoint.json` และ `triad_resolution.jsonl`
+  - ยืนยันสถานะความคืบหน้าปัจจุบันบนดิสก์: **52/69 Batches (789 แถวบทสนทนา)** เหลือเพียง 17 Batches สุดท้าย (`53..69`)
+- [x] **Task 32.4: CodeMirror Virtualization Recovery, Background-Tab Unthrottled Timers & Raw JSON Output (v3.1)**
+  - วิเคราะห์รากเหง้าจากภาพหน้าจอ (`media_1794402115997_d0d61b65.png`):
+    1. การสั่งให้โมเดลตอบในบล็อก ```` ```json ```` ทำให้ ChatGPT เรนเดอร์กล่อง `</> JSON` (CodeMirror Widget) ซึ่งทำ UI Virtualization ซ่อนบรรทัดบนสุด (รวมถึงวงเล็บเปิด `[`) เมื่อกล่องเลื่อนลงล่างสุด และไม่ใช้แท็ก `<pre><code>`
+    2. ในโหมด `💡 คิด` + `</> JSON` ภายใน `<article>` เดียวกันจะมีหลาย `[data-message-author-role="assistant"]` และการ `return ""` ทันทีเมื่อ node สุดท้ายว่างทำให้ข้าม `<main>` fallback
+    3. ลูป `for (let i = 0; i < 40; i++)` ที่ใช้ `setTimeout` ถูก Chrome บีบความเร็ว (Background Tab Throttling 1 รอบ = 1 วินาที) ทำให้ค้างนาน 35-40 วินาทีเมื่อแท็บอยู่เบื้องหลัง และสถานะ Widget ค้างที่ `"ChatGPT Thinking / Generating..."` นาน 180 วินาทีหลังโมเดลหยุดตอบ
+  - อัปเกรด `atf_chatgpt_userscript.user.js` เป็น **v3.1**: ยึดระดับ `<article>` เป็น Turn Container, รองรับ `.cm-content` และการกู้คืน JSON Objects กรณี CodeMirror ตัดหัวตาราง, เปลี่ยนลูปรอทั้งหมดเป็นเวลาจริง (`Date.now()` Wall-Clock Time), แยกเวลารอหลังหยุดพิมพ์ (`20s`) ออกจากเวลาคิด (`240s`), และบันทึก `currentTask` ทั้งก้อนลง `sessionStorage` เพื่อทำงานต่อทันทีหลังรีโหลดหน้าใหม่
+  - ปรับปรุง `resolve_scene_triad_ai.py`: สั่งให้ ChatGPT ตอบเป็น Raw JSON Array โดยไม่ใส่ ```` ```json ```` ป้องกันการสร้างกล่อง CodeMirror, ปรับรอบการรีเซ็ต New Chat เป็นทุกๆ **3 Batches** (รวม Batch แรกของการรัน), และเพิ่ม AI Mini-Batch Auto-Repair สำหรับแถวที่ตกหล่น
+  - ยืนยันสถานะความคืบหน้าปัจจุบันบนดิสก์: **69/69 Batches (1,137 แถวบทสนทนา)** สำเร็จครบ 100%!
+- [x] **Task 32.6: Stage 3e Matrix Synchronization & Pure Universal Pipeline Verification**
+  - ตรวจสอบความถูกต้องของ `global_pronoun_matrix.json` (v5.0):
+    - Specific Pairwise Rules : 43 กฎ (ครอบคลุมคู่สนทนาจริงทุกคู่ 100%)
+    - Demographic Matching Rules : 31 กฎ (สำหรับตัวประกอบ Ambient Passthrough)
+  - ยืนยันผลลัพธ์ Pure Universal Pronouns:
+    - อาจารย์ ➔ เด็ก: `ผม -> เธอ | 3rd: เขา | end: นะ (L2)` อบอุ่น สุภาพ เป็นธรรมชาติ
+    - เด็ก ➔ อาจารย์: `ผม -> ท่าน | 3rd: ท่าน | end: ครับ (L4)` สุภาพ ให้เกียรติผู้ใหญ่
+    - เด็ก ➔ เด็ก: `ข้า -> นาย | 3rd: มัน | end: วะ (L1)` ภาษาเด็กผู้ชายเล่นซน
+    - เอ็นโด ➔ ริน: `ข้า -> แก | 3rd: มัน | end: วะ (L1)` โทนนักเลงตรงบทบาท ปราศจาก Default Polite Male Bias
+  - อัปเดต `analyze_character_profiles.py` ให้ตรวจจับ Checkpoint สมบูรณ์และ Re-synthesize โปรไฟล์ทันทีโดยไม่ต้องรอเปิด Bridge ซ้ำ
+- [x] **Task 32.7: Contextual SFX & Curated Custom Dictionary Curation (Stage 3f)**
+  - เพิ่ม Onomatopoeia สากลเข้าสู่ `templates/sfx_glossary.template.json`:
+    - `スンスン` (Sniffing: "ฟุดฟิด... / ฟุดฟิด")
+    - `ゴクン` (Swallowing: "อึก... / อึ้ก... / เอื๊อก...")
+    - `ぺろぺろ` / `ペロペロ` (Licking: "แผล่บ... / แพล่บ... / จ๊วบ...")
+  - สังเคราะห์และบันทึกคลังคำศัพท์เฉพาะทางและศัพท์ผู้ใหญ่ (Adult Lexicon, Anatomy, Acts, Climax Expressions) สู่ `templates/dic_glossary.template.json` และ `data/tlas/dic_glossary.json` ครบ 492 บรรทัด (33 คำหลักพร้อม Contextual Disambiguation & Prohibited Mappings)
+  - ปรับปรุง `src/atf/tools/extract_sfx_and_dic.py` (Universal Safe Merge): รองรับการผสาน Template กับไฟล์ Output เดิมบนดิสก์ สแกนความถี่ของคำในสคริปต์จริง และป้องกันการเขียนทับคลังคำศัพท์ที่กำหนดไว้
+- [x] **Task 32.8: Stage 3g Enriched Table Resolver & 100% Triad Alignment (`generate_enriched_localization_csv.py`)**
+  - แก้ไขข้อผิดพลาด `NameError: name 'tlas_dir' is not defined`: เพิ่มพารามิเตอร์ `tlas_dir` ให้กับ `process_enrichment()` และเชื่อมโยง Manifest `output_tlas_dir`
+  - ปรับปรุง `build_dynamic_canonical_map()` และ `build_dynamic_entity_map()` ให้ดึงข้อมูลจาก `tlas_dir` ของโปรเจกต์ปัจจุบัน
+  - แก้ไขตรรกะการจับคู่แถวบทสนทนา: เปลี่ยนจากการอ้างอิง `row[8]` (Command ID) เป็น `enumerate(c_rows[1:], start=2)` เพื่อจับคู่ `csv_row` กับ `triad_resolution_map.json` ได้แม่นยำ 100% (1,137 / 1,137 แถว)
+- [x] **Task 32.9: Production Readiness & End-to-End Pipeline Verification**
+  - ยืนยันการสร้าง `5 Days of Separation After Story+_enriched.csv` สำเร็จ 1,564 แถว (Displayable: 1,331 แถว, Non-Displayable: 233 แถว)
+  - ฉีดข้อมูล Conversational Triad จาก `triad_resolution_map.json` ครบทั้ง 1,137 แถวบทสนทนา (100.0%)
+  - ปรับปรุง `GlossaryScanner` และ `LQATranslationAuditor` ให้ดึง `output_glossary_json`, `output_pronoun_matrix_json`, `output_profiles_dir` และ `output_tlas_dir` จาก Manifest อัตโนมัติ ป้องกันการตกหล่นไปใช้โฟลเดอร์ใน root
+  - ทดสอบ `python atf.py translate --dry-run`: ยืนยันระบบจับคู่คู่สนทนาและ LQA Matrix 15/15 รายการได้ 100.0/100.0 คะแนนเต็ม พร้อมเข้าสู่ขั้นตอนการแปลจริง (Phase 9)
+- [x] **Task 32.10: Fix Workspace Root Scope in Unified All Pipeline (`chatgpt_translator_runner.py`)**
+  - แก้ไข `NameError: name 'workspace_root' is not defined` ในเมธอด `run_unified_all()`
+  - บันทึก `self.workspace_root = workspace_root` ใน `__init__` และแก้ไขการอ้างอิง `self.workspace_root` ให้ถูกต้อง
+  - ยืนยันการรัน Unified Pipeline (Step 1: Plugins UI Texts -> Step 2: Dialogue CSV) พร้อมเริ่มแปลผ่าน ChatGPT Bridge
+- [x] **Task 32.11: Unicode Escape Sanitization in Punctuation & Stuttering Regexes**
+  - แก้ไขข้อผิดพลาด `re.error: bad character range` และ `re.error: unterminated character set`:
+    - ใน `punct_pattern` และ `tokens = re.split()`: ทำการ Escape เครื่องหมายยัติภังค์ `\-` เพื่อป้องกันไม่ให้เกิด range ย้อนกลับ `\u2026-_`
+    - แทนที่อักขระพิเศษ (Horizontal Ellipsis `\u2026`, Single Quotes `\u2019`, Curly Quotes `\u201c\u201d`, En/Em Dash `\u2013\u2014`) ด้วยรหัส Unicode Escape สากล 100%
+  - ทดสอบ `is_single_name_with_symbols()` และกระบวนการสแกน `translate_empty_rows()`: ผ่านฉลุย 100% ครอบคลุม 1,331 แถว Displayable ที่พร้อมส่งแปล
+- [x] **Task 32.12: Dual-Layer Newline Guardrail & Structure Mirroring (Dialogue & Plugin UI)**
+  - ออกแบบระบบป้องกันการตัดขึ้นบรรทัดใหม่ตามอำเภอใจของโมเดล (Arbitrary Newline Invariant):
+    - **Prompt Layer Guardrail:** ปรับปรุง `MASTER_SYSTEM_INSTRUCTION` (Section 4), `MINI_SYSTEM_INVARIANT` (Section 2) และ `translate_plugins_csv()` ให้กำชับ Zero-Newline Invariant สำหรับข้อความ UI/Plugin/ปุ่ม/เมนูอย่างเด็ดขาด และกำชับ Source Newline Mirroring สำหรับบทสนทนา (ห้ามหั่นประโยคสั้น $\le 48$ ตัวอักษรออกเป็นหลายบรรทัด และห้ามแทรก `\n\n`)
+    - **Deterministic Code Normalization Layer:** สร้างเมธอด `normalize_text_newlines(orig_text, trans_text, is_ui=False, max_chars_per_line=48)` ใน `ChatGPTTranslatorRunner` ยุบบรรทัดส่วนเกินเป็นบรรทัดเดียวสำหรับข้อความ UI และจัดสัดส่วนการขึ้นบรรทัดใหม่ของบทสนทนาให้ตรงกับต้นฉบับภาษาญี่ปุ่น 100% ป้องกันข้อความล้นกล่องข้อความเกม (Box Overflow) และปุ่ม UI แตกหัก
+- [x] **Task 32.13: Root Cause Fix for Japanese Auto-Resolved Bug & Dialogue Queue Restoration (`chatgpt_translator_runner.py`)**
+  - กำจัดบั๊ก `is_single_name_with_symbols()` ที่เข้าใจผิดว่าภาษาญี่ปุ่นเป็นสัญลักษณ์ว่างเปล่า (`len(letters_only) <= 1`):
+    - บรรจุ **Critical CJK Invariant**: หากข้อความมีตัวอักษรภาษาญี่ปุ่น (`[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]`) จะคืนค่า `False` ทันที 100% ห้ามมองเป็น Symbol หรือชื่อเดี่ยวเด็ดขาด
+    - ลบเงื่อนไข `len(letters_only) <= 1` ออก จำกัดการตรวจ Pure Symbols เฉพาะข้อความที่ไร้ตัวอักษร/คำพูดภาษาใดๆ เท่านั้น
+    - ปรับปรุง `is_untranslated` ใน `translate_empty_rows()`: ให้แยกตรวจเนื้อหาบทสนทนาจริง หากยังมีตัวอักษรภาษาญี่ปุ่นใน Dialogue Body ให้ถือเป็นสถานะยังไม่ได้แปล (Untranslated) 100% แม้จะมี Speaker Tag ภาษาไทยแล้วก็ตาม
+    - ยืนยันการฟื้นฟูคิวแปลบทสนทนา: ตรวจพบ 1,307 แถวบทสนทนาจริงที่พร้อมส่งแปลผ่าน ChatGPT Bridge ครบถ้วน 100% ป้องกันการคัดลอกภาษาญี่ปุ่นทับลงไปในช่องคำแปล
+- [x] **Task 32.14: Enriched Table Purge & Lexicon Calibration (Game Title & Phone SFX Invariant)**
+  - สร้างเครื่องมือทำความสะอาดตารางแปล `src/atf/tools/clean_enriched_table.py` และลงทะเบียนคำสั่ง `python atf.py clean-table`:
+    - กวาดล้างแถวที่เกิดจากการคัดลอกภาษาญี่ปุ่นทับ (1,311 แถว) คืนค่าว่าง `""` เตรียมพร้อมรับการแปลจริง
+    - คงสภาพข้อความระบบ 18 แถวที่ได้รับการแปลภาษาไทยอย่างถูกต้องแล้ว
+    - แก้ไข Row 923 (เสียงโทรศัพท์) เป็น `【ริน】\nปิ๊บ ปิ๊บ ปิ๊บ\nปี้บบบบบ.....` ตามคำสั่งผู้ใช้
+    - แก้ไข Row 1380 (ชื่อเกม) เป็น `5 วัน ณ เรียวกังฮานาเรกิ เรื่องราวหลังบทสรุป＋` ตามคำสั่งผู้ใช้
+  - ล็อกคำศัพท์ลงใน Master Glossaries (`tlas_glossary.json`, `dic_glossary.json`, `sfx_glossary.json` และ Templates):
+    - `離れ木の5日間 after story＋` ➔ `5 วัน ณ เรียวกังฮานาเรกิ เรื่องราวหลังบทสรุป＋`
+    - `離れ木` ➔ `เรียวกังฮานาเรกิ`
+    - `Trrrrr` ➔ `ปี้บบบบบ..... / ตรื๊ดดดดด.....` (ห้ามแปลเป็น "ตรื๊ดยาววว" หรือข้อความบรรยาย)
+    - `ピッピッピ` ➔ `ปิ๊บ ปิ๊บ ปิ๊บ`
+  - อัปเดต `MINI_SYSTEM_INVARIANT` Section 5 ป้องกันไม่ให้ LLM ใช้คำบรรยาย "ตรื๊ดยาววว" ทับเสียง Onomatopoeia
+- [x] **Task 32.15: 1:1 Speaker Tag Parity Invariant & Middle Dot Pure Symbol Filtering**
+  - กำจัดปัญหาการเบิ้ล Speaker Tags (`【ริน】\n【ริน】...`) และการเติม Tag ในประโยคที่ต้นฉบับไม่มี Tag:
+    - สร้างเมธอด `assemble_translation_with_tag_parity()` ใน `ChatGPTTranslatorRunner`: ควบคุมกฎ 1:1 Tag Parity เด็ดขาด
+      * หากต้นฉบับไม่มี Tag (`prefix == ''`): ตัด Tag ที่ LLM ใส่มาทิ้ง 100% ป้องกันการหลอนเติม Tag
+      * หากต้นฉบับมี Tag (`prefix != ''`): ตัด Tag ของ LLM ออก แล้วเชื่อม `translated_prefix` จาก Master Glossary เพียงครั้งเดียว ป้องกันการเบิ้ล Tag 100%
+    - เพิ่ม Tag Deduplication ใน `normalize_text_newlines()` ป้องกันการหลุดรอด
+    - ปรับปรุง Prompt Invariant: สั่งให้ LLM ใส่ Tag เฉพาะเมื่อต้นฉบับมี Tag เท่านั้น
+  - ปรับปรุง `is_single_name_with_symbols()` สำหรับจุดกลางภาษาญี่ปุ่น (Katakana Middle Dot `・` และ Full Stop `。`):
+    - แยกระหว่าง Spoken Word Characters (`[\u3041-\u3096\u30a1-\u30fa\u3400-\u4dbf\u4e00-\u9fff]`) กับสัญลักษณ์/จุดวรรคตอน
+    - ประโยคสัญลักษณ์ล้วน (เช่น `・・・・・・・。`) จะถูกจัดเป็น Pure Symbols ทันที และ Auto-resolve เป็น `.......` โดยไม่ส่งให้ LLM แปล
+  - ซ่อมแซมตาราง `5 Days of Separation After Story+_enriched.csv` บนดิสก์จริง:
+    - ลบการเบิ้ล Speaker Tags สำเร็จ 551 แถว (Double Tags เหลือ 0 แถว)
+    - ปลด Unwanted Speaker Tags สำเร็จ 22 แถว (Unwanted Tags เหลือ 0 แถว)
+    - แปลงสัญลักษณ์จุดกลางภาษาญี่ปุ่นเป็นจุดสากลสำเร็จ 43 แถว
+- [x] **Task 32.18: Custom Dictionary & Adult Lexicon Active Injection & Anti-Evasion Invariant (Stage 3f Pipeline Hookup)**
+  - ค้นพบสาเหตุรากเหง้า (RCA) ว่าทำไมผลลัพธ์การแปลจึงไม่ปรากฏคำจาก `dic_glossary` และแปลหลบเกินควร:
+    * `dic_glossary.json` (และ `sfx_glossary.json`) ที่ถูกสกัดและสังเคราะห์ใน Stage 3f ยังไม่เคยถูกเชื่อมต่อเข้าสู่ `GlossaryScanner` เลย ทำให้เมื่อ Runner ประกอบ Batch Prompt คำศัพท์ใน `dic_glossary` ไม่เคยถูกสแกนและไม่เคยถูกส่งเข้าไปในพร็อมพ์ให้ LLM เห็นแม้แต่คำเดียว!
+    * เมื่อ LLM ไม่เห็นคำสั่งล็อกศัพท์เฉพาะทาง จึงใช้ระบบ Safety/RLHF ธรรมชาติตัดทอนและแปลหลบคำศัพท์ผู้ใหญ่/บทรักรุนแรงเป็นภาษาอ้อมค้อม (เช่น `ちんぽ` -> "สอดใส่", `フェラ/イラマ` -> "เอาใจ", `生` -> "แบบธรรมชาติ", `射精` -> "หลั่ง")
+  - อัปเกรด [[src/atf/core/glossary_scanner.py]](file:///d:/Agentic%20Translation%20Framework%20(ATF)%20Project/src/atf/core/glossary_scanner.py) เชื่อมต่อคลังคำศัพท์ครบวงจร:
+    1. โหลด `dic_glossary.json` และ `sfx_glossary.json` เข้าสู่ `GlossaryScanner` อัตโนมัติจาก Manifest
+    2. ออกแบบ Smart CJK Boundary Regex (`(?<![\u30a1-\u30fa])term(?![\u30a1-\u30fa])` และ `(?<![\u4e00-\u9fff])term`) ป้องกันปัญหา Substring Clashing เช่น `クリ` ชนกับ `ビックリ` หรือ `生` ชนกับ `学生`
+    3. สแกนตรวจจับคำศัพท์ผู้ใหญ่และสัทพจน์ในบทสนทนาจริง และประกอบบล็อกคำสั่ง `[CUSTOM DICTIONARY & ADULT LEXICON (MANDATORY 1:1 LOCK - ZERO EVASION / ZERO DODGING)]` แนบไปในทุก Batch พร็อมพ์ที่มีคำเหล่านี้ พร้อมระบุคำแปลไทยตรงตัว, บริบทฉาก, และคำต้องห้าม (Prohibited Terms)
+  - อัปเกรด [[src/atf/tools/chatgpt_translator_runner.py]](file:///d:/Agentic%20Translation%20Framework%20(ATF)%20Project/src/atf/tools/chatgpt_translator_runner.py):
+    1. ส่งผ่านพาธ `dic_glossary.json` และ `sfx_glossary.json` ไปยัง `GlossaryScanner`
+    2. บรรจุ **ANTI-EVASION / ZERO-DODGING INVARIANT** ลงใน `MASTER_SYSTEM_INSTRUCTION` (ข้อ 3.1) และ `MINI_SYSTEM_INVARIANT` (ข้อ 5.1) สั่งห้าม LLM แปลหลบ, เซนเซอร์ หรือใช้คำอุปมาอ้อมค้อมทับศัพท์ดิบตรงตัวที่ถูกล็อกไว้ 100%
+
+- [x] **Task 32.19: Thai Stuttering Hyphenation Invariant (`<พยัญชนะตัวแรกสุด>-<คำเต็ม>`) & Clean Slate Reset Tooling**
+  - เพิ่ม **Rule 8 (`[RULE_THAI_STUTTERING_INVARIANT]`)** ใน [[.agents/rules/prompt-engineering-invariants.md]](file:///d:/Agentic%20Translation%20Framework%20(ATF)%20Project/.agents/rules/prompt-engineering-invariants.md) กำหนดรูปแบบเสียงพูดตะกุกตะกักแบบยัติภังค์ `<พยัญชนะตัวแรกสุด>-<คำเต็ม>` (เช่น `อ-เอ่อ`, `ค-ครับ`, `ข-เข้าใจแล้ว`, `ห-หรือ`, `อ-อย่า`) และห้ามใช้ `ะ...` หรือพยัญชนะผิดตัว
+  - อัปเกรด [[src/atf/tools/chatgpt_translator_runner.py]](file:///d:/Agentic%20Translation%20Framework%20(ATF)%20Project/src/atf/tools/chatgpt_translator_runner.py):
+    1. เพิ่มกฎข้อ `3.2` ใน `MASTER_SYSTEM_INSTRUCTION` และข้อ `5.2` ใน `MINI_SYSTEM_INVARIANT`
+    2. เพิ่ม `@staticmethod normalize_thai_stuttering(text: str) -> str` และผูกเข้ากับ `normalize_text_newlines()` เพื่อแก้ไขรูปแบบที่หลุด (เช่น `อะ... เอ่อ` -> `อ-เอ่อ`, `ค... ครับ` -> `ค-ครับ`) อัตโนมัติโดยไม่กระทบคำอุทานทั่วไป
+  - อัปเกรด [[src/atf/tools/clean_enriched_table.py]](file:///d:/Agentic%20Translation%20Framework%20(ATF)%20Project/src/atf/tools/clean_enriched_table.py) เพิ่มฟังก์ชัน `reset_all_translations()` และแฟล็ก CLI `--reset-all` เพื่อล้างค่า `Initial` เฉพาะแถว `Displayable == 'Yes'` และรีเซ็ต Checkpoint (คง `Displayable == 'No'` ไว้เหมือนเดิม 100%)
+  - ผ่านการ Verify ด้วย `py_compile` และ Unit Test `normalize_thai_stuttering` 7 กรณี (Pass 100%)
+
+- [x] **Task 32.20: Safety Refusal False-Positive Fix ("ขออภัย" Collision) & Empty-String Guardrail**
+  - วิเคราะห์สาเหตุรากเหง้า (RCA) ของแถว 697 และ 1296 (`【受付のおばあさん】\nお取込み中のところ申し訳ありません。`) ที่ถูกปล่อยว่างซ้ำกันทั้ง 2 รอบ: พบว่าเกิดจากคำว่า `"ขออภัย"` ใน `refusal_keywords` ของ `is_safety_refusal()` และลำดับการตรวจ `is_safety_refusal()` ก่อน `_extract_json_response()` ทำให้คำแปลปกติของ `申し訳ありません` ถูกตีตราเป็น `SafetyRefusalError` จนโดน Bisect -> Softening (โดนด่าซ้ำ) -> Offline Fallback (คืนภาษาญี่ปุ่น) -> ปล่อยเป็นค่าว่าง
+  - อัปเกรด [[src/atf/tools/chatgpt_translator_runner.py]](file:///d:/Agentic%20Translation%20Framework%20(ATF)%20Project/src/atf/tools/chatgpt_translator_runner.py):
+    1. เปลี่ยนลำดับใน `translate_batch()` และ `_translate_single_with_literary_softening()` ให้ Parse JSON ด้วย `_extract_json_response()` **ก่อน** ตรวจสอบ `is_safety_refusal()` (พร้อมดัก `if not parsed:` ป้องกัน `TypeError`)
+    2. ปรับ `is_safety_refusal()` ให้นำคำสามัญที่ชนกับบทสนทนาออก (`"ขออภัย"`, `"18 ปี"`, `"อายุ 18"`, `"ผู้เยาว์"`, `"ไม่เหมาะสม"`) และใช้วลีปฏิเสธเฉพาะเจาะจงของ LLM แทน
+    3. ปรับ `translate_batch()` ให้กรอง `str(val).strip() != ""` เพื่อไม่ให้สตริงว่างเล็ดลอดจาก `missing_ids`
+  - ผ่านการ Verify ด้วย `py_compile` และ Regression Test จำลอง `translate_batch` สำหรับแถว 697 และ 1296 (Pass 100%)
+
+- [x] **Task 32.21: User Manual Command Synchronization (`docs/USER_MANUAL.md`)**
+  - ตรวจสอบเทียบคำสั่งทั้งหมดใน [[atf.py]](file:///d:/Agentic%20Translation%20Framework%20(ATF)%20Project/atf.py), [[clean_enriched_table.py]](file:///d:/Agentic%20Translation%20Framework%20(ATF)%20Project/src/atf/tools/clean_enriched_table.py), และ [[chatgpt_translator_runner.py]](file:///d:/Agentic%20Translation%20Framework%20(ATF)%20Project/src/atf/tools/chatgpt_translator_runner.py)
+  - อัปเดต [[docs/USER_MANUAL.md]](file:///d:/Agentic%20Translation%20Framework%20(ATF)%20Project/docs/USER_MANUAL.md) ให้ครบถ้วนทุกคำสั่งและแฟล็ก: เพิ่มหัวข้อ 5.3 (`clean-table` และ `clean-table --reset-all`), หัวข้อ 6.4 (`translate --empty-only`), รายการ Optional Flags (`--plugins`, `--tokens`, `--max-items`, `--pace-min`, `--pace-max`), และอัปเดตตาราง Command Cheat Sheet ครอบคลุม 8 ขั้นตอน (3a-3h), Aliases ทั้งหมด, `plugins --extract/--inject`, `clean-table`, และ `translate` ครบ 100% พร้อมปรับเลขหัวข้อในสารบัญให้สอดคล้องกัน
+
+- [x] **Task 32.22: Multi-Entity Triad Support & Master Glossary Supporting-NPC Presence (`prepare-triad`)**
+  - อัปเกรด [[src/atf/tools/resolve_scene_triad_ai.py]](file:///d:/Agentic%20Translation%20Framework%20(ATF)%20Project/src/atf/tools/resolve_scene_triad_ai.py):
+    1. เพิ่ม `load_glossary_characters()` ดึงรายชื่อตัวละครทั้งหมด (รวมตัวประกอบ) จาก `tlas_glossary.json` และสแกนหาตัวละครที่ถูกกล่าวถึงในฉากเข้า `scene_presence` อัตโนมัติ (แม้ไม่มี Speaker Tag)
+    2. เพิ่ม `normalize_triad_listener()` รองรับทั้งตัวละครเดี่ยว, หลายคนคั่นด้วยจุลภาค (`"CharA, CharB"`), `"Group"`, `"Self"`, `"Player"`, `"None"` และอนุญาตชื่อตัวละครจาก Master Glossary แทนการปัดทิ้ง
+    3. อัปเดต `build_triad_prompt()` ให้รองรับตัวประกอบ NPC, Multi-Speaker, Multi-Listener / `"Group"`, และ Multi-Third-Person
+  - อัปเกรด [[src/atf/tools/analyze_character_profiles.py]](file:///d:/Agentic%20Translation%20Framework%20(ATF)%20Project/src/atf/tools/analyze_character_profiles.py) ให้ split ชื่อที่คั่นด้วย `,` ใน `speaker`, `listener`, และ `third_person` เพื่อเก็บเข้า Corpus ของทุกตัวละครที่เกี่ยวข้องได้ครบถ้วน
+  - ผ่านการ Verify ด้วย `py_compile` และ Unit Test ครอบคลุม Multi-Listener, Glossary NPC Presence, และ Prompt Generation (Pass 100%)
+
+- [x] **Task 32.23: Universal RPG Maker NameBox Speaker Tag Parser (`\N<...>`, `\Nr<...>`, `\N[id]`, Action Suffixes)**
+  - สร้างโมดูลกลาง [[src/atf/core/speaker_tag_parser.py]](file:///d:/Agentic%20Translation%20Framework%20(ATF)%20Project/src/atf/core/speaker_tag_parser.py) (`load_actor_id_map`, `normalize_speaker_name`, `parse_speaker_tag`) รองรับ:
+    1. RPG Maker NameBox Tags ทุกรูปแบบ (`\N<...>`, `\Nr<...>`, `\Nc<...>`, `\Nl<...>`, `\n<...>`) รวมถึง Lenticular `【...】`, `<...>`, `[...]`
+    2. แปลง Actor ID Variables (`\N[1]`, `\N[2]`) เป็นชื่อตัวละครจริงจาก `Actors.json` แบบ Data-Driven
+    3. ตัด Action/State Suffixes ต่อท้ายชื่อ (เช่น `Thinking...`, `Writting...`) และกรอง Placeholder ว่าง (`...`)
+  - เชื่อม `speaker_tag_parser` เข้ากับ [[extract_scene_packets.py]](file:///d:/Agentic%20Translation%20Framework%20(ATF)%20Project/src/atf/tools/extract_scene_packets.py), [[build_master_glossary.py]](file:///d:/Agentic%20Translation%20Framework%20(ATF)%20Project/src/atf/tools/build_master_glossary.py), [[build_character_whitelist.py]](file:///d:/Agentic%20Translation%20Framework%20(ATF)%20Project/src/atf/tools/build_character_whitelist.py), และ [[chatgpt_translator_runner.py]](file:///d:/Agentic%20Translation%20Framework%20(ATF)%20Project/src/atf/tools/chatgpt_translator_runner.py)
+  - ผ่านการ Verify ด้วย `py_compile`, Unit Test 7 รูปแบบ Tag, และทดสอบสกัดจริงบน CSV ของ `Kibo - Slow Fall` พบ Distinct Speakers เพิ่มจาก 12 เป็น 113 ตัวละคร (Pass 100%)
+
+- [x] **Task 32.24: Plugin Angle-Tag Rejection (`<c:...>`, `<Mini Label...>`) & Scale-Aware Whitelist Filtering**
+  - อัปเกรด [[src/atf/core/speaker_tag_parser.py]](file:///d:/Agentic%20Translation%20Framework%20(ATF)%20Project/src/atf/core/speaker_tag_parser.py):
+    1. เพิ่ม `_PLUGIN_ANGLE_TAG_RE` ปฏิเสธ RPG Maker plugin/notetags ในรูปแบบ `<...>` (เช่น `<c:10|180,180,0>`, `<Mini Label: WC>`, `<Mini Label Font Size: 18>`, `<Mini Label Y Buffer: +30>`) ไม่ให้ถูกตีความว่าเป็น Speaker Tag
+    2. เพิ่ม typo action suffixes (`Thining`, `Thikning`, `Writtin`) ใน `_ACTION_SUFFIX_RE`
+  - อัปเกรด [[src/atf/tools/build_character_whitelist.py]](file:///d:/Agentic%20Translation%20Framework%20(ATF)%20Project/src/atf/tools/build_character_whitelist.py):
+    1. ใช้เกณฑ์ **Scale-Aware Threshold** (`Core >= max(15, 0.2% ของบทพูดทั้งหมด)`, `Secondary >= max(5, 0.05% ของบทพูดทั้งหมด)`) แทนเลขตายตัว `10` / `4` เพื่อให้เหมาะสมทั้งเกมสั้นและเกมยาว 50,000+ บรรทัด
+    2. กรอง Generic Mob / Group / Meta Tags (`All`, `Both...`, `Crowd`, `Stranger`, `Random Guy`, `Thug`, `Customer`, `AUTHOR`, `Info Text...`) และ Actor 0 บรรทัด (`Nickname`) ออกเป็น Ambient Passthrough
+  - ผ่านการ Verify ด้วย `py_compile` และทดสอบบน CSV จริงของ `Kibo - Slow Fall`: ลดขยะจาก 113 เหลือ 67 Distinct Speakers สะอาด 100% (Core >= 61, Secondary >= 15)
+
+- [x] **Task 32.25: Corpus-Level Speaker Tag Format Auto-Detection & XML Closing-Tag Guard**
+  - อัปเกรด [[src/atf/core/speaker_tag_parser.py]](file:///d:/Agentic%20Translation%20Framework%20(ATF)%20Project/src/atf/core/speaker_tag_parser.py):
+    1. เพิ่ม `detect_speaker_tag_style(texts)` สแกน Corpus ทั้งเกมก่อนเพื่อระบุ Dominant Speaker Tag Format ของเกมนั้นๆ (`rpgm_namebox`, `lenticular`, `angle_colon`, `angle_plain`, `square`) แล้วล็อกใช้เฉพาะ Format ของเกมนั้น (ป้องกัน `<Info Text Top>...</Info Text Top>`, `<c:10|...>`, `<Mini Label...>`, `[Choice]` จากเกมที่ใช้ `\N<...>` หรือ `【...】` หลุดเข้ามาเป็นตัวละครอย่างถาวร)
+    2. เพิ่ม `_has_xml_closing_tag()` ปฏิเสธ `<Tag>...</Tag>` XML pairs แม้ในเกมที่ใช้ `angle_plain`
+  - เชื่อม `detect_speaker_tag_style()` เข้ากับ [[extract_scene_packets.py]](file:///d:/Agentic%20Translation%20Framework%20(ATF)%20Project/src/atf/tools/extract_scene_packets.py), [[build_master_glossary.py]](file:///d:/Agentic%20Translation%20Framework%20(ATF)%20Project/src/atf/tools/build_master_glossary.py), และ [[build_character_whitelist.py]](file:///d:/Agentic%20Translation%20Framework%20(ATF)%20Project/src/atf/tools/build_character_whitelist.py)
+  - ผ่านการ Verify ด้วย `py_compile`, Unit Test ครอบคลุม 3 รูปแบบเกม + XML Guard, และทดสอบบน CSV จริงของ `Kibo - Slow Fall` (65 Clean CSV Speakers, ไม่มี `Info Text Top` / `c10|` / `Mini Label`)
+
+- [x] **Task 32.26: Malformed JSON Progressive Recovery & Auto-Resume Resilience (`prepare-triad`)**
+  - อัปเกรด [[src/atf/tools/resolve_scene_triad_ai.py]](file:///d:/Agentic%20Translation%20Framework%20(ATF)%20Project/src/atf/tools/resolve_scene_triad_ai.py):
+    1. สร้างระบบกู้คืน JSON ขั้นสูง (`clean_json_response`, `_sanitize_json_candidate`, `_unwrap_json_payload`, `_regex_rescue_triad_objects`): รองรับ Trailing Commas, HTML entities, Dict wrapper (`{"items": [...]}`), Array ที่ถูกตัดขาดกลางคัน, `JSONDecoder.raw_decode` ทีละ Object, และ Field-by-Field Regex Rescue เมื่อ `"reasoning"` มี quotes ซ้อนกัน
+    2. เพิ่ม `_run_triad_batch_with_bisect()` ทำ Retry + New Chat และ Adaptive Bisecting (หั่นครึ่ง Batch อัตโนมัติเมื่อ Batch ใหญ่เกินไปจน LLM ตอบ JSON พัง)
+    3. เพิ่ม **Auto-Resume Outer Loop** (`max_batch_auto_resumes = 4`) + `_save_triad_checkpoint()` แบบ Atomic (`.tmp` + `os.replace`) เพื่อเปิด New Chat, รอ Bridge Ready, และรัน Batch ที่สะดุดต่ออัตโนมัติทันทีโดยไม่หยุดโปรแกรมกลางคัน
+  - ผ่านการ Verify ด้วย `py_compile` และ Unit Test (`scratch/test_triad_resilience.py`) ครบทั้ง 5 กรณี (Pass 100%)
 
 
 
@@ -451,3 +665,74 @@
 
 
 
+
+
+
+
+
+
+
+
+
+
+
+- [x] **Task 32.27: Profile Analyzer v7.1 (Strict Whitelist Filtering, Transitive Alias Consolidation, Prompt Identity Map & 300-Line Batches)**
+  - อัปเกรด [[src/atf/tools/analyze_character_profiles.py]](file:///d:/Agentic%20Translation%20Framework%20(ATF)%20Project/src/atf/tools/analyze_character_profiles.py) เป็น **v7.1**:
+    1. เพิ่ม `load_active_whitelist_targets()` เคารพ `analysis_target == true` และ `role_category != "Ambient"` พร้อมรองรับ `"aliases"` และ `"merged_into"` ใน `character_whitelist.json`
+    2. เพิ่ม `build_canonical_alias_graph()` + `resolve_entity_token()` + `format_alias_reference_block()` รวม Alias จาก `character_whitelist.json`, `alias_mapping.json`, `tlas_glossary.json` แบบ Transitive Folding, ยุบรวมตัวละครซ้ำออกจาก Active Whitelist, Normalize แท็ก Triad รายบรรทัด, แนบบล็อก Alias Identity Map ลงในพร็อมพ์, และ Normalize ผล JSON ก่อน Merge
+    3. ขยาย default `--max-lines` จาก `150` -> `300` (overlap `15`), เพิ่ม `--dry-run` / `--fresh`, อัปเกรด Checkpoint เป็น v7.1 (Auto-Backup Checkpoint เดิม), และเพิ่ม `archive_non_target_profiles()` ย้ายโปรไฟล์ค้างเก่าที่ไม่ใช่เป้าหมายไปเก็บที่ `profiles/_archived_non_targets/`
+  - ผ่านการ Verify ด้วย `py_compile`, `tests/audit_rule_compliance.py` (0 leaks / 0 failures across 36 files), และ `python atf.py prepare-profiles --dry-run` (ลดจาก 52 -> 25 ตัวละครหลัก, ยุบรวม `Emi -> Emilie`, ลดจำนวนรอบจาก 347 -> 174 batches)
+- [x] **Task 32.28: Universal Alias Engine v2.0 (Top-Level `manual_aliases`, `--sync-only`, Engine Portrait / Self-Intro / Multi-Word Harvester)**
+  - อัปเกรด [[src/atf/tools/discover_character_aliases.py]](file:///d:/Agentic%20Translation%20Framework%20(ATF)%20Project/src/atf/tools/discover_character_aliases.py) เป็น **v2.0**: เพิ่ม `"manual_aliases"` ด้านบนสุดของ `alias_mapping.json` (Non-Destructive), แฟล็ก `--sync-only`, `harvest_engine_portrait_and_scene_candidates()` (Shared RPGM Portrait + Self-Introduction Context + Multi-word Skeleton Overlap), ประเภท `"role_alias"`, และผ่อนเกณฑ์ Typo/Anagram ของ Speaker Tag จริงเป็น `0.72`
+  - เชื่อม `manual_aliases` เข้า [[src/atf/tools/analyze_character_profiles.py]](file:///d:/Agentic%20Translation%20Framework%20(ATF)%20Project/src/atf/tools/analyze_character_profiles.py) และ [[src/atf/core/glossary_scanner.py]](file:///d:/Agentic%20Translation%20Framework%20(ATF)%20Project/src/atf/core/glossary_scanner.py) ครบทั้ง Pipeline (Profiling + Translation)
+  - ผ่านการ Verify ด้วย `py_compile`, `tests/audit_rule_compliance.py` (0 leaks / 0 failures across 36 files), และ Stage 1 Harvester v2.0 test
+- [x] **Task 32.29: Universal Engine Actor Variable (`\N[id]`) Resolution Across Analysis & Translation Pipelines**
+  - อัปเกรด [[src/atf/tools/analyze_character_profiles.py]](file:///d:/Agentic%20Translation%20Framework%20(ATF)%20Project/src/atf/tools/analyze_character_profiles.py): เพิ่ม `attach_engine_actor_variables()` + `expand_inline_actor_vars()` โหลด `Actors.json` / `registered_database_actors`, ยุบรวมผ่าน Alias Graph (เช่น `\N[4], \N[7] -> Emilie`, `\N[1], \N[8] -> John`), แปลง `\N[id]` ในบทสนทนาที่ส่งวิเคราะห์เป็นชื่อจริงอัตโนมัติ และแนบ `engine variable tags` ลงในพร็อมพ์ (ไม่กระทบแท็กเกมตอนแปล)
+  - อัปเกรด [[src/atf/tools/resolve_scene_triad_ai.py]](file:///d:/Agentic%20Translation%20Framework%20(ATF)%20Project/src/atf/tools/resolve_scene_triad_ai.py) และ [[src/atf/tools/discover_character_aliases.py]](file:///d:/Agentic%20Translation%20Framework%20(ATF)%20Project/src/atf/tools/discover_character_aliases.py) ให้รองรับ `\N[id]` อัตโนมัติครบทั้ง Pipeline
+  - ผ่านการ Verify ด้วย `py_compile`, `tests/audit_rule_compliance.py` (0 leaks / 0 failures across 36 files), และ `python atf.py prepare-profiles --dry-run`
+- [x] **Task 32.30: Alias Discovery v2.1 Universal Precision Guards (Indexed Entity, Singular/Plural, Corpus Case-Ratio, Active Whitelist Scoping & Clean `alias_mapping.json`)**
+  - อัปเกรด [[src/atf/tools/discover_character_aliases.py]](file:///d:/Agentic%20Translation%20Framework%20(ATF)%20Project/src/atf/tools/discover_character_aliases.py) เป็น **v2.1**: เพิ่ม `load_active_whitelist_names()`, `_is_indexed_entity()` (ห้ามรวม `X1`/`X2`/`X A`/`X B`), `_is_plural_mismatch()` (ห้ามรวมเอกพจน์-พหูพจน์), Corpus Case-Ratio Common-Word Filter (`lowercase_counts`), CamelCase Identifier Guard, และย้าย `rejected_candidates` ไปเก็บที่ `tlas/logs/alias_discovery_rejected.json`
+  - ผ่านการ Verify ด้วย `py_compile`, `tests/audit_rule_compliance.py` (0 leaks / 0 failures across 36 files), และ Stage 1 Preview test (ลดจาก 89 เหลือ 41 High-Precision Candidates, 0 false-positive groups)
+- [x] **Task 32.31: Universal Multilingual SFX & Custom Dictionary Engine v7.0 (`prepare-sfx-dic`) & Template Sanitization**
+  - ล้างข้อมูลเฉพาะของเกมเก่า (`離れ木の5日間+`, `離れ木`, `ริน`, `เอ็นโด`) ออกจาก [[templates/dic_glossary.template.json]](file:///d:/Agentic%20Translation%20Framework%20(ATF)%20Project/templates/dic_glossary.template.json) และ [[templates/sfx_glossary.template.json]](file:///d:/Agentic%20Translation%20Framework%20(ATF)%20Project/templates/sfx_glossary.template.json)
+  - อัปเกรด [[src/atf/tools/extract_sfx_and_dic.py]](file:///d:/Agentic%20Translation%20Framework%20(ATF)%20Project/src/atf/tools/extract_sfx_and_dic.py) เป็น **v7.0 (2-Stage Hybrid Multilingual Engine)**: จับคู่ Template เฉพาะ `freq > 0`, ล้างคำค้างเก่าที่ `freq == 0`, สกัด `*Asterisk SFX*` + Elongated Vocalizations/Laughs พร้อม `variants`, สกัด Quoted Phrases + High-Frequency Content Terms จาก `rpgm_scenes_v5.json`, และส่งคัดกรอง/แปลไทยตามบริบทผ่าน ChatGPT Bridge (Checkpoint + Adaptive Bisect + `--fresh` / `--offline` / `--sfx-only` / `--dic-only`)
+  - อัปเกรด [[src/atf/core/glossary_scanner.py]](file:///d:/Agentic%20Translation%20Framework%20(ATF)%20Project/src/atf/core/glossary_scanner.py) ให้รองรับการจับคู่ `variants` ของทั้ง `sfx_glossary.json` และ `dic_glossary.json`
+  - ผ่านการ Verify ด้วย `py_compile`, `tests/audit_rule_compliance.py` (0 leaks / 0 failures across 36 files), และ Stage 1 Preview บนเกมจริง (0% ภาษาญี่ปุ่นรั่วไหล, สกัดพบ 110 SFX candidates + 575 Dic candidates)
+- [x] **Task 32.32: SFX vs Stage-Action Decoupling, Strict 1:1 `*...*` Wrapper Symmetry & `--promote-to-template` (v7.1)**
+  - อัปเกรด [[src/atf/tools/extract_sfx_and_dic.py]](file:///d:/Agentic%20Translation%20Framework%20(ATF)%20Project/src/atf/tools/extract_sfx_and_dic.py) เป็น **v7.1**: แยก `kind: "onomatopoeia"` vs `kind: "stage_action"`, เพิ่ม `normalize_sfx_wrapper_symmetry()` บังคับ 1:1 `*...*`, รองรับ Scoped `--sfx-only --fresh` / `--dic-only --fresh`, และเพิ่ม `--promote-to-template` เพื่อสะสมฐานสากลลง `templates/*.template.json`
+  - อัปเกรด [[src/atf/core/glossary_scanner.py]](file:///d:/Agentic%20Translation%20Framework%20(ATF)%20Project/src/atf/core/glossary_scanner.py) และ [[src/atf/tools/chatgpt_translator_runner.py]](file:///d:/Agentic%20Translation%20Framework%20(ATF)%20Project/src/atf/tools/chatgpt_translator_runner.py) (`MASTER_SYSTEM_INSTRUCTION` + `MINI_SYSTEM_INVARIANT`) ย้ำกฎ `[Onomatopoeia]`/`[Stage Action]` และความสมมาตร `*...*` 1:1 ในทุกพร็อมพ์
+  - ผ่านการ Verify ด้วย `py_compile`, `tests/audit_rule_compliance.py` (0 leaks / 0 failures across 36 files), และ Unit Test Wrapper Symmetry + Asterisk Boundary Isolation (Pass 100%)
+- [x] **Task 32.33: Pre-Translation Flight Check — Contextual Per-SFX LQA Guard, Multilingual Translation Runner & Full-Schema Taxonomy Safety**
+  - อุด 3 จุดวิกฤตก่อนเข้าสู่ขั้นตอนแปลจริง (`translate`):
+    1. ซ่อมเครื่องหมาย `"` ตกหล่นใน `sfx_glossary.json` บรรทัด 1871 (Validate JSON ผ่านครบทั้ง 7 ไฟล์ TLAS)
+    2. อัปเกรด [[src/atf/core/lqa_translation_auditor.py]](file:///d:/Agentic%20Translation%20Framework%20(ATF)%20Project/src/atf/core/lqa_translation_auditor.py) แยก Global Meta-Prose ออกจาก Contextual Per-SFX Prohibited Rules (ตรวจเฉพาะเมื่อ `orig` มี SFX/variant นั้นจริง + ขอบเขตคำไทย <= 4 ตัวอักษร ป้องกัน False Positive คำอย่าง `"เยี่ยม"`, `"อาบน้ำ"`, `"อาหาร"`)
+    3. อัปเกรด [[src/atf/tools/chatgpt_translator_runner.py]](file:///d:/Agentic%20Translation%20Framework%20(ATF)%20Project/src/atf/tools/chatgpt_translator_runner.py) เป็น Multilingual-to-Thai (EN/JA) และอัปเกรด [[src/atf/tools/generate_game_taxonomy.py]](file:///d:/Agentic%20Translation%20Framework%20(ATF)%20Project/src/atf/tools/generate_game_taxonomy.py) (v7.0) + [[src/atf/core/taxonomy_pronoun_engine.py]](file:///d:/Agentic%20Translation%20Framework%20(ATF)%20Project/src/atf/core/taxonomy_pronoun_engine.py) ป้องกันการลบ `pronoun_options`
+  - ผ่านการ Verify ด้วย `py_compile`, `tests/audit_rule_compliance.py` (0 leaks / 0 failures across 36 files), และ LQA Unit Tests ครบ 5 เคส (Pass 100%)
+- [x] **Task 32.34: Translation Runner 300-Item Batch Expansion (`--max-items 300`, `--tokens 36000`), Same-Map Packing & Legacy Cleanup**
+  - อัปเกรด [[src/atf/tools/chatgpt_translator_runner.py]](file:///d:/Agentic%20Translation%20Framework%20(ATF)%20Project/src/atf/tools/chatgpt_translator_runner.py): ปรับ default `--max-items` จาก `15` -> `300` และ `--tokens` จาก `8000` -> `36000`, อัปเกรด Dual-Track Packing (Track A & Track B Same-Map Packing สูงสุด `max_items_per_batch`), ล้าง Legacy Hardcodes ใน `track_a_directive` และ `--dry-run`
+  - ผ่านการ Verify ด้วย `py_compile`, `tests/audit_rule_compliance.py` (0 leaks / 0 failures across 36 files), และ `python atf.py translate --dry-run` (Pass 100%)
+- [x] **Task 32.35: Universal ATF Process Watchdog & Force Auto-Shutdown Guard (`python atf.py watchdog`)**
+  - สร้าง [[src/atf/tools/atf_watchdog.py]](file:///d:/Agentic%20Translation%20Framework%20(ATF)%20Project/src/atf/tools/atf_watchdog.py) และผูกเข้ากับ [[atf.py]](file:///d:/Agentic%20Translation%20Framework%20(ATF)%20Project/atf.py) (`python atf.py watchdog`): เฝ้าดูโพรเซส ATF ที่กำลังรันอยู่แบบไม่ต้องรันงานใหม่ เมื่อโพรเซสเป้าหมายหยุดทำงานไม่ว่าจบครบหรือพังกลางทาง จะรอ Flush ดิสก์ 5 วินาที, บันทึก `tlas/logs/watchdog.log`, และสั่ง `shutdown /s /f /t <grace>` (Shut down Anyway) รองรับ `--grace`, `--interval`, `--match`, `--pid`, `--stall-minutes`, `--dry-run`
+  - ผ่านการ Verify ด้วย `py_compile`, `tests/audit_rule_compliance.py` (0 leaks / 0 failures across 37 files), และ `python atf.py watchdog --dry-run` จับโพรเซส `translate` จริงได้แม่นยำ 100%
+- [x] **Task 32.36: Lossless Prompt Compaction, Pre-Send Character Budget Guard & Optimal Batch Calibration (`--max-items 150`, `--max-prompt-chars 50000`)**
+  - อัปเกรด `format_glossary_for_prompt()` ใน `src/atf/core/glossary_scanner.py` เป็นรูปแบบ Compact Lossless 100% (คงชื่อ, `<actor id="..."/>`, เพศ, บทบาท, สรรพนามพื้นฐาน, Pairwise Rules ทุกคู่, Dic, SFX/Stage-Action และกฎ `*...*` 1:1 ครบทุกบิต พร้อมยุบ elongated alias spam แบบสากล) ลดขนาดบล็อก Glossary ลง ~39–43% (~9,000–10,500 ตัวอักษร/Batch)
+  - เปลี่ยน JSON Payload ใน `src/atf/tools/chatgpt_translator_runner.py` จาก `indent=2` เป็น Compact 1-item-per-line JSON ลดช่องว่างส่วนเกิน ~7,000–10,000 ตัวอักษร
+  - ติดตั้ง `PromptTooLongError` (Fast-Bisect ทันทีโดยไม่เสียเวลา Retry 3 รอบและไม่เปลือง New Chat), **Pre-Send Character Budget Guard** (`--max-prompt-chars 50000`, คำนวณทั้ง Prompt #1 + Master System และ Prompt #2+ แบบแยกตามจริง พร้อมสแกน Glossary ใหม่เฉพาะครึ่งนั้นเมื่อแบ่ง), และ Char-Budget Packing (`_chunk_items_by_budget`)
+  - ปรับค่าเริ่มต้นเป็น `--max-items 150`, `--tokens 20000`, `--max-prompt-chars 50000` (ผ่านการคำนวณจริงบน 28,075 แถวที่เหลือ: Prompt #1 avg 46,024 / max 51,703, Prompt #2+ avg 34,033 / max 39,712 -> 0% ล้นเพดาน)
+  - ผ่านการ Verify ด้วย `py_compile`, `tests/audit_rule_compliance.py` (0 leaks / 0 failures across 37 files), และ Benchmark จริงบนข้อมูล 28,075 แถวที่เหลือบนดิสก์
+- [x] **Task 32.37: Fix Multilingual Resume Re-Translation Loop (`Initial == Original` Guard)**
+  - แก้ไขเงื่อนไข `is_untranslated` ในทั้ง `translate_empty_rows()` และ `translate_plugins_csv()` ของ `src/atf/tools/chatgpt_translator_runner.py`: เลิกตีความว่า `init_text == orig_text` คือยังไม่ได้แปลสำหรับข้อความที่ไม่มี CJK/ญี่ปุ่น (ป้องกันไม่ให้วนแปลซ้ำ Plugin config keys `file%1.rpgsave`/`0xffffff`/`Kibo_Intro`, ชื่อ EN ที่ล็อกไว้, และรหัส System/Asset `Scene24_F1` กว่า 1,309 แถวทุกครั้งที่ Resume) โดยยังคงดักจับกรณี CJK/ญี่ปุ่นตกค้าง 100%
+  - ผ่านการ Verify ด้วย `py_compile`, `tests/audit_rule_compliance.py`, และ Read-only Resume Scan Check (0 Plugin rows ซ้ำ, 0 Track A rows ซ้ำ, เหลือเฉพาะแถวว่างจริง 100%)
+- [x] **Task 32.38: Universal Technical Asset Identifier Auto-Shield (`is_technical_asset_identifier()`)**
+  - เพิ่ม `ChatGPTTranslatorRunner.is_technical_asset_identifier()` ใน `src/atf/tools/chatgpt_translator_runner.py` ตรวจจับรหัสไฟล์/ซีน/สคริปต์ภายในแบบสากล (`snake_case` IDs เช่น `Scene21_W3S`, `BonusV5_1`, `Minigame_Clip`, เศษ JS `"Scene40_E1V);`, ชื่อไฟล์นามสกุล media/save, ค่าสี Hex) แล้ว Auto-Resolve คงค่าต้นฉบับทันทีใน 0.001 วินาทีโดยไม่ส่งเข้า ChatGPT (ประหยัดเวลาและป้องกันเกมแครชตาม `[RULE_DISPLAYABLE_USER_EXPERIENCE_ONLY]`)
+  - ตรวจสอบจริงบน 28,075 แถวที่เหลือ: คัดแยกและปกป้องได้ 275/275 แถว (Precision 100%, 0 False Positives) เหลือเฉพาะบทสนทนาจริง 27,800 แถว
+- [x] **Task 32.39: Eliminate Contradictory "without transliteration" Prompt Rule & Upgrade Tag-Safe Thai Character Name Auto-Enforcement**
+  - แก้ไขคำสั่งขัดแย้งเดิมใน `MASTER_SYSTEM_INSTRUCTION` (บรรทัด 120) และ `_translate_single_with_literary_softening` ที่สั่ง `without transliteration` ให้บังคับใช้คำแปลไทยตาม `[RELEVANT GLOSSARY]` และเพิ่มข้อ `4.1. MANDATORY CHARACTER & GLOSSARY NAMES (1:1 THAI LOCK)` ใน `MINI_SYSTEM_INVARIANT` เพื่อให้ทุกรอบ Follow-up Prompt ปฏิบัติตาม 100%
+  - อัปเกรด `enforce_glossary_in_translation()` ใน `src/atf/tools/chatgpt_translator_runner.py` ให้รองรับการซ่อมชื่อตัวละครที่ Glossary แปลเป็นไทย (`th != name` แบบ Tag-Safe ข้าม `<...>`, `\N<...>`, `\N[n]` และเรียงชื่อยาวไปสั้นกัน substring ซ้อนทับ) ทั้งในประโยคไทยและชื่อเดี่ยว (`Freddie?` -> `เฟรดดี้?`)
+  - ผ่านการ Verify ด้วย `py_compile`, `tests/audit_rule_compliance.py` (0 leaks / 0 failures across 37 files), และ Unit Tests ทดสอบครบทุกกรณี (Tag preservation, substring safety `Emilie` vs `Emi`, technical ID safety `Scene20_Anna1`)
+- [x] **Task 32.40: Full Post-Translation CSV Quality Audit & Automated Repair (`35` Re-Translate Rows + Character Names + `\N[id]` Restoration)**
+  - ตรวจสอบ Enriched CSV (`53,197` แถว) พบ: งานแปลรอบหลักจบ 100% (`0` แถวว่าง, `0` CJK, `0` Refusal/Prohibited Content, `0` Non-Displayable modified)
+  - ซ่อมแซมไฟล์ Enriched CSV แบบ Atomic Write (พร้อมสำรอง `.pre_repair_bak`):
+    1) ล้าง `****` (`34` แถว) + แถวผสมอังกฤษที่ยังแปลไม่ครบ (Row `15397`: `*Pulling even harder*...*Spitting cum*`) รวม **`35` แถว** ให้ว่างเพื่อส่งแปลใหม่ใน 1 Batch
+    2) ซ่อมชื่อตัวละครที่หลุดเป็นอังกฤษทั้งในบทสนทนา (`63` แถว) และ UI/Quest Hint (`extra_fixed`) ให้เป็นชื่อไทยตาม Glossary 100% (`0` แถวหลุดคงเหลือ)
+    3) กู้คืนตัวแปร `\N[1]` / `\N[2]` ที่ถูกแปลงเป็นชื่อตรงตัวกลับมา **`749` แถว** (เหลือ `27` แถวที่ไม่พบชื่อในประโยค)

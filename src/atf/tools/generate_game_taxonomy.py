@@ -45,44 +45,58 @@ def load_json_safe(filepath: str) -> Any:
     return None
 
 
-def generate_game_taxonomy():
+def generate_game_taxonomy(force: bool = False):
     manifest = load_manifest()
     project_name = manifest.get("project_name", "Game Localization")
     tlas_dir = manifest.get("output_tlas_dir") or os.path.join(WORKSPACE_ROOT, "data", "tlas")
     output_taxonomy_path = manifest.get("output_taxonomy_json") or os.path.join(tlas_dir, "taxonomy.json")
 
     print("=" * 80)
-    print("      ATF GAME-SPECIFIC TAXONOMY GENERATOR (v6.0 - Clean Schema)      ")
+    print("      ATF GAME-SPECIFIC TAXONOMY GENERATOR (v7.0 - Full Schema Safe)      ")
     print("=" * 80)
     print(f"[*] Template Source: {TEMPLATE_TAXONOMY_PATH}")
     print(f"[*] Target Output:   {output_taxonomy_path}")
 
-    # โหลด Template Taxonomy
+    # โหลด Template Taxonomy ฉบับสมบูรณ์ (รวม pronoun_options, formality_levels, pronoun_mapping_rules)
     template_data = load_json_safe(TEMPLATE_TAXONOMY_PATH)
     if not template_data:
         print(f"[ERROR] Template taxonomy not found at: {TEMPLATE_TAXONOMY_PATH}")
         sys.exit(1)
 
-    # สร้าง Taxonomy เฉพาะเกม
-    game_taxonomy = {
-        "_metadata": {
-            "version": "6.0",
-            "game_project": project_name,
-            "description": "ATF Universal 4D Narrative & Relationship Taxonomy Specification"
-        },
-        "categories": template_data.get("categories", {}),
-        "tags": template_data.get("tags", {})
+    existing_data = load_json_safe(output_taxonomy_path) or {}
+    if existing_data.get("pronoun_options") and not force:
+        print(f"ℹ️ [Preserved Existing Taxonomy] พบไฟล์ {output_taxonomy_path} ที่มี pronoun_options อยู่แล้ว (ใช้ --force หากต้องการรีเซ็ตจากแม่แบบ)")
+        return
+
+    # สร้าง/เติมเต็ม Taxonomy เฉพาะเกมโดยคงโครงสร้างครบทุก Section (Non-Destructive Merge)
+    game_taxonomy = dict(template_data)
+    game_taxonomy["_metadata"] = {
+        **(template_data.get("_metadata") if isinstance(template_data.get("_metadata"), dict) else {}),
+        "version": "7.0",
+        "game_project": project_name,
+        "description": "ATF Universal 4D Narrative, Relationship & Pronoun Taxonomy Specification",
     }
+    if isinstance(existing_data.get("categories"), dict) and existing_data["categories"]:
+        game_taxonomy["categories"] = existing_data["categories"]
+    if isinstance(existing_data.get("tags"), dict) and existing_data["tags"]:
+        game_taxonomy["tags"] = existing_data["tags"]
 
     os.makedirs(os.path.dirname(output_taxonomy_path), exist_ok=True)
-    with open(output_taxonomy_path, "w", encoding="utf-8") as f:
+    tmp_path = output_taxonomy_path + ".tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
         json.dump(game_taxonomy, f, ensure_ascii=False, indent=2)
+    os.replace(tmp_path, output_taxonomy_path)
 
-    print(f"[✔] Successfully compiled clean Taxonomy with {len(game_taxonomy['categories'])} Core Categories.")
+    po = game_taxonomy.get("pronoun_options", {})
+    print(f"[✔] Successfully compiled full Taxonomy ({len(game_taxonomy.get('categories', {}))} Categories | self={len(po.get('self', []))} / target={len(po.get('target', []))} / ending={len(po.get('ending', []))}).")
     print("=" * 80)
     print(f"💾 Saved Game Taxonomy: {output_taxonomy_path}\n")
 
 
 if __name__ == "__main__":
-    generate_game_taxonomy()
+    import argparse
+    parser = argparse.ArgumentParser(description="ATF Game-Specific Taxonomy Generator (v7.0)")
+    parser.add_argument("--force", action="store_true", help="Overwrite existing taxonomy.json from universal template")
+    args = parser.parse_args()
+    generate_game_taxonomy(force=args.force)
 

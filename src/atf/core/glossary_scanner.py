@@ -6,26 +6,77 @@ Glossary Scanner Module for ATF
 
 import os
 import re
+import csv
 import json
 import logging
-from typing import Dict, List, Any, Optional
+from typing import Dict, List, Any, Optional, Set
+
+from atf.core.speaker_tag_parser import (
+    ALL_SPEAKER_STYLES,
+    detect_speaker_tag_style,
+    load_actor_id_map,
+    split_speaker_and_action,
+)
 
 logger = logging.getLogger("GlossaryScanner")
 
 class GlossaryScanner:
-    def __init__(self, glossary_path: Optional[str] = None, profiles_dir: Optional[str] = None, matrix_path: Optional[str] = None):
+    def __init__(
+        self,
+        glossary_path: Optional[str] = None,
+        profiles_dir: Optional[str] = None,
+        matrix_path: Optional[str] = None,
+        dic_glossary_path: Optional[str] = None,
+        sfx_glossary_path: Optional[str] = None,
+        game_data_dir: Optional[str] = None
+    ):
         base_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
+        manifest_path = os.path.join(base_dir, "data", "project_manifest.json")
+        manifest = {}
+        if os.path.exists(manifest_path):
+            try:
+                with open(manifest_path, "r", encoding="utf-8") as mf:
+                    manifest = json.load(mf)
+            except Exception:
+                pass
         
+        out_tlas = manifest.get("output_tlas_dir")
+        if game_data_dir is None:
+            game_data_dir = manifest.get("game_data_directory")
+
+        self.actor_id_map: Dict[str, str] = load_actor_id_map(game_data_dir) if game_data_dir else {}
+        self.name_to_actor_ids: Dict[str, List[str]] = {}
+        for aid, aname in self.actor_id_map.items():
+            self.name_to_actor_ids.setdefault(aname.lower(), []).append(aid)
+        self._raw_csv_path: str = manifest.get("raw_pre_csv") or manifest.get("output_processed_csv", "")
+        self.alias_mapping_path: Optional[str] = manifest.get("output_alias_mapping_json") or (
+            os.path.join(out_tlas, "alias_mapping.json") if out_tlas else None
+        )
+        self.speaker_actions: Dict[str, Any] = {}
+        self.detected_speaker_styles: Set[str] = set()
+
         if glossary_path is None:
-            glossary_path = os.path.join(base_dir, "data", "tlas", "tlas_glossary.json")
+            glossary_path = manifest.get("output_glossary_json") or os.path.join(base_dir, "data", "tlas", "tlas_glossary.json")
         if profiles_dir is None:
-            profiles_dir = os.path.join(base_dir, "data", "tlas", "profiles")
+            profiles_dir = manifest.get("output_profiles_dir") or os.path.join(base_dir, "data", "tlas", "profiles")
         if matrix_path is None:
-            matrix_path = os.path.join(base_dir, "data", "tlas", "global_pronoun_matrix.json")
+            matrix_path = manifest.get("output_pronoun_matrix_json") or os.path.join(base_dir, "data", "tlas", "global_pronoun_matrix.json")
+        if dic_glossary_path is None:
+            if out_tlas and os.path.exists(os.path.join(out_tlas, "dic_glossary.json")):
+                dic_glossary_path = os.path.join(out_tlas, "dic_glossary.json")
+            elif os.path.exists(os.path.join(base_dir, "data", "tlas", "dic_glossary.json")):
+                dic_glossary_path = os.path.join(base_dir, "data", "tlas", "dic_glossary.json")
+        if sfx_glossary_path is None:
+            if out_tlas and os.path.exists(os.path.join(out_tlas, "sfx_glossary.json")):
+                sfx_glossary_path = os.path.join(out_tlas, "sfx_glossary.json")
+            elif os.path.exists(os.path.join(base_dir, "data", "tlas", "sfx_glossary.json")):
+                sfx_glossary_path = os.path.join(base_dir, "data", "tlas", "sfx_glossary.json")
             
         self.glossary_path = glossary_path
         self.profiles_dir = profiles_dir
         self.matrix_path = matrix_path
+        self.dic_glossary_path = dic_glossary_path
+        self.sfx_glossary_path = sfx_glossary_path
         
         self.glossary_data: Dict[str, Any] = {}
         self.characters: Dict[str, Any] = {}
@@ -38,13 +89,17 @@ class GlossaryScanner:
         self.specific_pair_rules: List[Dict[str, Any]] = []
         self.demographic_rules: List[Dict[str, Any]] = []
         self._profile_cache: Dict[str, Any] = {}
+        self.dic_glossary_data: Dict[str, Any] = {}
+        self.sfx_glossary_data: Dict[str, Any] = {}
         
         # Regex map สำหรับการสแกนแบบ Whole-word case-insensitive
         self._compiled_regexes: Dict[str, List[tuple]] = {
             "Places": [],
             "Items": [],
             "Characters": [],
-            "System": []
+            "System": [],
+            "Dictionary": [],
+            "SFX": []
         }
         
         self.load_glossary()
@@ -111,10 +166,86 @@ class GlossaryScanner:
             return
 
         self.characters = self.glossary_data.get("Characters", {})
+        self.speaker_actions = self.glossary_data.get("Speaker_Actions", {})
         self.items = self.glossary_data.get("Items", {})
         self.places = self.glossary_data.get("Places", {})
         self.skills = self.glossary_data.get("Skills", {})
         self.system_ui = self.glossary_data.get("System_UI", {})
+
+        # โหลดและผสาน alias_mapping.json (manual_aliases + confirmed_aliases) เข้า Characters อัตโนมัติ
+        if self.alias_mapping_path and os.path.exists(self.alias_mapping_path):
+            try:
+                with open(self.alias_mapping_path, "r", encoding="utf-8-sig") as af:
+                    amap = json.load(af)
+
+                def _attach_alias_entry(canon_str: str, alias_str: str, alias_type: str = "alias", alias_th: str = ""):
+                    if not canon_str or not alias_str or canon_str not in self.characters:
+                        return
+                    cinfo = self.characters[canon_str]
+                    if not isinstance(cinfo, dict):
+                        return
+                    cur = cinfo.setdefault("aliases", [])
+                    if not isinstance(cur, list):
+                        cur = []
+                        cinfo["aliases"] = cur
+                    existing_lows = {
+                        (x.get("name", "").lower() if isinstance(x, dict) else str(x).lower())
+                        for x in cur
+                    }
+                    if alias_str.lower() not in existing_lows:
+                        cur.append({
+                            "name": alias_str,
+                            "type": alias_type or "alias",
+                            "th": alias_th or cinfo.get("th", ""),
+                        })
+
+                manual_map = amap.get("manual_aliases", {})
+                if isinstance(manual_map, dict):
+                    for m_canon, m_entries in manual_map.items():
+                        if not isinstance(m_canon, str) or m_canon.startswith("_") or not isinstance(m_entries, list):
+                            continue
+                        for m_ent in m_entries:
+                            if isinstance(m_ent, str) and m_ent.strip():
+                                _attach_alias_entry(m_canon.strip(), m_ent.strip(), "manual_alias", "")
+                            elif isinstance(m_ent, dict) and m_ent.get("alias"):
+                                _attach_alias_entry(
+                                    m_canon.strip(),
+                                    str(m_ent["alias"]).strip(),
+                                    str(m_ent.get("type", "manual_alias")).strip().lower(),
+                                    str(m_ent.get("th", "")).strip(),
+                                )
+
+                for item in amap.get("confirmed_aliases", []):
+                    if not isinstance(item, dict):
+                        continue
+                    _attach_alias_entry(
+                        (item.get("canonical") or "").strip(),
+                        (item.get("alias") or "").strip(),
+                        item.get("type", "alias"),
+                        item.get("th", ""),
+                    )
+            except Exception as e:
+                logger.warning(f"Could not load alias_mapping.json: {e}")
+
+        meta_styles = self.glossary_data.get("_metadata", {}).get("detected_speaker_styles")
+        if isinstance(meta_styles, list) and meta_styles:
+            self.detected_speaker_styles = set(meta_styles)
+        elif self._raw_csv_path and os.path.exists(self._raw_csv_path):
+            try:
+                sample_texts = []
+                with open(self._raw_csv_path, "r", encoding="utf-8-sig", errors="replace") as cf:
+                    rdr = csv.reader(cf)
+                    next(rdr, None)
+                    for i, r in enumerate(rdr):
+                        if r and r[0].strip():
+                            sample_texts.append(r[0].strip())
+                        if i >= 5000:
+                            break
+                self.detected_speaker_styles = detect_speaker_tag_style(sample_texts)
+            except Exception:
+                self.detected_speaker_styles = set(ALL_SPEAKER_STYLES)
+        else:
+            self.detected_speaker_styles = set(ALL_SPEAKER_STYLES)
 
         # โหลด Global Pronoun Matrix สากล (ถ้ามี)
         self.specific_pair_rules = []
@@ -135,10 +266,35 @@ class GlossaryScanner:
             except Exception as e:
                 logger.warning(f"Could not load global pronoun matrix: {e}")
 
+        # โหลด Custom Dictionary & Adult Lexicon (dic_glossary.json)
+        self.dic_glossary_data = {}
+        if self.dic_glossary_path and os.path.exists(self.dic_glossary_path):
+            try:
+                with open(self.dic_glossary_path, "r", encoding="utf-8") as df:
+                    raw_dic = json.load(df)
+                    dic_content = raw_dic.get("dictionary", raw_dic)
+                    self.dic_glossary_data = {k: v for k, v in dic_content.items() if not k.startswith("_")}
+                logger.info(f"Loaded {len(self.dic_glossary_data)} custom dictionary/adult terms from {self.dic_glossary_path}")
+            except Exception as e:
+                logger.warning(f"Could not load custom dictionary: {e}")
+
+        # โหลด Contextual SFX & Onomatopoeia (sfx_glossary.json)
+        self.sfx_glossary_data = {}
+        if self.sfx_glossary_path and os.path.exists(self.sfx_glossary_path):
+            try:
+                with open(self.sfx_glossary_path, "r", encoding="utf-8") as sf:
+                    raw_sfx = json.load(sf)
+                    sfx_content = raw_sfx.get("sfx_lexicon", raw_sfx.get("onomatopoeia", raw_sfx))
+                    self.sfx_glossary_data = {k: v for k, v in sfx_content.items() if not k.startswith("_")}
+                logger.info(f"Loaded {len(self.sfx_glossary_data)} SFX patterns from {self.sfx_glossary_path}")
+            except Exception as e:
+                logger.warning(f"Could not load SFX glossary: {e}")
+
         self._compile_patterns()
         logger.info(
             f"GlossaryScanner ready: {len(self.characters)} Characters, "
             f"{len(self.items)} Items, {len(self.places)} Places, "
+            f"{len(self.dic_glossary_data)} Custom Terms, {len(self.sfx_glossary_data)} SFX Patterns, "
             f"{len(self.curated_profiles)} Curated Profiles"
         )
 
@@ -189,13 +345,48 @@ class GlossaryScanner:
             for term in sys_sorted if len(term.strip()) > 2
         ]
 
+        # 5. Custom Dictionary & Adult Lexicon (รวม variants และเรียงจากคำยาวไปสั้น)
+        self._compiled_regexes["Dictionary"] = []
+        if self.dic_glossary_data:
+            dic_patterns = []
+            for term, dinfo in self.dic_glossary_data.items():
+                if not term or not term.strip():
+                    continue
+                dic_patterns.append((term, self._create_word_regex(term), dinfo, term))
+                if isinstance(dinfo, dict):
+                    for var in dinfo.get("variants", []) or []:
+                        if isinstance(var, str) and var.strip() and var.strip().lower() != term.lower():
+                            dic_patterns.append((var.strip(), self._create_word_regex(var.strip()), dinfo, term))
+            dic_patterns.sort(key=lambda x: len(x[0]), reverse=True)
+            self._compiled_regexes["Dictionary"] = dic_patterns
+
+        # 6. SFX & Onomatopoeia (รวม variants เช่น *Sluuurp* -> *Slurp* และเรียงจากคำยาวไปสั้น)
+        self._compiled_regexes["SFX"] = []
+        if self.sfx_glossary_data:
+            sfx_patterns = []
+            for term, sinfo in self.sfx_glossary_data.items():
+                if not term or not term.strip():
+                    continue
+                sfx_patterns.append((term, self._create_word_regex(term), sinfo, term))
+                if isinstance(sinfo, dict):
+                    for var in sinfo.get("variants", []) or []:
+                        if isinstance(var, str) and var.strip() and var.strip().lower() != term.lower():
+                            sfx_patterns.append((var.strip(), self._create_word_regex(var.strip()), sinfo, term))
+            sfx_patterns.sort(key=lambda x: len(x[0]), reverse=True)
+            self._compiled_regexes["SFX"] = sfx_patterns
+
     def _create_word_regex(self, term: str) -> re.Pattern:
-        """สร้าง Regex เพื่อจับคำแบบ Whole Word (รองรับเครื่องหมายพิเศษ เช่น 's หรือ +)"""
+        """สร้าง Regex เพื่อจับคำแบบ Whole Word (รองรับเครื่องหมายพิเศษ เช่น 's หรือ + และขอบเขตคำ CJK)"""
         escaped = re.escape(term)
-        # ถ้าเป็นคำภาษาอังกฤษ/ตัวเลข ให้ใช้ word boundary \b
-        # แต่ถ้าเป็นภาษาญี่ปุ่น/CJK ห้ามใช้ \b เพราะในภาษาญี่ปุ่นไม่มีช่องว่างคำ (เช่น 遠藤さん)
+        # 1. ถ้าเป็นคำภาษาอังกฤษ/ตัวเลข ให้ใช้ word boundary \b
         if re.match(r'^[A-Za-z0-9_]+$', term):
             return re.compile(rf'\b{escaped}\b', re.IGNORECASE)
+        # 2. ถ้าเป็นคำคาตาคานะล้วน (เช่น クリ, マンコ) ป้องกันการจับชนข้างในคำอื่น เช่น ビックリ
+        if re.match(r'^[\u30a1-\u30fa]+$', term):
+            return re.compile(rf'(?<![\u30a1-\u30fa]){escaped}(?![\u30a1-\u30fa])', re.IGNORECASE)
+        # 3. ถ้าเป็นคันจิตัวเดียว (เช่น 生) ป้องกันการจับชนข้างในคำประสม เช่น 学生, 小学生
+        if len(term) == 1 and re.match(r'^[\u4e00-\u9fff]$', term):
+            return re.compile(rf'(?<![\u4e00-\u9fff]){escaped}', re.IGNORECASE)
         return re.compile(escaped, re.IGNORECASE)
 
     def scan_text(self, text: str) -> Dict[str, Dict[str, Any]]:
@@ -211,6 +402,12 @@ class GlossaryScanner:
         - Characters: ตัวละครที่เป็น Speakers, Listener และคนที่ถูกเอ่ยถึงในข้อความ
         """
         combined_text = " \n ".join(dialogue_texts)
+
+        # ดึง Actor Variable IDs (\N[id] และ <actor id="id"/>) ก่อนลบแท็กควบคุมเกม
+        # เพื่อให้ระบบรู้จักตัวละครที่ถูกอ้างอิงผ่านตัวแปรของเอนจิน (Data-Driven จาก Actors.json 100%)
+        detected_actor_ids = set(re.findall(r'\\[nN]\[(\d+)\]', combined_text))
+        detected_actor_ids.update(re.findall(r'<\s*actor\s+id=["\']?(\d+)["\']?\s*/?>', combined_text, flags=re.IGNORECASE))
+
         # ลบ Code ควบคุมของเกมเพื่อป้องกัน Regex สับสน
         clean_text = re.sub(r'\\[a-zA-Z]+(?:\[\d+\])?', ' ', combined_text)
         clean_text = re.sub(r'<.*?>', ' ', clean_text)
@@ -218,7 +415,9 @@ class GlossaryScanner:
         matched: Dict[str, Dict[str, Any]] = {
             "Places": {},
             "Items": {},
-            "Characters": {}
+            "Characters": {},
+            "Dictionary": {},
+            "SFX": {}
         }
 
         # 1. สแกน Places ที่ปรากฏในข้อความ
@@ -231,12 +430,33 @@ class GlossaryScanner:
             if regex.search(clean_text):
                 matched["Items"][term] = data
 
-        # 3. รวบรวมตัวละครทั้งหมดในฉาก (Speakers + ผู้ถูกเอ่ยถึง)
+        # 3. สแกน Custom Dictionary & Adult Lexicon ที่ปรากฏในข้อความ (รวม variants -> canonical)
+        for item in self._compiled_regexes.get("Dictionary", []):
+            term, regex, data, canon_term = item if len(item) == 4 else (*item, item[0])
+            if canon_term not in matched["Dictionary"] and regex.search(clean_text):
+                matched["Dictionary"][canon_term] = data
+
+        # 4. สแกน SFX & Onomatopoeia ที่ปรากฏในข้อความ (รวม variants -> canonical)
+        for item in self._compiled_regexes.get("SFX", []):
+            term, regex, data, canon_term = item if len(item) == 4 else (*item, item[0])
+            if canon_term not in matched["SFX"] and regex.search(clean_text):
+                matched["SFX"][canon_term] = data
+
+        # 5. รวบรวมตัวละครทั้งหมดในฉาก (Speakers + Actor Variable Tags + ผู้ถูกเอ่ยถึง)
         context_char_names = set()
         if speakers:
             for spk in speakers:
                 if spk:
-                    context_char_names.add(spk.strip())
+                    s_clean = spk.strip()
+                    m_var = re.fullmatch(r'\\[nN]\[(\d+)\]', s_clean)
+                    if m_var and m_var.group(1) in self.actor_id_map:
+                        context_char_names.add(self.actor_id_map[m_var.group(1)])
+                    else:
+                        context_char_names.add(s_clean)
+
+        for aid in detected_actor_ids:
+            if aid in self.actor_id_map:
+                context_char_names.add(self.actor_id_map[aid])
 
         for term, regex, data, canonical_name in self._compiled_regexes["Characters"]:
             if regex.search(clean_text):
@@ -278,7 +498,7 @@ class GlossaryScanner:
         return pdata
 
     def _infer_persona(self, pdata: Dict[str, Any]) -> str:
-        """วิเคราะห์ Persona Category (THUG_VULGAR, CALM_POLITE, CHARMING_MANIPULATIVE, ELDER_AFFECTIONATE, CHILD_POLITE)"""
+        """วิเคราะห์ Persona Category (THUG_VULGAR, CASUAL_FRIENDLY, CALM_POLITE, CHARMING_MANIPULATIVE, ELDER_AFFECTIONATE, CHILD_POLITE)"""
         if not pdata:
             return "CALM_POLITE"
         if "demographic_persona" in pdata:
@@ -286,20 +506,27 @@ class GlossaryScanner:
 
         ident = pdata.get("identity", {})
         age = ident.get("age", "").upper()
+
+        bs = pdata.get("base_state", {})
+        per_tags = [x.get("tag", "") for x in bs.get("personality", []) if isinstance(x, dict)]
+        hab_tags = [x.get("tag", "") for x in bs.get("speech_habit", []) if isinstance(x, dict)]
+        primary_tag = per_tags[0] if per_tags else ""
+        all_tags = set(per_tags + hab_tags)
+
+        if primary_tag in ("PER_SOC_VULGAR", "PER_SOC_RUDE", "PER_SOC_ARROGANT", "PER_SOC_PEEPING") or any(
+            t in all_tags for t in ("PER_SOC_VULGAR", "PER_SOC_ARROGANT", "PER_SOC_PEEPING", "SPR_SLANG", "SPR_BLUNT")
+        ):
+            return "THUG_VULGAR"
+        if any(t in all_tags for t in ("PER_SOC_CHARMING", "PER_MIND_MANIPULATIVE", "SPR_SMOOTH_TALK")):
+            return "CHARMING_MANIPULATIVE"
         if age == "CHILD":
             return "CHILD_POLITE"
         if age == "ELDER":
             return "ELDER_AFFECTIONATE"
-
-        bs = pdata.get("base_state", {})
-        per_tags = [x.get("tag", "") for x in bs.get("personality", [])]
-        hab_tags = [x.get("tag", "") for x in bs.get("speech_habit", [])]
-        all_tags = set(per_tags + hab_tags)
-
-        if any(t in all_tags for t in ["PER_SOC_VULGAR", "PER_SOC_ARROGANT", "PER_SOC_PEEPING", "SPR_SLANG", "SPR_BLUNT"]):
-            return "THUG_VULGAR"
-        if any(t in all_tags for t in ["PER_SOC_CHARMING", "PER_MIND_MANIPULATIVE", "SPR_SMOOTH_TALK"]):
-            return "CHARMING_MANIPULATIVE"
+        if primary_tag in ("PER_SOC_POLITE", "PER_VIBE_SERIOUS"):
+            return "CALM_POLITE"
+        if primary_tag in ("PER_SOC_CASUAL", "PER_VIBE_CHEERFUL", "PER_SOC_PLAYFUL"):
+            return "CASUAL_FRIENDLY"
 
         return "CALM_POLITE"
 
@@ -460,13 +687,67 @@ class GlossaryScanner:
 
         return info
 
+    @staticmethod
+    def _format_compact_aliases(raw_aliases: list, canonical_name: str, th_name: str) -> str:
+        """
+        Format aliases compactly without losing any distinct nickname/title/typo:
+        - Preserves 100% of distinct aliases and aliases with custom Thai spellings.
+        - Collapses repetitive letter-elongated variants (e.g., 3+ consecutive identical chars
+          mapping to the same Thai name) to at most 2 examples + count to prevent prompt bloat.
+        """
+        if not isinstance(raw_aliases, list) or not raw_aliases:
+            return ""
+
+        distinct_parts = []
+        elongated_samples = []
+        seen_lower = {canonical_name.lower()}
+
+        for a_obj in raw_aliases:
+            if isinstance(a_obj, dict) and a_obj.get("name"):
+                a_name = str(a_obj["name"]).strip()
+                a_type = str(a_obj.get("type", "") or "").strip()
+                a_th = str(a_obj.get("th") or th_name).strip()
+            elif isinstance(a_obj, str) and a_obj.strip():
+                a_name = a_obj.strip()
+                a_type = ""
+                a_th = th_name
+            else:
+                continue
+
+            if not a_name or a_name.lower() in seen_lower:
+                continue
+            seen_lower.add(a_name.lower())
+
+            is_elongated = bool(re.search(r"(.)\1{2,}", a_name)) and (a_th == th_name)
+            if is_elongated:
+                elongated_samples.append(a_name)
+                continue
+
+            if a_th != th_name:
+                distinct_parts.append(f"`{a_name}`->**{a_th}**")
+            elif a_type and a_type.lower() not in ("alias", "typo", "variant"):
+                distinct_parts.append(f"`{a_name}`({a_type})")
+            else:
+                distinct_parts.append(f"`{a_name}`")
+
+        if elongated_samples:
+            if len(elongated_samples) <= 2:
+                distinct_parts.extend(f"`{s}`" for s in elongated_samples)
+            else:
+                distinct_parts.append(f"`{elongated_samples[0]}`,`{elongated_samples[1]}` (+{len(elongated_samples) - 2} elongated)")
+
+        return ", ".join(distinct_parts)
+
     def format_glossary_for_prompt(self, matched: Dict[str, Dict[str, Any]]) -> str:
         """
-        แปลงคำศัพท์และ Character Profiles ที่ Match ได้เป็น Markdown Block ชัดเจนสำหรับส่งเข้า Prompt ให้ LLM:
-        1. Character Names (MANDATORY 1:1 Name Mapping)
+        แปลงคำศัพท์และ Character Profiles ที่ Match ได้เป็น Compact Markdown Block (100% Lossless)
+        สำหรับส่งเข้า Prompt ให้ LLM:
+        1. Character Names (1:1 Lock + Engine Variable Tags + Aliases)
         2. Places & Locations (ถ้ามี)
         3. Items & Objects (ถ้ามี)
-        4. Character Speech Profiles & Relationship Dynamics (STRICT PRONOUNS & TONE)
+        4. Character Speech Profiles & Pairwise Pronouns (STRICT PRONOUNS & TONE)
+        5. Custom Dictionary & Adult Lexicon (ถ้ามี)
+        6. Contextual SFX, Onomatopoeia & Stage-Action Cues (ถ้ามี)
         (ไม่ใส่หมวด System / Skills ตามข้อกำหนด)
         """
         sections = []
@@ -475,36 +756,42 @@ class GlossaryScanner:
         places = matched.get("Places", {})
         items = matched.get("Items", {})
 
-        # 1. Character Names (MANDATORY 1:1 Name Translation - STRICT NO TRANSLITERATION)
+        # 1. Character Names (MANDATORY 1:1 LOCK - Compact Lossless Format)
         if chars:
             name_lines = [
-                "- **Character Names (MANDATORY 1:1 Name Translation - Use exact Thai spelling specified)**:"
+                "- **Character Names (1:1 LOCK; keep exact spelling, keep `<actor id=\"n\"/>` tags intact & apply that character's profile):**"
             ]
             for name, cinfo in chars.items():
                 th_name = cinfo.get("th", name)
+                actor_ids = self.name_to_actor_ids.get(name.lower(), [])
+                extra_notes = []
+                if actor_ids:
+                    tags_display = ",".join(f'`<actor id="{aid}"/>`' for aid in actor_ids)
+                    extra_notes.append(f"var:{tags_display}")
+
+                raw_aliases = self.characters.get(name, {}).get("aliases", [])
+                alias_str = self._format_compact_aliases(raw_aliases, name, th_name)
+                if alias_str:
+                    extra_notes.append(f"aka:{alias_str}")
+
+                note_suffix = (" | " + " | ".join(extra_notes)) if extra_notes else ""
                 if th_name == name:
-                    name_lines.append(f"  * `{name}` -> **{th_name}** (MUST remain '{th_name}' in English - DO NOT transliterate to Thai)")
+                    name_lines.append(f"  * `{name}`->**{th_name}** (keep EN){note_suffix}")
                 else:
-                    name_lines.append(f"  * `{name}` -> **{th_name}**")
+                    name_lines.append(f"  * `{name}`->**{th_name}**{note_suffix}")
             sections.append("\n".join(name_lines))
 
-        # 2. Places & Locations (Hard-Locked 1:1) - แสดงเฉพาะเมื่อมีในบทสนทนา
+        # 2. Places & Locations (Hard-Locked 1:1)
         if places:
-            place_lines = ["- **Places & Locations (MANDATORY 1:1 LOCK - Exact Thai translation only)**:"]
-            for name, pinfo in places.items():
-                th_name = pinfo.get("th", "")
-                place_lines.append(f"  * `{name}` -> **{th_name}**")
-            sections.append("\n".join(place_lines))
+            place_items = [f"`{name}`->**{pinfo.get('th', '')}**" for name, pinfo in places.items()]
+            sections.append("- **Places (1:1 LOCK):** " + " | ".join(place_items))
 
-        # 3. Items (Hard-Locked 1:1) - แสดงเฉพาะเมื่อมีในบทสนทนา
+        # 3. Items (Hard-Locked 1:1)
         if items:
-            item_lines = ["- **Items (MANDATORY 1:1 LOCK - Exact Thai translation only)**:"]
-            for name, iinfo in items.items():
-                th_name = iinfo.get("th", "")
-                item_lines.append(f"  * `{name}` -> **{th_name}**")
-            sections.append("\n".join(item_lines))
+            item_entries = [f"`{name}`->**{iinfo.get('th', '')}**" for name, iinfo in items.items()]
+            sections.append("- **Items (1:1 LOCK):** " + " | ".join(item_entries))
 
-        # 4. Character Speech Profiles & Relationship Dynamics (STRICT PRONOUNS & TONE)
+        # 4. Character Speech Profiles & Relationship Dynamics (STRICT PRONOUNS & TONE - Compact 1-2 lines/char)
         profile_lines = []
         for name, cinfo in chars.items():
             has_profile = bool(
@@ -518,61 +805,99 @@ class GlossaryScanner:
                 continue
 
             th_name = cinfo.get("th", name)
-            profile_lines.append(f"  * `{name}` ({th_name}):")
-            
-            # บรรทัดเพศและบทบาท
+            name_hdr = f"`{name}`" if th_name == name else f"`{name}`({th_name})"
+
             meta_parts = []
             if cinfo.get("gender"):
-                meta_parts.append(f"เพศ: {cinfo['gender']}")
+                meta_parts.append(str(cinfo["gender"]))
             if cinfo.get("role"):
-                meta_parts.append(f"บทบาท: {cinfo['role']}")
-            if meta_parts:
-                profile_lines.append(f"    - {' | '.join(meta_parts)}")
+                meta_parts.append(str(cinfo["role"]))
+            meta_str = f" [{' | '.join(meta_parts)}]" if meta_parts else ""
 
-            # บรรทัดสรรพนาม
             pro_parts = []
             if cinfo.get("self_pronoun"):
-                pro_parts.append(f"แทนตัวเอง = **{cinfo['self_pronoun']}**")
+                pro_parts.append(f"ตัว=**{cinfo['self_pronoun']}**")
             if cinfo.get("target_pronoun"):
-                pro_parts.append(f"เรียกคู่สนทนา = **{cinfo['target_pronoun']}**")
+                pro_parts.append(f"เรียก=**{cinfo['target_pronoun']}**")
             if cinfo.get("third_person_pronoun"):
-                pro_parts.append(f"บุรุษที่ 3 = **{cinfo['third_person_pronoun']}**")
+                pro_parts.append(f"บุรุษ3=**{cinfo['third_person_pronoun']}**")
             elif cinfo.get("pronoun_summary") and not pro_parts:
-                pro_parts.append(f"สรรพนาม: {cinfo['pronoun_summary']}")
-            if pro_parts:
-                profile_lines.append(f"    - คำสรรพนามพื้นฐาน: {' | '.join(pro_parts)}")
-
-            # บรรทัดคำลงท้าย
+                pro_parts.append(f"สรรพนาม={cinfo['pronoun_summary']}")
             if cinfo.get("ending_particle"):
-                profile_lines.append(f"    - คำลงท้าย: **{cinfo['ending_particle']}**")
+                pro_parts.append(f"ท้าย=**{cinfo['ending_particle']}**")
 
-            # บรรทัดบุคลิก/น้ำเสียง
+            line_segments = [f"  * {name_hdr}{meta_str}"]
+            if pro_parts:
+                line_segments.append("base: " + ", ".join(pro_parts))
             if cinfo.get("personality"):
-                profile_lines.append(f"    - บุคลิก/น้ำเสียง: {cinfo['personality']}")
+                line_segments.append(f"โทน: {cinfo['personality']}")
+            profile_lines.append(" | ".join(line_segments))
 
-            # บรรทัดความสัมพันธ์กับตัวละครในฉากนี้
             if cinfo.get("pair_rules"):
-                profile_lines.append(f"    - ความสัมพันธ์กับตัวละครในฉากนี้:")
+                pair_chunks = []
                 for rule in cinfo["pair_rules"]:
                     tgt = rule["target"]
                     r_parts = []
                     if rule.get("self_pronoun"):
-                        r_parts.append(f"แทนตัวเอง = **{rule['self_pronoun']}**")
+                        r_parts.append(f"ตัว=**{rule['self_pronoun']}**")
                     if rule.get("target_pronoun"):
-                        r_parts.append(f"เรียกคู่สนทนา = **{rule['target_pronoun']}**")
+                        r_parts.append(f"เรียก=**{rule['target_pronoun']}**")
                     if rule.get("ending_particle"):
-                        r_parts.append(f"คำลงท้าย = **{rule['ending_particle']}**")
-                    profile_lines.append(f"      * กับ `{tgt}`: {' | '.join(r_parts)}")
+                        r_parts.append(f"ท้าย=**{rule['ending_particle']}**")
+                    if r_parts:
+                        pair_chunks.append(f"`{tgt}`({', '.join(r_parts)})")
+                if pair_chunks:
+                    profile_lines.append("    - คู่สนทนา: " + "; ".join(pair_chunks))
 
         if profile_lines:
-            header_profiles = "- **Character Speech Profiles & Relationship Dynamics (STRICT PRONOUNS & TONE)**:\n"
+            header_profiles = "- **Profiles & Pairwise Pronouns (STRICT PRONOUNS & TONE):**\n"
             sections.append(header_profiles + "\n".join(profile_lines))
+
+        # 5. Custom Dictionary & Adult Lexicon (MANDATORY 1:1 LOCK - ZERO EVASION / ZERO DODGING)
+        dict_terms = matched.get("Dictionary", {})
+        if dict_terms:
+            dict_lines = [
+                "- **Custom Dictionary & Adult Lexicon (1:1 LOCK; use exact raw Thai terms in adult scenes, ZERO softening/evasion):**"
+            ]
+            for term, dinfo in dict_terms.items():
+                th_val = dinfo.get("th", "")
+                cat = dinfo.get("category", "")
+                contexts = dinfo.get("contexts", {})
+                prohibited = dinfo.get("prohibited", [])
+
+                cat_suffix = f" ({cat})" if cat else ""
+                segs = [f"  * `{term}`->**{th_val}**{cat_suffix}"]
+                if contexts:
+                    ctx_str = "; ".join(f"[{k}]='{v}'" for k, v in list(contexts.items())[:3])
+                    segs.append(f"ctx: {ctx_str}")
+                if prohibited:
+                    segs.append(f"NO: {', '.join(prohibited)}")
+                dict_lines.append(" | ".join(segs))
+            sections.append("\n".join(dict_lines))
+
+        # 6. Contextual SFX, Onomatopoeia & Stage-Action Cues (STRICT 1:1 *...* WRAPPER SYMMETRY)
+        sfx_terms = matched.get("SFX", {})
+        if sfx_terms:
+            sfx_lines = [
+                "- **SFX & Stage Actions (STRICT 1:1 `*...*` wrapper: keep `*...*` iff source has `*...*`; Stage Action=concise Thai action, Onomatopoeia=Thai sound):**"
+            ]
+            for term, sinfo in sfx_terms.items():
+                contexts = sinfo.get("contexts", {})
+                prohibited = sinfo.get("prohibited", [])
+                kind_tag = "Stage Action" if str(sinfo.get("kind", "")).lower() == "stage_action" else "Onomatopoeia"
+                segs = [f"  * `{term}` [{kind_tag}|{sinfo.get('type', 'SFX')}]"]
+                if contexts:
+                    ctx_str = "; ".join(f"[{k}]='{v}'" for k, v in list(contexts.items())[:3])
+                    segs.append(ctx_str)
+                if prohibited:
+                    segs.append(f"NO: {', '.join(prohibited)}")
+                sfx_lines.append(" | ".join(segs))
+            sections.append("\n".join(sfx_lines))
 
         if not sections:
             return ""
 
         header = "### RELEVANT GLOSSARY & CHARACTER GUIDANCE (MANDATORY 1:1 LOCK):\n"
-        header += "Translate all occurrences of the following terms strictly using the provided Thai equivalents and speak with the exact pronouns specified below:\n"
         return header + "\n\n".join(sections)
 
     def translate_speaker(self, speaker: str) -> str:
@@ -623,54 +948,120 @@ class GlossaryScanner:
 
         return spk_clean
 
-    def translate_speaker_tag(self, prefix: str) -> str:
+    def _translate_action_suffix(self, action_suffix: str) -> str:
+        """แปลส่วน Action/State Suffix ในกล่องชื่อจาก tlas_glossary.json['Speaker_Actions'] หรือ System_UI (Zero Hardcode)"""
+        if not action_suffix:
+            return ""
+        act_clean = action_suffix.strip()
+        for table in (self.speaker_actions, self.system_ui):
+            if not isinstance(table, dict):
+                continue
+            if act_clean in table:
+                th = table[act_clean].get("th", "").strip() if isinstance(table[act_clean], dict) else str(table[act_clean]).strip()
+                if th:
+                    return th
+            act_low = act_clean.lower()
+            for k, v in table.items():
+                if k.lower() == act_low:
+                    th = v.get("th", "").strip() if isinstance(v, dict) else str(v).strip()
+                    if th:
+                        return th
+        # หากยังไม่มีคำแปลใน Glossary ให้คงต้นฉบับไว้ 100% ห้ามตัดทิ้ง
+        return act_clean
+
+    def _translate_tag_inner(self, inner: str) -> str:
         """
-        แปลงทั้งแท็ก Speaker รองรับทุกรูปแบบอย่างสมบูรณ์:
-        - Angle Brackets: '\\n<Dan:>', '<Mayor>', '\\n<\\C[0]Hikari:\\C>'
-        - Lenticular Brackets: '【凛】', '【夫】\\n', '\\n【西原】'
-        - Square Brackets: '[Dan]', '\\n[凛]'
+        แปลเนื้อหาภายใน Speaker Tag โดยแยกส่วน [ชื่อตัวละคร / \\N[id]] และ [Action Suffix]:
+        - คงตัวแปรเอนจิน \\N[id] ไว้ 100% ห้ามแทนที่ด้วยชื่อตายตัว
+        - แปลชื่อตัวละครจาก Characters ใน tlas_glossary.json (คงโค้ดสี \\C[n] ไว้)
+        - แปล Action Suffix จาก Speaker_Actions ใน tlas_glossary.json (หากยังไม่มีคำแปลให้คงไว้ห้ามตัดทิ้ง)
+        """
+        raw_spk_part, canonical_spk, action_suffix = split_speaker_and_action(
+            inner,
+            actor_id_map=self.actor_id_map,
+            known_characters=self.characters.keys(),
+        )
+
+        # 1. จัดการส่วนชื่อผู้พูด
+        translated_spk_part = raw_spk_part
+        if raw_spk_part and not re.search(r"\\[Nn]\[\d+\]", raw_spk_part) and canonical_spk:
+            spk_th = self.translate_speaker(canonical_spk)
+            if spk_th and spk_th != canonical_spk:
+                if canonical_spk in raw_spk_part:
+                    translated_spk_part = raw_spk_part.replace(canonical_spk, spk_th, 1)
+                else:
+                    translated_spk_part = spk_th
+
+        # 2. จัดการส่วน Action/State Suffix (เช่น Thinking..., Writting..., Reading..., plays an audio...)
+        if action_suffix:
+            translated_action = self._translate_action_suffix(action_suffix)
+            if translated_spk_part:
+                return f"{translated_spk_part} {translated_action}"
+            return translated_action
+
+        return translated_spk_part or inner
+
+    def translate_speaker_tag(self, prefix: str, allowed_styles: Optional[Set[str]] = None) -> str:
+        """
+        แปลงทั้งแท็ก Speaker ตามรูปแบบหลักที่ระบบตรวจจับได้ของเกมนั้นๆ (Auto-Detected Style Aware):
+        - rpgm_namebox : '\\N<Name>', '\\Nr<\\N[1] Thinking...>', '\\Nc<Name>'
+        - lenticular   : '【Name】', '【Name】\\n'
+        - angle_colon  : '\\n<Name:>', '\\n<\\C[0]Name:\\C>'
+        - angle_plain  : '<Name>'
+        - square       : '[Name]'
         """
         if not prefix:
             return ""
 
-        # 1. Lenticular Brackets: 【...】
-        m_len = re.match(r"^(\s*\\n|\s*\n)?【([^】]+)】([\s\:\n]*)", prefix)
-        if m_len:
-            lead = m_len.group(1) or ""
-            inner = m_len.group(2)
-            trailing = m_len.group(3) or ""
-            clean_name = re.sub(r"\\[A-Za-z]+(?:\[\d+\])?", "", inner).replace(":", "").strip()
-            if clean_name:
-                spk_th = self.translate_speaker(clean_name)
-                new_inner = inner.replace(clean_name, spk_th)
+        styles = allowed_styles if allowed_styles is not None else (self.detected_speaker_styles or ALL_SPEAKER_STYLES)
+
+        # 1. RPG Maker NameBox: \N<...>, \Nr<...>, \Nc<...>, \Nl<...>, \n<...>
+        if "rpgm_namebox" in styles:
+            m_nb = re.match(r"^(\s*)(\\[Nn][a-zA-Z]{0,2})<([^>\r\n]+)>([\s\:\n]*)", prefix)
+            if m_nb:
+                lead, cmd, inner, trailing = m_nb.group(1), m_nb.group(2), m_nb.group(3), m_nb.group(4)
+                new_inner = self._translate_tag_inner(inner)
+                return f"{lead}{cmd}<{new_inner}>{trailing}"
+
+        # 2. Lenticular Brackets: 【...】
+        if "lenticular" in styles:
+            m_len = re.match(r"^(\s*\\n|\s*\n)?【([^】]+)】([\s\:\n]*)", prefix)
+            if m_len:
+                lead = m_len.group(1) or ""
+                inner = m_len.group(2)
+                trailing = m_len.group(3) or ""
+                new_inner = self._translate_tag_inner(inner)
                 return f"{lead}【{new_inner}】{trailing}"
-            return prefix
 
-        # 2. Angle Brackets: <...>
-        m_ang = re.match(r"^(\s*\\n|\s*\n)?<([^>]+)>([\s\:\n]*)", prefix)
-        if m_ang:
-            lead = m_ang.group(1) or ""
-            inner = m_ang.group(2)
-            trailing = m_ang.group(3) or ""
-            clean_name = re.sub(r"\\[A-Za-z]+(?:\[\d+\])?", "", inner).replace(":", "").strip()
-            if clean_name:
-                spk_th = self.translate_speaker(clean_name)
-                new_inner = inner.replace(clean_name, spk_th)
+        # 3. Angle Brackets with Colon: <Name:>
+        if "angle_colon" in styles:
+            m_ac = re.match(r"^(\s*\\n|\s*\n)?<([^>\r\n]+):>([\s\:\n]*)", prefix)
+            if m_ac:
+                lead = m_ac.group(1) or ""
+                inner = m_ac.group(2)
+                trailing = m_ac.group(3) or ""
+                new_inner = self._translate_tag_inner(inner)
+                return f"{lead}<{new_inner}:>{trailing}"
+
+        # 4. Plain Angle Brackets: <Name>
+        if "angle_plain" in styles:
+            m_ang = re.match(r"^(\s*\\n|\s*\n)?<([^>]+)>([\s\:\n]*)", prefix)
+            if m_ang:
+                lead = m_ang.group(1) or ""
+                inner = m_ang.group(2)
+                trailing = m_ang.group(3) or ""
+                new_inner = self._translate_tag_inner(inner)
                 return f"{lead}<{new_inner}>{trailing}"
-            return prefix
 
-        # 3. Square Brackets: [...] (เมื่อไม่ใช่ RPG Maker control tags เช่น \\C[0], \\V[1])
-        m_sq = re.match(r"^(\s*\\n|\s*\n)?\[([^\]]+)\]([\s\:\n]*)", prefix)
-        if m_sq and not re.match(r"^\\[A-Za-z]+", prefix):
-            lead = m_sq.group(1) or ""
-            inner = m_sq.group(2)
-            trailing = m_sq.group(3) or ""
-            clean_name = re.sub(r"\\[A-Za-z]+(?:\[\d+\])?", "", inner).replace(":", "").strip()
-            if clean_name:
-                spk_th = self.translate_speaker(clean_name)
-                new_inner = inner.replace(clean_name, spk_th)
+        # 5. Square Brackets: [...] (เมื่อไม่ใช่ RPG Maker control tags เช่น \\C[0], \\V[1])
+        if "square" in styles:
+            m_sq = re.match(r"^(\s*\\n|\s*\n)?\[([^\]]+)\]([\s\:\n]*)", prefix)
+            if m_sq and not re.match(r"^\\[A-Za-z]+", prefix):
+                lead = m_sq.group(1) or ""
+                inner = m_sq.group(2)
+                trailing = m_sq.group(3) or ""
+                new_inner = self._translate_tag_inner(inner)
                 return f"{lead}[{new_inner}]{trailing}"
-            return prefix
 
         return prefix
 

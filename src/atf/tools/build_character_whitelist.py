@@ -13,6 +13,7 @@ import sys
 import json
 import csv
 import re
+import difflib
 from collections import Counter
 from typing import Dict, Any, List
 
@@ -23,6 +24,11 @@ if sys.stdout and hasattr(sys.stdout, "reconfigure"):
         pass
 
 WORKSPACE_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../.."))
+SRC_DIR = os.path.join(WORKSPACE_ROOT, "src")
+if SRC_DIR not in sys.path:
+    sys.path.insert(0, SRC_DIR)
+
+from atf.core.speaker_tag_parser import detect_speaker_tag_style, load_actor_id_map, parse_speaker_tag
 MANIFEST_PATH = os.path.join(WORKSPACE_ROOT, "data", "project_manifest.json")
 
 
@@ -43,28 +49,28 @@ def load_json_safe(filepath: str) -> Any:
     return None
 
 
-def count_speaker_dialogues(csv_path: str) -> Counter:
-    """นับจำนวนประโยคพูดของตัวละครแต่ละตัวจาก CSV (ป้องกันการอ่านชนคอลัมน์ Note)"""
+def count_speaker_dialogues(csv_path: str, actor_id_map: Dict[str, str] = None) -> Counter:
+    """นับจำนวนประโยคพูดของตัวละครแต่ละตัวจาก CSV (รองรับ \\N<...>, \\Nr<...>, 【...】 และ \\N[id])"""
     counts = Counter()
     if not csv_path or not os.path.exists(csv_path):
         return counts
 
-    tag_regex = re.compile(r'^[【\[]([^】\]\r\n]+)[】\]]|^<([^:>]+):?>')
-    with open(csv_path, "r", encoding="utf-8") as f:
+    with open(csv_path, "r", encoding="utf-8-sig") as f:
         reader = list(csv.reader(f))
         if not reader:
             return counts
 
         header_lower = [c.strip().lower() for c in reader[0]]
         speaker_idx = header_lower.index("speaker") if "speaker" in header_lower else -1
+        allowed_styles = detect_speaker_tag_style(row[0].strip() for row in reader[1:] if row and row[0].strip())
+        print(f"[*] Auto-Detected Speaker Tag Format(s): {sorted(list(allowed_styles))}")
 
         for row in reader[1:]:
             if not row or not row[0].strip():
                 continue
             text = row[0].strip()
-            m = tag_regex.match(text)
-            if m:
-                spk = m.group(1) or m.group(2)
+            has_tag, _, spk, _ = parse_speaker_tag(text, actor_id_map, allowed_styles=allowed_styles)
+            if has_tag:
                 if spk and spk.strip():
                     counts[spk.strip()] += 1
             elif speaker_idx != -1 and len(row) > speaker_idx:
@@ -73,6 +79,53 @@ def count_speaker_dialogues(csv_path: str) -> Counter:
                     counts[spk_val] += 1
 
     return counts
+
+
+ACTION_OR_META_TAG_RE = re.compile(r'\.\.\.$|\s+-\s+', re.IGNORECASE)
+
+
+def normalize_speaker_counts(raw_counts: Counter, actors_list: List[str]) -> Counter:
+    """
+    รวมชื่อตัวละครที่สะกดต่างกันเฉพาะตัวพิมพ์เล็ก/ใหญ่ และรวมคำสะกดผิดเล็กน้อย (Typo) ของตัวละครหลักแบบ Universal
+    """
+    case_groups: Dict[str, List[tuple]] = {}
+    for spk, cnt in raw_counts.items():
+        case_groups.setdefault(spk.lower(), []).append((spk, cnt))
+
+    actors_lower = {a.lower(): a for a in actors_list}
+    merged = Counter()
+    for low_key, items in case_groups.items():
+        if low_key in actors_lower:
+            canonical = actors_lower[low_key]
+        else:
+            # เลือกรูปสะกดที่มีความถี่สูงสุด (หากเท่ากันเลือกตัวขึ้นต้นพิมพ์ใหญ่)
+            items_sorted = sorted(items, key=lambda x: (-x[1], not x[0][0].isupper(), x[0]))
+            canonical = items_sorted[0][0]
+        merged[canonical] += sum(cnt for _, cnt in items)
+
+    # รวม Typo ระดับ 1-2 ตัวอักษรเข้ากับตัวละครหลักที่มีบทพูด >= 100 และมากกว่า >= 20 เท่า
+    high_freq_names = [n for n, c in merged.items() if c >= 100]
+    to_merge = []
+    for spk, cnt in list(merged.items()):
+        if cnt > 25 or spk in high_freq_names or spk.lower() in actors_lower:
+            continue
+        if ACTION_OR_META_TAG_RE.search(spk):
+            continue
+        for target in high_freq_names:
+            if (
+                spk[0].lower() == target[0].lower()
+                and merged[target] >= cnt * 20
+                and difflib.SequenceMatcher(None, spk.lower(), target.lower()).ratio() >= 0.88
+            ):
+                to_merge.append((spk, target, cnt))
+                break
+
+    for src, dst, cnt in to_merge:
+        merged[dst] += cnt
+        del merged[src]
+        print(f"[*] Merged probable script typo '{src}' ({cnt} lines) -> '{dst}'")
+
+    return merged
 
 
 def build_character_whitelist():
@@ -97,7 +150,9 @@ def build_character_whitelist():
                 actors_list.append(act["name"].strip())
 
     # 2. นับความถี่บทสนทนาจริง
-    speaker_counts = count_speaker_dialogues(csv_path)
+    actor_id_map = load_actor_id_map(data_dir)
+    raw_counts = count_speaker_dialogues(csv_path, actor_id_map=actor_id_map)
+    speaker_counts = normalize_speaker_counts(raw_counts, actors_list)
 
     # รวม Distinct Speakers ทั้งหมด
     all_speakers = set(list(speaker_counts.keys()) + actors_list)
@@ -107,13 +162,15 @@ def build_character_whitelist():
     whitelist_entries = []
     ambient_entries = []
 
-    # เกณฑ์การคัดกรอง (ADR-035 Specification):
-    # - Defined in Actors.json -> CORE
-    # - Dialogue count >= 10 -> CORE / SECONDARY
-    # - Dialogue count 3..9 แต่ไม่ใช่คำสั่งระบบ หรือเครื่องหมาย ? -> SECONDARY
-    # - Dialogue count < 3 หรือ Placeholder/Mob -> AMBIENT (Clean Passthrough)
-    
-    placeholder_patterns = re.compile(r'^[？\?]+$|^システム$|^ナレーション$|^none$', re.IGNORECASE)
+    # เกณฑ์การคัดกรองแบบ Named-First + Scale-Aware (ADR-035 Universal Compliance):
+    # - Generic Role / Occupation / Mob / Action Tag -> ปัดเป็น Ambient Passthrough เสมอแม้มีบทพูดเยอะ
+    # - ตัวละครที่มีชื่อเฉพาะจริง (Named Character) -> รับเข้า Whitelist ตั้งแต่ 2 ประโยคขึ้นไป
+    total_tagged_lines = sum(speaker_counts.values())
+    core_threshold = max(15, int(total_tagged_lines * 0.002))
+    named_min_threshold = 2
+    print(f"[*] Scale-Aware Thresholds (Total Tagged: {total_tagged_lines:,} lines): Core >= {core_threshold}, Named Minor >= {named_min_threshold}")
+
+    placeholder_patterns = re.compile(r'^[？\?]+$|^システム$|^ナレーション$|^none$|^\*.*\*$', re.IGNORECASE)
 
     for spk in sorted(all_speakers, key=lambda x: speaker_counts.get(x, 0), reverse=True):
         count = speaker_counts.get(spk, 0)
@@ -123,22 +180,32 @@ def build_character_whitelist():
             # สัญลักษณ์นิรนาม / ผู้บรรยาย ไม่ต้องทำ Profile
             continue
 
-        if is_actor:
+        is_structural_noise = bool(ACTION_OR_META_TAG_RE.search(spk))
+
+        if is_actor and count > 0:
             category = "Core"
             qualifies = True
             reason = f"Defined in Actors.json (Party Member / Main Actor) | {count} lines"
-        elif count >= 10:
+        elif is_actor and count == 0:
+            category = "Ambient"
+            qualifies = False
+            reason = "Defined in Actors.json but 0 dialogue lines (Unused/Alias slot)"
+        elif is_structural_noise:
+            category = "Ambient"
+            qualifies = False
+            reason = f"Structural Action / Meta Tag ({count} lines) - Clean Passthrough"
+        elif count >= core_threshold:
             category = "Core"
             qualifies = True
-            reason = f"High dialogue presence ({count} lines in script)"
-        elif count >= 4 and not re.match(r'^(男|女|村人|兵士|客|学生)[A-Z0-9]?$', spk):
+            reason = f"High dialogue presence ({count} lines >= {core_threshold})"
+        elif count >= named_min_threshold:
             category = "Secondary"
             qualifies = True
-            reason = f"Unique recurring named character ({count} lines)"
+            reason = f"Named character ({count} lines >= {named_min_threshold})"
         else:
             category = "Ambient"
             qualifies = False
-            reason = f"Low frequency ({count} lines) - Clean Passthrough rule applies"
+            reason = f"Single-line appearance ({count} lines < {named_min_threshold}) - Clean Passthrough rule applies"
 
         entry = {
             "name": spk,

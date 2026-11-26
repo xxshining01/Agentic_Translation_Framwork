@@ -179,6 +179,34 @@ class AtomicPersistenceManager:
         os.replace(temp_file, file_path)
 
 
+def preserve_json_string_wrapper(orig: str, trans: str) -> str:
+    """
+    รักษาโครงสร้าง JSON-encoded string สำหรับพารามิเตอร์แบบ @type note / @type note[]
+    หากต้นฉบับ (orig) เป็น JSON string ที่ครอบด้วย "..." และ json.loads(orig) ได้ str
+    แต่คำแปล (trans) ยังไม่ได้ครอบเป็น JSON string ระบบจะครอบด้วย json.dumps(trans) อัตโนมัติ
+    เพื่อป้องกัน JSON.parse() SyntaxError ใน RPG Maker MV/MZ
+    """
+    orig_s = orig.strip()
+    if not (orig_s.startswith('"') and orig_s.endswith('"') and len(orig_s) >= 2):
+        return trans
+    try:
+        parsed_orig = json.loads(orig_s)
+    except Exception:
+        return trans
+    if not isinstance(parsed_orig, str):
+        return trans
+
+    trans_s = trans.strip()
+    if trans_s.startswith('"') and trans_s.endswith('"') and len(trans_s) >= 2:
+        try:
+            parsed_trans = json.loads(trans_s)
+            if isinstance(parsed_trans, str):
+                return trans_s
+        except Exception:
+            pass
+    return json.dumps(trans, ensure_ascii=False)
+
+
 def normalize_control_codes(text: str) -> str:
     """
     แปลง XML Semantic Tags กลับเป็น Native RPG Maker MV Escape Codes
@@ -224,9 +252,11 @@ def inject_plugin_texts(plugins_js_path=DEFAULT_PLUGINS_JS, csv_path=DEFAULT_INP
                 init = row[1]
                 note = row[4]
                 if init.strip() and init.strip() != orig.strip():
+                    normalized_init = normalize_control_codes(init)
+                    wrapped_init = preserve_json_string_wrapper(orig, normalized_init)
                     translations.append({
                         "orig": orig,
-                        "init": normalize_control_codes(init),
+                        "init": wrapped_init,
                         "path": note
                     })
 

@@ -76,12 +76,19 @@ def normalize_line_breaks(orig_text: str, th_text: str, max_chars_per_line: int 
     return th_text
 
 
-def build_dynamic_canonical_map(workspace_root: str = WORKSPACE_ROOT) -> Dict[str, str]:
+def build_dynamic_canonical_map(tlas_dir: Optional[str] = None, workspace_root: str = WORKSPACE_ROOT) -> Dict[str, str]:
     """
     Dynamically maps Thai translation strings back to Canonical entity names
-    from data/tlas/tlas_glossary.json. Zero hardcoding of character names.
+    from output_tlas_dir/tlas_glossary.json or data/tlas/tlas_glossary.json. Zero hardcoding.
     """
-    glossary_path = os.path.join(workspace_root, "data", "tlas", "tlas_glossary.json")
+    if not tlas_dir:
+        manifest = load_manifest(workspace_root)
+        tlas_dir = manifest.get("output_tlas_dir") or os.path.join(workspace_root, "data", "tlas")
+
+    glossary_path = os.path.join(tlas_dir, "tlas_glossary.json")
+    if not os.path.exists(glossary_path):
+        glossary_path = os.path.join(workspace_root, "data", "tlas", "tlas_glossary.json")
+
     mapping = {}
     if os.path.exists(glossary_path):
         try:
@@ -191,14 +198,20 @@ def process_enrichment(
     input_csv_path: str,
     output_csv_path: str,
     game_data_dir: str,
-    scene_packets_path: str
+    scene_packets_path: str,
+    tlas_dir: Optional[str] = None
 ):
+    if not tlas_dir:
+        manifest = load_manifest(WORKSPACE_ROOT)
+        tlas_dir = manifest.get("output_tlas_dir") or (os.path.dirname(scene_packets_path) if scene_packets_path else os.path.join(WORKSPACE_ROOT, "data", "tlas"))
+
     print("=" * 80)
     print("ATF UNIVERSAL ENRICHED LOCALIZATION CSV GENERATOR")
     print(f"  Input CSV      : {input_csv_path}")
     print(f"  Output CSV     : {output_csv_path}")
     print(f"  Game Data Dir  : {game_data_dir}")
     print(f"  Scene Packets  : {scene_packets_path}")
+    print(f"  TLAS Dir       : {tlas_dir}")
     print("=" * 80)
 
     # 1. Initialize GameDisplayableEngine
@@ -229,8 +242,8 @@ def process_enrichment(
             print(f"[WARN] Could not load scene packets: {e}")
 
     # 3. Build Dynamic Entity & Canonical Maps (Universal, Zero Hardcode)
-    entity_map = build_dynamic_entity_map(WORKSPACE_ROOT)
-    canonical_map = build_dynamic_canonical_map(WORKSPACE_ROOT)
+    entity_map = build_dynamic_entity_map(WORKSPACE_ROOT, tlas_dir=tlas_dir)
+    canonical_map = build_dynamic_canonical_map(tlas_dir=tlas_dir, workspace_root=WORKSPACE_ROOT)
     print(f"[OK] Discovered {len(entity_map)} dynamic entities and {len(canonical_map)} canonical reverse mappings.")
 
     # 4. Read Input CSV
@@ -431,10 +444,47 @@ def process_enrichment(
         writer.writerows(enriched_rows)
 
     # 8. Post-Processing: Run Universal Multi-Party Conversational Triad Engine on Output
-    try:
-        resolve_triads(output_csv_path)
-    except Exception as triad_err:
-        print(f"[!] Warning during universal triad post-processing: {triad_err}")
+    triad_map_path = os.path.join(tlas_dir, "triad_resolution_map.json")
+    if not os.path.exists(triad_map_path):
+        triad_map_path = os.path.join(WORKSPACE_ROOT, "data", "tlas", "triad_resolution_map.json")
+    if os.path.exists(triad_map_path):
+        try:
+            with open(triad_map_path, "r", encoding="utf-8") as tf:
+                triad_map = json.load(tf)
+            with open(output_csv_path, "r", encoding="utf-8-sig") as inf:
+                c_rows = list(csv.reader(inf))
+            if c_rows:
+                header = c_rows[0]
+                spk_idx = header.index("Speaker") if "Speaker" in header else 4
+                lis_idx = header.index("Listener") if "Listener" in header else 5
+                third_idx = header.index("Third_Person") if "Third_Person" in header else 6
+                role_idx = header.index("Role") if "Role" in header else 3
+
+                applied_count = 0
+                for row_idx, row in enumerate(c_rows[1:], start=2):
+                    r_num_str = str(row_idx)
+                    if r_num_str in triad_map:
+                        t_info = triad_map[r_num_str]
+                        if t_info.get("speaker"):
+                            row[spk_idx] = t_info["speaker"]
+                        if t_info.get("listener"):
+                            row[lis_idx] = t_info["listener"]
+                        if t_info.get("third_person"):
+                            row[third_idx] = t_info["third_person"]
+                        if t_info.get("role"):
+                            row[role_idx] = t_info["role"]
+                        applied_count += 1
+
+                with open(output_csv_path, "w", encoding="utf-8-sig", newline="") as outf:
+                    csv.writer(outf).writerows(c_rows)
+                print(f"[✔] Applied 100% AI Resolved Triad Map ({applied_count} rows updated from triad_resolution_map.json)")
+        except Exception as e:
+            print(f"[!] Warning applying triad map: {e}")
+    else:
+        try:
+            resolve_triads(output_csv_path)
+        except Exception as triad_err:
+            print(f"[!] Warning during universal triad post-processing: {triad_err}")
 
     print("\n" + "=" * 80)
     print("[SUCCESS] UNIVERSAL ENRICHED LOCALIZATION CSV COMPLETED SUCCESSFULLY!")
@@ -498,13 +548,15 @@ def main():
     parser.add_argument("--output", type=str, default=default_output, help="Path to output enriched CSV")
     parser.add_argument("--game-data", type=str, default=default_game_data, help="Path to RPG Maker www/data folder")
     parser.add_argument("--scene-packets", type=str, default=default_scene_packets, help="Path to scene packets JSON")
+    parser.add_argument("--tlas-dir", type=str, default=tlas_dir, help="Path to tlas directory")
     args = parser.parse_args()
 
     process_enrichment(
         input_csv_path=args.input,
         output_csv_path=args.output,
         game_data_dir=args.game_data,
-        scene_packets_path=args.scene_packets
+        scene_packets_path=args.scene_packets,
+        tlas_dir=args.tlas_dir
     )
 
     # บันทึกตำแหน่ง output_enriched_csv ลง manifest อัตโนมัติ เพื่อให้คำสั่งอื่น (translate, verify) เรียกใช้ได้ทันที

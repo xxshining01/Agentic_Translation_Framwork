@@ -169,11 +169,22 @@ def translate_master_glossary():
         if not info.get("th") or info.get("th").strip() == "":
             untranslated_system[term] = "Game System UI"
 
-    total_pending = len(untranslated_chars) + len(untranslated_places) + len(untranslated_system)
+    untranslated_actions = {}
+    for act, info in glossary_data.get("Speaker_Actions", {}).items():
+        if not info.get("th") or info.get("th").strip() == "":
+            untranslated_actions[act] = "Speaker Namebox Action/State Suffix"
+
+    total_pending = (
+        len(untranslated_chars)
+        + len(untranslated_places)
+        + len(untranslated_system)
+        + len(untranslated_actions)
+    )
     print(f"[*] Total Terms to Localize: {total_pending} terms")
-    print(f"    - Characters : {len(untranslated_chars)} names")
-    print(f"    - Places     : {len(untranslated_places)} locations")
-    print(f"    - System UI  : {len(untranslated_system)} terms\n")
+    print(f"    - Characters      : {len(untranslated_chars)} names")
+    print(f"    - Places          : {len(untranslated_places)} locations")
+    print(f"    - System UI       : {len(untranslated_system)} terms")
+    print(f"    - Speaker Actions : {len(untranslated_actions)} action/state suffixes\n")
 
     if total_pending == 0:
         print("🎉 [✔] All terms in tlas_glossary.json are already translated into Thai!")
@@ -182,38 +193,35 @@ def translate_master_glossary():
     # รอการเชื่อมต่อ Bridge
     wait_for_bridge_ready(BRIDGE_URL)
 
-    system_prompt = """You are an elite Japanese-to-Thai video game localization linguist and narrative editor.
-Your mission is to provide accurate, natural, and authentic Thai localization for video game entity names and system terms.
+    system_prompt = """You are an elite video game localization linguist and narrative editor specializing in Thai localization.
+Your mission is to provide accurate, natural, and authentic Thai localization for video game entity names, speaker action suffixes, and system terms from any source language.
 
 LOCALIZATION GUIDELINES:
 1. Character Names:
-   - Proper names (e.g. 凛, 遠藤, 由美): Transliterate into natural Thai phonetics (เช่น 凛 -> ริน, 遠藤 -> เอนโด, 由美 -> ยูมิ).
-   - Relational/Descriptive names (e.g. 夫, 旦那さん, 受付のおばあさん, 先生, 子供1, 学生A): Translate semantically according to their real narrative identity:
-     * 夫 -> สามี
-     * 旦那さん -> คุณสามี
-     * 受付のおばあさん -> คุณยายพนักงานต้อนรับ
-     * 先生 -> อาจารย์
-     * 子供1 -> เด็ก 1
-     * 子供たち -> พวกเด็กๆ
-     * 学生A -> นักเรียน A
-     * チャラそうなやつ① -> หนุ่มเจ้าสำราญ ① / วัยรุ่นท่าทางเกเร ①
+   - Proper names: Transliterate into natural, consistent Thai phonetics matching the character's linguistic origin.
+   - Relational/Descriptive role titles (kinship terms, occupations, numbered NPCs): Translate semantically into natural Thai according to their narrative role.
 2. Places / Locations:
-   - Localize for maximum fantasy/narrative immersion (e.g. 民宿　離れ木 -> บ้านพักมินชูกุ ฮานาเรกิ, 縁側 -> ชานเรือน, 山道 -> ทางขึ้นเขา).
+   - Localize naturally for maximum narrative immersion, balancing semantic translation for common place nouns and clean transliteration for proper location names.
 3. System UI:
-   - Use standard professional Thai gaming UI terminology (e.g. 攻撃 -> โจมตี, 防御 -> ป้องกัน, 逃げる -> หลบหนี, アイテム -> ไอเทม).
-4. Output Schema:
+   - Use standard, concise Thai gaming UI terminology suitable for menus, buttons, and HUD labels.
+4. Speaker_Actions:
+   - Brief action/state suffixes displayed next to a character's name inside a dialogue namebox (e.g., thinking, writing, reading, yelling, playing audio).
+   - Translate concisely into natural Thai namebox suffixes (keep any trailing '...' if present in the source). Fix obvious source typos semantically.
+5. Output Schema:
    - Return STRICTLY a valid JSON object matching the input keys:
      {
-       "Characters": {"<Original_JP>": "<Thai_Translation>", ...},
-       "Places": {"<Original_JP>": "<Thai_Translation>", ...},
-       "System_UI": {"<Original_JP>": "<Thai_Translation>", ...}
+       "Characters": {"<Original_Name>": "<Thai_Translation>", ...},
+       "Places": {"<Original_Place>": "<Thai_Translation>", ...},
+       "System_UI": {"<Original_Term>": "<Thai_Translation>", ...},
+       "Speaker_Actions": {"<Original_Action>": "<Thai_Translation>", ...}
      }
    - No conversational text, no markdown preamble."""
 
     user_payload = {
         "Characters": untranslated_chars,
         "Places": untranslated_places,
-        "System_UI": untranslated_system
+        "System_UI": untranslated_system,
+        "Speaker_Actions": untranslated_actions
     }
 
     user_prompt = f"""Please localize all the following video game entities into authentic Thai:
@@ -254,6 +262,13 @@ Return ONLY the raw JSON object."""
         if jp in glossary_data.get("System_UI", {}):
             glossary_data["System_UI"][jp]["th"] = str(th_val).strip()
             updated_count += 1
+
+    trans_actions = translated_dict.get("Speaker_Actions", {})
+    for act, th_val in trans_actions.items():
+        if act in glossary_data.get("Speaker_Actions", {}):
+            glossary_data["Speaker_Actions"][act]["th"] = str(th_val).strip()
+            updated_count += 1
+            print(f"  [Action]    {act:20} -> {th_val}")
 
     # Atomic write บันทึกลง tlas_glossary.json
     temp_path = output_glossary + ".tmp"

@@ -57,15 +57,23 @@ class LQATranslationAuditor:
         sfx_glossary_path: Optional[str] = None
     ):
         base_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
+        manifest_path = os.path.join(base_dir, "data", "project_manifest.json")
+        manifest = {}
+        if os.path.exists(manifest_path):
+            try:
+                with open(manifest_path, "r", encoding="utf-8") as mf:
+                    manifest = json.load(mf)
+            except Exception:
+                pass
 
         # 1. Load Master Glossary
         if glossary_path is None:
-            glossary_path = os.path.join(base_dir, "data", "tlas", "tlas_glossary.json")
+            glossary_path = manifest.get("output_glossary_json") or os.path.join(base_dir, "data", "tlas", "tlas_glossary.json")
         self.glossary: Dict[str, Any] = self._load_json(glossary_path)
 
         # 2. Load Global Pairwise Pronoun Matrix
         if pronoun_matrix_path is None:
-            pronoun_matrix_path = os.path.join(base_dir, "data", "tlas", "global_pronoun_matrix.json")
+            pronoun_matrix_path = manifest.get("output_pronoun_matrix_json") or os.path.join(base_dir, "data", "tlas", "global_pronoun_matrix.json")
         matrix_raw = self._load_json(pronoun_matrix_path)
         if isinstance(matrix_raw, dict):
             self.pronoun_matrix = matrix_raw.get("specific_pair_rules", [])
@@ -82,13 +90,18 @@ class LQATranslationAuditor:
 
         # 3. Load Contextual SFX Glossary
         if sfx_glossary_path is None:
-            sfx_glossary_path = os.path.join(base_dir, "data", "tlas", "sfx_glossary.json")
+            out_tlas = manifest.get("output_tlas_dir")
+            candidate_sfx = os.path.join(out_tlas, "sfx_glossary.json") if out_tlas else None
+            if candidate_sfx and os.path.exists(candidate_sfx):
+                sfx_glossary_path = candidate_sfx
+            else:
+                sfx_glossary_path = os.path.join(base_dir, "data", "tlas", "sfx_glossary.json")
         self.sfx_data: Dict[str, Any] = self._load_json(sfx_glossary_path)
 
         # Build Quick Lookups
         self.character_genders = self._extract_character_genders()
         self.pairwise_lookup = self._build_pairwise_lookup()
-        self.prohibited_sfx_terms = self._extract_prohibited_sfx()
+        self.prohibited_sfx_terms, self.sfx_prohibited_rules = self._extract_prohibited_sfx()
 
     def _load_json(self, path: str) -> Any:
         if path and os.path.exists(path):
@@ -121,20 +134,39 @@ class LQATranslationAuditor:
                     lookup[(spk, lis)] = rule.get("speech_style", {})
         return lookup
 
-    def _extract_prohibited_sfx(self) -> List[str]:
-        prohibited = [
+    def _extract_prohibited_sfx(self) -> Tuple[List[str], List[Tuple[re.Pattern, str, List[str]]]]:
+        """
+        แยกคำต้องห้าม SFX ออกเป็น 2 ชั้นอย่างปลอดภัย (Zero False Positives):
+        1. global_meta_prose: คำบรรยายเมตาเสียงที่ผิดวรรณศิลป์เสมอ (เช่น "เสียงถอนหายใจ", "เสียงคราง", "เสียงโดนตี")
+        2. contextual_sfx_rules: [(compiled_source_pattern, sfx_key, [prohibited_terms])]
+           ตรวจเฉพาะบรรทัดที่ orig มี SFX คีย์นั้น (หรือ variants ของมัน) ปรากฏจริงเท่านั้น
+        """
+        global_meta_prose = [
             "เสียงถอนหายใจ", "เสียงหายใจ", "เสียงหอบ", "เสียงคราง",
             "เสียงร้อง", "เสียงกรีดร้อง", "เสียงตกใจ", "เสียงโดนตี",
-            "เสียงชก", "เสียงต่อย", "เสียงฟาด", "เสียงเตะ", "เสียงกระทบ"
+            "เสียงชก", "เสียงต่อย", "เสียงฟาด", "เสียงเตะ", "เสียงกระทบ",
         ]
+        contextual_sfx_rules: List[Tuple[re.Pattern, str, List[str]]] = []
         lexicon = self.sfx_data.get("sfx_lexicon", {})
         if isinstance(lexicon, dict):
             for sfx_key, sfx_info in lexicon.items():
-                if isinstance(sfx_info, dict) and "prohibited" in sfx_info:
-                    for p in sfx_info["prohibited"]:
-                        if p not in prohibited:
-                            prohibited.append(p)
-        return prohibited
+                if not isinstance(sfx_info, dict):
+                    continue
+                prohib_list = [str(p).strip() for p in (sfx_info.get("prohibited") or []) if str(p).strip()]
+                if not prohib_list:
+                    continue
+                triggers = [sfx_key] + [str(v).strip() for v in (sfx_info.get("variants") or []) if str(v).strip()]
+                pat_parts = []
+                for trig in triggers:
+                    esc = re.escape(trig)
+                    if re.match(r"^[A-Za-z0-9_]+$", trig):
+                        pat_parts.append(rf"\b{esc}\b")
+                    else:
+                        pat_parts.append(esc)
+                if pat_parts:
+                    src_rx = re.compile("|".join(pat_parts), re.IGNORECASE)
+                    contextual_sfx_rules.append((src_rx, sfx_key, prohib_list))
+        return global_meta_prose, contextual_sfx_rules
 
     def audit(
         self,
@@ -284,7 +316,7 @@ class LQATranslationAuditor:
                         dimension="PRONOUN",
                         severity="FATAL",
                         message=f"ตัวละครเพศหญิง ({speaker}) ใช้สรรพนามบุรุษเพศ 'ผม/กระผม'",
-                        expected="ฉัน / หนู / ข้า (เพศหญิง)",
+                        expected="สรรพนามบุรุษที่ 1 เพศหญิงตาม Character Profile / taxonomy.json",
                         actual=clean_trans
                     ))
                 if re.search(r"(ครับ|นะครับ|คับ|ขอรับ)", clean_trans):
@@ -292,7 +324,7 @@ class LQATranslationAuditor:
                         dimension="PRONOUN",
                         severity="FATAL",
                         message=f"ตัวละครเพศหญิง ({speaker}) ใช้หางเสียงเพศชาย 'ครับ'",
-                        expected="ค่ะ / นะคะ (เพศหญิง)",
+                        expected="หางเสียงเพศหญิงหรือไร้หางเสียงตาม Character Profile / taxonomy.json",
                         actual=clean_trans
                     ))
 
@@ -303,7 +335,7 @@ class LQATranslationAuditor:
                         dimension="PRONOUN",
                         severity="FATAL",
                         message=f"ตัวละครเพศชาย ({speaker}) ใช้หางเสียงเพศหญิง 'ค่ะ/นะคะ'",
-                        expected="ครับ / วะ / โว้ย (เพศชาย)",
+                        expected="หางเสียงเพศชายหรือไร้หางเสียงตาม Character Profile / taxonomy.json",
                         actual=clean_trans
                     ))
 
@@ -316,22 +348,25 @@ class LQATranslationAuditor:
 
                 # If rough dynamic (e.g. Hostile / Aggressive Thugs / Enemies)
                 formality = pair_style.get("formality_level", 3)
-                if formality <= 2:  # Rough / Vulgar / Hostile
+                if formality <= 1:  # Rough / Vulgar / Hostile (Level 1 only; Level 2 casual can legitimately use ผม/คุณ)
                     if re.search(r"(ครับ|ค่ะ|คุณ|ผม)", clean_trans):
+                        pair_hint = f"self='{expected_self}', target='{expected_target}'" if (expected_self or expected_target) else "ระดับภาษา Formality 1 ตาม taxonomy.json"
                         violations.append(AuditViolation(
                             dimension="PRONOUN",
                             severity="FATAL",
                             message=f"บทสนทนาขัดแย้ง/เป็นศัตรู ({speaker} -> {listener}) หลุดคำสุภาพ 'คุณ/ผม/ครับ/ค่ะ'",
-                            expected="สรรพนามหยาบ/กระด้าง (แก/เอ็ง/ข้า/วะ/เว้ย)",
+                            expected=f"สรรพนามตาม Pairwise Matrix ({pair_hint})",
                             actual=clean_trans
                         ))
 
         # -------------------------------------------------------------
         # DIMENSION 4: Contextual SFX & Prohibited Expressions (FATAL)
         # -------------------------------------------------------------
-        # 4.1 Prohibited Meta-Prose Sound Descriptions
+        # 4.1 Global Prohibited Meta-Prose Sound Descriptions
+        flagged_bad_sfx = set()
         for bad_sfx in self.prohibited_sfx_terms:
             if bad_sfx in clean_trans:
+                flagged_bad_sfx.add(bad_sfx)
                 violations.append(AuditViolation(
                     dimension="SFX",
                     severity="FATAL",
@@ -339,6 +374,28 @@ class LQATranslationAuditor:
                     expected="สัทพจน์แท้ (เช่น 'เฮ้อ...', 'แฮ่ก... แฮ่ก...', 'อื้ม...')",
                     actual=bad_sfx
                 ))
+
+        # 4.1b Per-SFX Contextual Prohibited Terms (ตรวจเฉพาะเมื่อ orig มี SFX นั้นปรากฏจริง + เช็กขอบเขตคำสั้นไทย)
+        for src_rx, sfx_key, prohib_list in self.sfx_prohibited_rules:
+            if not src_rx.search(orig):
+                continue
+            for bad_p in prohib_list:
+                if bad_p in flagged_bad_sfx:
+                    continue
+                # คำไทยสั้น <= 4 ตัวอักษร (เช่น "อา", "เฮ", "ฮี", "กึก") ต้องจับแบบ standalone ไม่ชนส่วนย่อยของคำอื่นอย่าง "อาหาร"
+                if len(bad_p) <= 4 and re.search(r"[\u0E00-\u0E7F]", bad_p):
+                    hit = bool(re.search(rf"(?<![\u0E00-\u0E7F]){re.escape(bad_p)}(?![\u0E00-\u0E7F])", clean_trans))
+                else:
+                    hit = bad_p in clean_trans
+                if hit:
+                    flagged_bad_sfx.add(bad_p)
+                    violations.append(AuditViolation(
+                        dimension="SFX",
+                        severity="FATAL",
+                        message=f"ตรวจพบคำแปล SFX ต้องห้ามสำหรับ '{sfx_key}': '{bad_p}'",
+                        expected=f"ใช้สัทพจน์/คำแปลตามบริบทใน sfx_glossary.json สำหรับ '{sfx_key}'",
+                        actual=bad_p
+                    ))
 
         # 4.2 Panting/Breathing translated as "ฮะ" / "ฮะๆ"
         if re.search(r"[\s\.,\?!~\"'\(]?(ฮะ|ฮะๆ)[\s\.,\?!~\"'\)]?", clean_trans):

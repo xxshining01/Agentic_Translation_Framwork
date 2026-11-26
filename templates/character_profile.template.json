@@ -8,7 +8,6 @@
   },
   "base_speech_style": {
     "self_pronoun": "ฉัน/ผม/หนู/etc",
-    "target_pronoun": "นาย/คุณ/เธอ/etc",
     "ending_particle": "คะ/ค่ะ/ครับ/จ้ะ/etc",
     "formality_level": 5
   },

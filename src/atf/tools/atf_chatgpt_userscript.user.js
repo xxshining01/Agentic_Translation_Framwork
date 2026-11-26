@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         ATF ChatGPT Web Bridge
 // @namespace    http://tampermonkey.net/
-// @version      2.1
-// @description  Connects ChatGPT Web UI to ATF: Chunked Direct Typing, Zero File-Attachment Bugs, Safe Composer Scoping, Auto Modal Dismissal, and Screen Wake Lock
+// @version      3.2
+// @description  Connects ChatGPT Web UI to ATF: Full JSON Object & Array Extraction (No Nested-Array Shredding), Turn-Article Scoped Extraction, CodeMirror Recovery, Extended Thinking Wait, and Screen Wake Lock
 // @author       ATF Team
 // @match        https://chatgpt.com/*
 // @match        https://*.chatgpt.com/*
@@ -27,7 +27,10 @@
     const POLL_INTERVAL_MS = 1000;
     let isProcessing = false;
     let isPaused = false;
+    let currentTask = null;
     let currentTaskId = null;
+    let currentTaskAction = null;
+    let isNavigating = false;
 
     // --- Screen Wake Lock (ป้องกันเครื่องดับจอ / Screen Saver ขณะรัน) ---
     let screenWakeLock = null;
@@ -46,13 +49,11 @@
         }
     }
 
-    // ขอ Wake Lock ซ้ำเมื่อหน้าเว็บกลับมา Active
     document.addEventListener('visibilitychange', async () => {
         if (document.visibilityState === 'visible') {
             await requestScreenWakeLock();
         }
     });
-    // ขอ Wake Lock ทันทีที่โหลดสคริปต์
     requestScreenWakeLock();
 
     // --- 1. UI Overlay (Status Widget) ---
@@ -78,7 +79,7 @@
     badge.innerHTML = `
         <div id="atf-status-dot" style="width: 10px; height: 10px; border-radius: 50%; background-color: #888;"></div>
         <div style="display: flex; flex-direction: column;">
-            <span style="font-weight: 600; font-size: 13px;">ATF Bridge v1.6 🛡️⚡</span>
+            <span style="font-weight: 600; font-size: 13px;">ATF Bridge v3.2 🛡️⚡</span>
             <span id="atf-status-text" style="font-size: 11px; color: #a1a1aa;">Connecting...</span>
         </div>
         <button id="atf-toggle-btn" style="margin-left: 8px; padding: 4px 8px; border-radius: 6px; border: none; background: rgba(255,255,255,0.1); color: #fff; cursor: pointer; font-size: 11px;">Pause</button>
@@ -89,39 +90,56 @@
         if (!document.getElementById("atf-bridge-widget")) {
             if (document.body) {
                 document.body.appendChild(badge);
+                bindBadgeButtons();
             } else {
-                window.addEventListener('DOMContentLoaded', () => document.body.appendChild(badge));
+                window.addEventListener('DOMContentLoaded', () => {
+                    if (!document.getElementById("atf-bridge-widget") && document.body) {
+                        document.body.appendChild(badge);
+                        bindBadgeButtons();
+                    }
+                });
             }
         }
     }
+
+    function bindBadgeButtons() {
+        const toggleBtn = document.getElementById("atf-toggle-btn");
+        const resetBtn = document.getElementById("atf-reset-btn");
+
+        if (toggleBtn && !toggleBtn.hasAttribute("data-atf-bound")) {
+            toggleBtn.setAttribute("data-atf-bound", "true");
+            toggleBtn.addEventListener("click", () => {
+                isPaused = !isPaused;
+                toggleBtn.textContent = isPaused ? "Resume" : "Pause";
+                toggleBtn.style.background = isPaused ? "#ef4444" : "rgba(255,255,255,0.1)";
+                updateStatus(isPaused ? "Paused by User" : "Ready", isPaused ? "#f59e0b" : "#22c55e");
+            });
+        }
+
+        if (resetBtn && !resetBtn.hasAttribute("data-atf-bound")) {
+            resetBtn.setAttribute("data-atf-bound", "true");
+            resetBtn.addEventListener("click", () => {
+                isProcessing = false;
+                isNavigating = false;
+                currentTask = null;
+                currentTaskId = null;
+                currentTaskAction = null;
+                sessionStorage.removeItem("atf_pending_new_chat");
+                sessionStorage.removeItem("atf_pending_task");
+                updateStatus("Ready (Manually Reset)", "#22c55e");
+                console.log("[ATF] Manually reset bridge state.");
+            });
+        }
+    }
+
     ensureBadgeMounted();
 
-    const statusDot = document.getElementById("atf-status-dot");
-    const statusText = document.getElementById("atf-status-text");
-    const toggleBtn = document.getElementById("atf-toggle-btn");
-    const resetBtn = document.getElementById("atf-reset-btn");
-
-    if (toggleBtn) {
-        toggleBtn.addEventListener("click", () => {
-            isPaused = !isPaused;
-            toggleBtn.textContent = isPaused ? "Resume" : "Pause";
-            toggleBtn.style.background = isPaused ? "#ef4444" : "rgba(255,255,255,0.1)";
-            updateStatus(isPaused ? "Paused by User" : "Ready", isPaused ? "#f59e0b" : "#22c55e");
-        });
-    }
-
-    if (resetBtn) {
-        resetBtn.addEventListener("click", () => {
-            isProcessing = false;
-            currentTaskId = null;
-            updateStatus("Ready (Manually Reset)", "#22c55e");
-            console.log("[ATF] Manually reset bridge state.");
-        });
-    }
-
     function updateStatus(text, dotColor = "#888") {
-        if (statusText) statusText.textContent = text;
-        if (statusDot) statusDot.style.backgroundColor = dotColor;
+        ensureBadgeMounted();
+        const sText = document.getElementById("atf-status-text");
+        const sDot = document.getElementById("atf-status-dot");
+        if (sText) sText.textContent = text;
+        if (sDot) sDot.style.backgroundColor = dotColor;
     }
 
     // --- 2. HTTP Helper (GM_xmlhttpRequest) ---
@@ -147,25 +165,292 @@
         });
     }
 
-    // --- 4. DOM Automation Helpers ---
-    async function waitForPromptInput(timeoutMs = 15000, autoRecover = true) {
+    // --- 3. Strict Active DOM Inspection & JSON Extraction Helpers ---
+    function isElementVisibleAndConnected(el) {
+        if (!el || !el.isConnected || el.disabled) return false;
+        const rect = el.getBoundingClientRect();
+        return rect.width > 0 && rect.height > 0;
+    }
+
+    function getConversationTurnCount() {
+        const mainScope = document.querySelector('main') || document;
+        return mainScope.querySelectorAll('article, div[data-testid^="conversation-turn-"], [data-message-author-role]').length;
+    }
+
+    function isUserPromptText(text) {
+        if (!text) return false;
+        const lower = text.trim().toLowerCase();
+        return (
+            lower.startsWith("### system instructions:") ||
+            lower.startsWith("### task input:") ||
+            lower.startsWith("you are an atf") ||
+            lower.startsWith("you are the atf") ||
+            lower.startsWith("you are an elite") ||
+            lower.includes("=== dialogues to analyze in this batch ===") ||
+            lower.includes("=== required output format ===")
+        );
+    }
+
+    // ดึงรายการ Assistant Turn Containers ทั้งหมดในห้องปัจจุบันตามลำดับเวลา (เก่า -> ใหม่)
+    // ยึดระดับ <article> / conversation-turn เป็นหลัก เพื่อครอบคลุมทั้งบล็อก Thinking + บล็อก </> JSON CodeMirror ใน Turn เดียวกัน
+    function getAssistantTurnContainers() {
+        const mainScope = document.querySelector('main') || document;
+        const turnArticles = Array.from(mainScope.querySelectorAll('article, div[data-testid^="conversation-turn-"]'));
+        if (turnArticles.length > 0) {
+            const assistantArticles = turnArticles.filter(el => {
+                if (!el.isConnected || el.closest('form')) return false;
+                if (el.getAttribute('data-message-author-role') === 'user') return false;
+                const hasUserRole = el.querySelector('[data-message-author-role="user"]') !== null;
+                const hasAssistantRole = el.querySelector('[data-message-author-role="assistant"]') !== null;
+                if (hasUserRole && !hasAssistantRole) return false;
+                const raw = (el.innerText || "").trim();
+                if (isUserPromptText(raw)) return false;
+                return true;
+            });
+            if (assistantArticles.length > 0) {
+                return assistantArticles;
+            }
+        }
+
+        const explicitAssistant = Array.from(mainScope.querySelectorAll('[data-message-author-role="assistant"]'));
+        return explicitAssistant.filter(el => el.isConnected && !el.closest('form'));
+    }
+
+    // สกัด JSON Object ({...}) หรือ JSON Array ([...]) จากข้อความดิบโดยไม่หั่นทำลายโครงสร้างซ้อนภายใน
+    function extractJsonPayloadIfPresent(rawText) {
+        if (!rawText) return "";
+        let cleaned = rawText
+            .replace(/&#x20;/g, " ")
+            .replace(/&quot;/g, '"')
+            .replace(/&amp;/g, "&")
+            .replace(/&lt;/g, "<")
+            .replace(/&gt;/g, ">")
+            .replace(/\u00a0/g, " ")
+            .replace(/\\\s*\r?\n/g, "\n")
+            .trim();
+
+        if (isUserPromptText(cleaned)) return "";
+
+        // ล้างบรรทัดหัวข้อ Thinking ("กำลังคิด...", "คิดเป็นเวลา X วินาที") และป้ายกำกับกล่อง CodeMirror ("JSON", "คัดลอกโค้ด")
+        cleaned = cleaned
+            .replace(/^(?:กำลังคิด|คิดเป็นเวลา|thinking|thought for)[^\r\n]*\r?\n+/gim, "")
+            .replace(/^(?:json|copy code|คัดลอกโค้ด|คัดลอก)\s*\r?\n+/gim, "")
+            .trim();
+
+        // 1. หากมี ```json ... ``` ให้ดึงเนื้อในก่อน
+        const fenceMatch = cleaned.match(/```(?:json)?\s*([\s\S]*?)```/i);
+        if (fenceMatch && fenceMatch[1]) {
+            const inner = fenceMatch[1].trim();
+            if (inner.startsWith("[") || inner.startsWith("{")) {
+                return inner;
+            }
+        }
+
+        const firstBraceIdx = cleaned.indexOf("{");
+        const lastBraceIdx = cleaned.lastIndexOf("}");
+        const firstBracketIdx = cleaned.indexOf("[");
+        const lastBracketIdx = cleaned.lastIndexOf("]");
+
+        // 2. กรณี Top-Level JSON Object ({ ... }) เช่น {"characters": {...}} หรือ {"Characters": {...}}
+        // ต้องตรวจก่อน JSON Array เสมอ เพื่อไม่ให้ไปตัดเอา array ย่อย ("relationships": [{...}]) ข้างในมาแทนทั้งก้อน!
+        if (
+            firstBraceIdx !== -1 &&
+            lastBraceIdx > firstBraceIdx &&
+            (firstBracketIdx === -1 || firstBraceIdx < firstBracketIdx)
+        ) {
+            return cleaned.slice(firstBraceIdx, lastBraceIdx + 1).trim();
+        }
+
+        // 3. กรณี Top-Level JSON Array ([ { ... } ]) เช่น Triad หรือ Translation Batch
+        const arrayStartMatch = cleaned.match(/\[\s*\{/);
+        if (arrayStartMatch && lastBracketIdx > arrayStartMatch.index) {
+            const candidate = cleaned.slice(arrayStartMatch.index, lastBracketIdx + 1).trim();
+            if (
+                candidate.includes('"csv_row"') ||
+                candidate.includes('"id"') ||
+                candidate.includes('"speaker"') ||
+                candidate.includes('"alias"') ||
+                candidate.includes('"canonical"')
+            ) {
+                return candidate;
+            }
+        }
+
+        // 4. กรณีกล่อง </> JSON (CodeMirror Virtualization) เลื่อนลงล่างสุดจน '[' ด้านบนถูกซ่อนจาก DOM
+        // ใช้เฉพาะกรณีที่เป็น JSON Array ของ Triad/Translation เท่านั้น (ไม่ใช้กับ {"characters": ...})
+        if (
+            lastBracketIdx !== -1 &&
+            !cleaned.includes('"characters"') &&
+            (cleaned.includes('"csv_row"') || cleaned.includes('"id"') || cleaned.includes('"speaker"'))
+        ) {
+            const objectMatches = cleaned.match(/\{[^{}]*"(?:csv_row|id|speaker)"[^{}]*\}/g);
+            if (objectMatches && objectMatches.length > 0) {
+                return "[\n" + objectMatches.join(",\n") + "\n]";
+            }
+        }
+
+        return cleaned;
+    }
+
+    function isCompleteValidJson(text) {
+        if (!text || text.length < 15) return false;
+        const extracted = extractJsonPayloadIfPresent(text);
+        const isArr = extracted.startsWith("[") && extracted.endsWith("]");
+        const isObj = extracted.startsWith("{") && extracted.endsWith("}");
+        if (!isArr && !isObj) return false;
+        try {
+            const parsed = JSON.parse(extracted);
+            if (Array.isArray(parsed)) return parsed.length > 0;
+            if (parsed && typeof parsed === "object") return Object.keys(parsed).length > 0;
+            return false;
+        } catch (e) {
+            return false;
+        }
+    }
+
+    // สกัดคำตอบจาก Assistant Turn Container
+    function extractResponseFromTurnContainer(turnContainer) {
+        if (!turnContainer || !turnContainer.isConnected) return "";
+
+        // 1. ค้นหาจาก Code Block และ CodeMirror Widget (</> JSON) ภายใน Turn นี้ (จากท้ายสุดขึ้นบน)
+        const codeBlocks = Array.from(turnContainer.querySelectorAll('pre code, pre, .cm-content, [class*="cm-content"], div[class*="code-block"] code, code'));
+        for (let i = codeBlocks.length - 1; i >= 0; i--) {
+            const cb = codeBlocks[i];
+            if (!cb.isConnected || cb.closest('form') || cb.closest('#prompt-textarea')) continue;
+            const rawCode = (cb.innerText || cb.textContent || "").trim();
+            if (rawCode.length <= 20 || isUserPromptText(rawCode)) continue;
+            const t = extractJsonPayloadIfPresent(rawCode);
+            if (t.length > 20 && !isUserPromptText(t)) {
+                return t;
+            }
+        }
+
+        // 2. ค้นหาจาก Markdown / Prose ภายใน Turn นี้ (จากท้ายสุดขึ้นบน เพื่อข้ามบล็อก Thinking ด้านบน)
+        const markdownEls = Array.from(turnContainer.querySelectorAll('.markdown, div[class*="markdown"], div.prose, div[class*="prose"]'));
+        for (let i = markdownEls.length - 1; i >= 0; i--) {
+            const el = markdownEls[i];
+            if (!el.isConnected || el.closest('form') || el.closest('#prompt-textarea')) continue;
+            const raw = (el.innerText || el.textContent || "").trim();
+            if (!raw || raw.length <= 20 || isUserPromptText(raw)) continue;
+            const t = extractJsonPayloadIfPresent(raw);
+            if (!t || t.length <= 20) continue;
+            if (/^(กำลังคิด|คิดเป็นเวลา|thinking|thought for)/i.test(t) && !t.includes("[") && !t.includes("{")) continue;
+            return t;
+        }
+
+        // 3. Fallback: สกัดจาก innerText ของ Turn Container โดยตรง (รองรับทั้งกรณีที่มีหัวข้อ "คิดเป็นเวลา..." นำหน้า)
+        const fullTurnText = (turnContainer.innerText || turnContainer.textContent || "").trim();
+        if (fullTurnText.length > 20 && !isUserPromptText(fullTurnText)) {
+            const extracted = extractJsonPayloadIfPresent(fullTurnText);
+            if ((extracted.startsWith("[") || extracted.startsWith("{")) && extracted.length > 20) {
+                return extracted;
+            }
+            if (
+                extracted.length > 25 &&
+                !extracted.includes("ChatGPT can make mistakes") &&
+                !extracted.includes("ChatGPT อาจมีข้อผิดพลาด") &&
+                !/^(กำลังคิด|คิดเป็นเวลา|thinking|thought for).*$/i.test(extracted)
+            ) {
+                return extracted;
+            }
+        }
+
+        return "";
+    }
+
+    function getLatestAssistantResponse() {
+        const assistantTurns = getAssistantTurnContainers();
+        if (assistantTurns.length > 0) {
+            // ตรวจสอบ Turn ล่าสุดก่อน หาก Turn ล่าสุดเป็น node ว่าง ให้ตรวจ node ก่อนหน้าในกรณีที่เพิ่งสร้าง
+            const latestTurn = assistantTurns[assistantTurns.length - 1];
+            const res = extractResponseFromTurnContainer(latestTurn);
+            if (res && res.trim().length > 0) {
+                return res.trim();
+            }
+            const parentArticle = latestTurn.closest('article, div[data-testid^="conversation-turn-"]');
+            if (parentArticle && parentArticle !== latestTurn) {
+                const parentRes = extractResponseFromTurnContainer(parentArticle);
+                if (parentRes && parentRes.trim().length > 0) {
+                    return parentRes.trim();
+                }
+            }
+        }
+
+        // Fallback: สแกนหาใน <article> ตัวสุดท้ายของ <main> ที่ไม่ใช่ของ User
+        const mainScope = document.querySelector('main') || document;
+        const allCandidateEls = Array.from(
+            mainScope.querySelectorAll('.cm-content, [class*="cm-content"], pre code, pre, .markdown, div[class*="markdown"], div.prose, div[class*="prose"]')
+        );
+        for (let i = allCandidateEls.length - 1; i >= 0; i--) {
+            const el = allCandidateEls[i];
+            if (!el.isConnected || el.closest('form') || el.closest('#prompt-textarea') || el.closest('[data-message-author-role="user"]')) {
+                continue;
+            }
+            // ดึงเฉพาะของ Turn ล่าสุดเท่านั้น (ห้ามข้ามไปดึงของ Turn เก่าก่อนหน้า User Turn ล่าสุด)
+            const allUserTurns = Array.from(mainScope.querySelectorAll('[data-message-author-role="user"]'));
+            if (allUserTurns.length > 0) {
+                const lastUserTurn = allUserTurns[allUserTurns.length - 1];
+                if (lastUserTurn.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_PRECEDING) {
+                    break;
+                }
+            }
+            const t = extractJsonPayloadIfPresent(el.innerText || el.textContent || "");
+            if (t.length > 25 && !isUserPromptText(t)) {
+                return t;
+            }
+        }
+
+        return "";
+    }
+
+    function findPromptInput() {
+        const selectors = [
+            'main #prompt-textarea',
+            '#prompt-textarea',
+            'main div[contenteditable="true"]',
+            'form div.ProseMirror[contenteditable="true"]',
+            'form div[contenteditable="true"]',
+            'main [role="textbox"]',
+            'form textarea[data-id="root"]',
+            'form textarea'
+        ];
+        for (const sel of selectors) {
+            const elements = document.querySelectorAll(sel);
+            for (const el of elements) {
+                if (isElementVisibleAndConnected(el)) {
+                    return el;
+                }
+            }
+        }
+        return null;
+    }
+
+    function getSendButton() {
+        const composer = document.querySelector('main form') || document.querySelector('form') || document;
+        const selectors = [
+            'button[data-testid="send-button"]',
+            'button[aria-label="Send prompt"]',
+            'button[aria-label="ส่งข้อความ"]',
+            'button[aria-label*="Send" i]',
+            'button[aria-label*="ส่ง" i]',
+            'button[data-testid*="send" i]',
+            'button[data-testid="fruitjuice-send-button"]',
+            'button[type="submit"]'
+        ];
+        for (const sel of selectors) {
+            const btn = composer.querySelector(sel);
+            if (btn && btn.isConnected) return btn;
+        }
+        return null;
+    }
+
+    async function waitForPromptInput(timeoutMs = 12000, autoRecover = true) {
         const start = Date.now();
         while (Date.now() - start < timeoutMs) {
-            // 1. ค้นหากล่องกรอกข้อความทุกรูปแบบของ ChatGPT
-            let el = document.querySelector('#prompt-textarea') ||
-                document.querySelector('div#prompt-textarea') ||
-                document.querySelector('div[contenteditable="true"]') ||
-                document.querySelector('[role="textbox"]') ||
-                document.querySelector('[data-testid="textbox"]') ||
-                document.querySelector('div.ProseMirror') ||
-                document.querySelector('form div[contenteditable="true"]') ||
-                document.querySelector('form textarea') ||
-                document.querySelector('textarea[data-id="root"]') ||
-                document.querySelector('textarea') ||
-                document.querySelector('footer [contenteditable="true"]');
-            if (el && !el.disabled) return el;
+            const el = findPromptInput();
+            if (el) return el;
 
-            // 2. ตรวจสอบว่ามี Popup หรือ Modal บังอยู่หรือไม่ ถ้ามีให้กด Dismiss อัตโนมัติ (เช่น แจ้งเตือนปักหมุด, Tip, Feature Update)
+            // ปิด Modal/Popup กวนใจอัตโนมัติ
             const dialogBtns = document.querySelectorAll('div[role="dialog"] button, [role="alertdialog"] button');
             for (const b of dialogBtns) {
                 if (b.getAttribute('data-testid') === 'send-button') continue;
@@ -175,55 +460,20 @@
                 }
             }
 
-            // ตรวจสอบปุ่ม "แชทใหม่" บนแถบแจ้งเตือนโควตา (Quota Banner) โดยตรง
-            const quotaNewChatBtn = Array.from(document.querySelectorAll('button')).find(b => {
-                const t = (b.innerText || "").trim();
-                return t === "แชทใหม่" || t === "New chat" || t === "Start new chat";
-            });
-            if (autoRecover && quotaNewChatBtn) {
-                console.warn("[ATF Bridge] Quota Banner 'แชทใหม่' button detected! Auto-clicking...");
-                updateStatus("Quota Banner! Clicking 'แชทใหม่'...", "#f59e0b");
-                try { quotaNewChatBtn.click(); } catch (e) { }
-                await new Promise(r => setTimeout(r, 1500));
-            }
-
-            // 3. ตรวจสอบว่าหน้าเว็บติดขีดจำกัดแชต (Message Limit) จนกล่องข้อความถูกซ่อนหรือไม่
-            if (autoRecover && checkChatLimitWarning()) {
-                console.warn("[ATF Bridge] Message limit banner detected while waiting for input! Auto-opening New Chat...");
-                updateStatus("Limit Detected! Auto-opening New Chat...", "#f59e0b");
+            if (autoRecover && hasContextLimitBanner()) {
+                console.warn("[ATF Bridge] Context limit detected while waiting for input! Opening clean New Chat...");
+                updateStatus("Context Full! Opening New Chat...", "#f59e0b");
                 await triggerNewChat();
-                const recoveredInput = await waitForPromptInput(10000, false);
+                const recoveredInput = await waitForPromptInput(8000, false);
                 if (recoveredInput) return recoveredInput;
             }
 
-            await new Promise(r => setTimeout(r, 400));
+            await new Promise(r => setTimeout(r, 250));
         }
         return null;
     }
 
-    function findPromptInput() {
-        return document.querySelector('#prompt-textarea') ||
-            document.querySelector('div#prompt-textarea') ||
-            document.querySelector('div[contenteditable="true"]') ||
-            document.querySelector('[role="textbox"]') ||
-            document.querySelector('[data-testid="textbox"]') ||
-            document.querySelector('div.ProseMirror') ||
-            document.querySelector('form div[contenteditable="true"]') ||
-            document.querySelector('form textarea') ||
-            document.querySelector('textarea[data-id="root"]') ||
-            document.querySelector('textarea') ||
-            document.querySelector('footer [contenteditable="true"]');
-    }
-
-    function getSendButton() {
-        return document.querySelector('button[data-testid="send-button"]') ||
-            document.querySelector('button[aria-label="Send prompt"]') ||
-            document.querySelector('button[data-testid="fruitjuice-send-button"]') ||
-            document.querySelector('form button[type="submit"]');
-    }
-
     function isGenerating() {
-        // 1. ตรวจสอบปุ่ม Stop ทุกรูปแบบ
         const stopBtn = document.querySelector('button[data-testid="stop-button"]') ||
             document.querySelector('button[aria-label="Stop generating"]') ||
             document.querySelector('button[aria-label="Stop streaming"]') ||
@@ -231,102 +481,75 @@
             document.querySelector('button[aria-label*="Stop" i]') ||
             document.querySelector('button[aria-label*="หยุด" i]') ||
             document.querySelector('button[data-testid*="stop" i]');
-        if (stopBtn) return true;
+        if (stopBtn && isElementVisibleAndConnected(stopBtn)) return true;
 
-        // 2. ตรวจสอบสถานะ streaming
-        const isStreaming = document.querySelector('.result-streaming, [class*="streaming"], [data-state="streaming"]') !== null;
+        const isStreaming = document.querySelector('.result-streaming, [data-state="streaming"]') !== null;
         if (isStreaming) return true;
+
+        // ตรวจจับโหมดกำลังคิด (Thinking Mode: "กำลังคิด..." / "Thinking...") เฉพาะเมื่อยังไม่มีผลลัพธ์ JSON และยังไม่มีคำว่า "คิดเป็นเวลา"
+        const assistantTurns = getAssistantTurnContainers();
+        if (assistantTurns.length > 0) {
+            const latestTurn = assistantTurns[assistantTurns.length - 1];
+            const turnText = (latestTurn.innerText || "").trim();
+            if (
+                (turnText.includes("กำลังคิด") || turnText.toLowerCase().includes("thinking")) &&
+                !turnText.includes("[") &&
+                !turnText.includes("{") &&
+                !turnText.includes("คิดเป็นเวลา") &&
+                !turnText.toLowerCase().includes("thought for")
+            ) {
+                return true;
+            }
+        }
 
         return false;
     }
 
-    function getLatestAssistantResponse() {
-        // 1. ค้นหาจาก Code block ล่าสุดก่อน (กรณีที่ ChatGPT ส่ง JSON มาใน code block)
-        const codeBlocks = Array.from(document.querySelectorAll('pre code, pre'));
-        for (let i = codeBlocks.length - 1; i >= 0; i--) {
-            const cb = codeBlocks[i];
-            if (cb.closest('form') || cb.closest('#prompt-textarea')) continue;
-            const t = (cb.innerText || "").trim();
-            if (t.length > 30 && (t.startsWith('[') || t.includes('"id"'))) {
-                return t;
+    function hasContextLimitBanner() {
+        const banners = document.querySelectorAll('main div, [role="alert"], div[class*="banner"], div[class*="notice"]');
+        for (const b of banners) {
+            if (!b.isConnected) continue;
+            const text = (b.innerText || "").toLowerCase();
+            if ((text.includes("หน้าต่างบริบทเต็มแล้ว") || text.includes("บริบทเต็มแล้ว") || text.includes("context window is full") || text.includes("เริ่มแชตใหม่พร้อมบทสรุป")) &&
+                (text.includes("แชตใหม่") || text.includes("แชทใหม่") || text.includes("new chat") || text.includes("อัปเกรด") || text.includes("plus"))) {
+                return b;
             }
         }
-
-        // 2. ค้นหาจาก Markdown / Prose elements จากท้ายสุดขึ้นมา
-        const markdownElements = Array.from(document.querySelectorAll('.markdown, div[class*="markdown"], div.prose, div[class*="prose"]'));
-        for (let i = markdownElements.length - 1; i >= 0; i--) {
-            const el = markdownElements[i];
-            if (el.closest('form') || el.closest('#prompt-textarea') || el.closest('[data-message-author-role="user"]')) {
-                continue;
-            }
-            const t = (el.innerText || "").trim();
-            // ต้องมีความยาวมากกว่า 30 ตัวอักษร และไม่ใช่ Prompt ของระบบ
-            if (t.length > 30 && !t.toLowerCase().startsWith("you are an elite")) {
-                return t;
-            }
-        }
-
-        // 3. ค้นหาจาก Candidate Containers (Assistant Turn, Agent Turn, Article)
-        const candidateContainers = Array.from(document.querySelectorAll('[data-message-author-role="assistant"], div[class*="agent-turn"], article, div[data-testid^="conversation-turn-"]'));
-        for (let i = candidateContainers.length - 1; i >= 0; i--) {
-            const container = candidateContainers[i];
-            if (container.getAttribute('data-message-author-role') === 'user' ||
-                container.querySelector('[data-message-author-role="user"]') ||
-                container.closest('form')) {
-                continue;
-            }
-
-            const innerMarkdown = container.querySelector('.markdown, div[class*="markdown"], div.prose, div[class*="prose"], pre code');
-            const targetEl = innerMarkdown || container;
-            const t = (targetEl.innerText || "").trim();
-            if (t.length > 30 && !t.includes("ChatGPT can make mistakes") && !t.toLowerCase().startsWith("you are an elite")) {
-                return t;
-            }
-        }
-
-        return "";
+        return null;
     }
 
-    // ตรวจจับการแจ้งเตือนว่าถึงขีดจำกัดแชต (Message Limit Banner / Warning / Quota Reset)
     function checkChatLimitWarning() {
-        const alerts = document.querySelectorAll('[role="alert"], div[class*="banner"], div[class*="warning"], main footer div[class*="banner"]');
+        if (hasContextLimitBanner() !== null) {
+            return true;
+        }
+
         const limitKeywords = [
             "reached the message limit",
             "reached your limit",
             "start a new chat to continue",
+            "conversation is too long",
             "you've hit the limit",
             "คุณถึงขีดจำกัดแล้ว",
             "เริ่มการแชทใหม่เพื่อดำเนินการต่อ",
             "เริ่มแชตใหม่เพื่อดำเนินการต่อ",
-            "ลองใหม่อีกครั้งหลังจาก",
             "try again after",
             "too many requests",
             "usage cap"
         ];
 
+        const alerts = document.querySelectorAll('main [role="alert"], [role="dialog"] [role="alert"], main div[class*="banner"], main div[class*="error"], main div[class*="warning"]');
         for (const el of alerts) {
+            if (!el.isConnected) continue;
             const t = (el.innerText || "").toLowerCase();
             if (limitKeywords.some(kw => t.includes(kw)) && !t.includes("แชทต่อด้วยข้อความ") && !t.includes("text only")) {
                 return true;
             }
         }
 
-        // ตรวจสอบ banner ใกล้ footer / composer
-        const footerAlert = document.querySelector('main footer');
-        if (footerAlert) {
-            const ft = (footerAlert.innerText || "").toLowerCase();
-            if (["คุณถึงขีดจำกัดแล้ว", "reached your limit", "start a new chat to continue", "try again after"].some(kw => ft.includes(kw))) {
-                return true;
-            }
-        }
-
         return false;
     }
 
-    // ตรวจสอบการติด Rate Limit / Cooldown ระดับบัญชีหรือช่วงเวลา (ที่ต้องพักคอย ไม่ใช่แค่เปิด New Chat)
     function checkAccountRateLimit() {
-        // จำกัดขอบเขตเฉพาะกล่องแจ้งเตือนข้อผิดพลาดจริง (Alerts / Modals / Banners ใน main หรือ dialog)
-        // ⚠️ ห้ามตรวจ document.body.innerText ทั่วทั้งหน้าจอเด็ดขาด เพื่อป้องกัน False Positive จากแถบประวัติแชต (Sidebar)
         const activeContainers = document.querySelectorAll('main [role="alert"], [role="dialog"], div[data-testid*="modal"], main div[class*="banner"], main div[class*="error"], main div[class*="notice"]');
         const accountLimitKeywords = [
             "try again after",
@@ -341,6 +564,7 @@
         ];
 
         for (const el of activeContainers) {
+            if (!el.isConnected) continue;
             const t = (el.innerText || "").toLowerCase();
             for (const kw of accountLimitKeywords) {
                 if (t.includes(kw)) {
@@ -349,7 +573,6 @@
             }
         }
 
-        // ตรวจสอบกรณีปุ่ม Send ถูก Disabled ร่วมกับมีแถบแจ้งเตือนที่ Footer ของ Main
         const sendBtn = getSendButton();
         if (sendBtn && (sendBtn.disabled || sendBtn.getAttribute("aria-disabled") === "true")) {
             const footerAlerts = document.querySelectorAll('main footer [role="alert"], main footer div[class*="banner"]');
@@ -366,13 +589,9 @@
         return { isRateLimited: false, reason: "" };
     }
 
-    const checkChatLimitBanner = checkChatLimitWarning;
-
-    // ฟังก์ชันลบไฟล์แนบ (Attachment Chip / pasted.txt) ที่อาจค้างอยู่ในกล่องข้อความ
     function clearAttachmentChips() {
         try {
-            // จำกัดการค้นหาเฉพาะภายในกล่อง Composer / Form เท่านั้น ห้ามค้นหาทั้งหน้าจอ (ป้องกันโดน Sidebar 100%)
-            const composer = document.querySelector('form') ||
+            const composer = document.querySelector('main form') ||
                 document.querySelector('#prompt-textarea')?.closest('form') ||
                 document.querySelector('main footer');
             if (!composer) return;
@@ -400,240 +619,271 @@
         }
     }
 
-    // ฟังก์ชันสั่งขึ้นแชตใหม่ (New Chat) แบบปลอดภัย พร้อมกลไก Force Navigation หากปุ่มเดิมใช้งานไม่ได้
+    // --- 4. Strict New Chat Isolation (ป้องกันการคลิกแบนเนอร์ใน main และประวัติแชตเก่าใน Sidebar 100%) ---
+    function findGenuineNewChatButton() {
+        // ค้นหาเฉพาะปุ่มที่มี data-testid สำหรับสร้างแชตใหม่ หรือลิงก์ href="/" เท่านั้น (ไม่ใช้การเดาจากข้อความเพื่อป้องกันการไปโดนรายชื่อแชตเก่าใน Sidebar)
+        const specificSelectors = [
+            'a[data-testid="create-new-chat-button"]',
+            'button[data-testid="create-new-chat-button"]',
+            'a[data-testid="new-chat-button"]',
+            'button[data-testid="new-chat-button"]',
+            'header a[data-testid*="new-chat"]',
+            'header button[data-testid*="new-chat"]',
+            'header a[href="/"]',
+            'nav a[href="/"]'
+        ];
+        for (const sel of specificSelectors) {
+            const elements = document.querySelectorAll(sel);
+            for (const el of elements) {
+                if (!el || !el.isConnected) continue;
+                if (el.closest('main, [role="alert"], [role="dialog"], div[class*="banner"], [data-testid*="history"], ol, ul')) continue;
+                const href = el.getAttribute('href') || "";
+                if (href.startsWith('/c/') || href.startsWith('/g/')) continue;
+                return el;
+            }
+        }
+        return null;
+    }
+
+    function savePendingTaskForHardNavigation() {
+        if (currentTask) {
+            try {
+                sessionStorage.setItem("atf_pending_task", JSON.stringify(currentTask));
+            } catch (e) { }
+        } else if (currentTaskAction === "new_chat" && currentTaskId) {
+            sessionStorage.setItem("atf_pending_new_chat", currentTaskId);
+        }
+    }
+
     async function triggerNewChat() {
         updateStatus("Opening New Chat...", "#f59e0b");
 
-        // 1. ตรวจสอบปุ่ม "แชทใหม่" บนแถบแจ้งเตือนโควตา (Quota Banner) โดยตรงก่อน
-        const bannerNewChatBtn = Array.from(document.querySelectorAll('button')).find(b => {
-            const t = (b.innerText || "").trim();
-            return t === "แชทใหม่" || t === "New chat" || t === "Start new chat";
-        });
-        if (bannerNewChatBtn) {
-            console.log("[ATF Bridge] Clicking 'แชทใหม่' button on quota banner directly...");
-            try { bannerNewChatBtn.click(); } catch (e) { }
-            await new Promise(r => setTimeout(r, 1200));
-        }
-
-        // 2. ค้นหาปุ่ม New Chat ใน UI จาก Selector ทุกรูปแบบ
-        const newChatSelectors = [
-            'button[data-testid="create-new-chat-button"]',
-            'button[data-testid="new-chat-button"]',
-            'a[data-testid="create-new-chat-button"]',
-            'a[data-testid="new-chat-button"]',
-            'button[aria-label*="New chat" i]',
-            'button[aria-label*="แชทใหม่" i]',
-            'a[aria-label*="New chat" i]',
-            'a[aria-label*="แชทใหม่" i]',
-            'nav a[href="/"]',
-            'header a[href="/"]',
-            'a[href="/"]'
-        ];
-
-        let clicked = false;
-        for (const sel of newChatSelectors) {
-            const el = document.querySelector(sel);
-            if (el) {
-                try {
-                    el.click();
-                    clicked = true;
-                    console.log("[ATF Bridge] Clicked New Chat button via:", sel);
-                    break;
-                } catch (e) { }
+        if (!window.location.pathname.startsWith('/c/') && getConversationTurnCount() === 0 && !hasContextLimitBanner()) {
+            const existingInput = findPromptInput();
+            if (existingInput) {
+                clearAttachmentChips();
+                clearPromptInput(existingInput);
+                console.log("[ATF Bridge] Already in a clean, empty New Chat room.");
+                updateStatus("New Chat Ready", "#22c55e");
+                return;
             }
         }
 
-        // 3. กระตุ้นด้วยคีย์ลัดของ ChatGPT (Ctrl + Shift + O)
-        if (!clicked) {
+        const oldUrl = window.location.pathname;
+        const genuineNewChatBtn = findGenuineNewChatButton();
+
+        if (genuineNewChatBtn) {
             try {
-                document.dispatchEvent(new KeyboardEvent('keydown', {
-                    key: 'O',
-                    code: 'KeyO',
-                    keyCode: 79,
-                    which: 79,
-                    ctrlKey: true,
-                    shiftKey: true,
-                    bubbles: true,
-                    cancelable: true
-                }));
+                genuineNewChatBtn.click();
+                console.log("[ATF Bridge] Clicked genuine New Chat button outside main:", genuineNewChatBtn);
             } catch (e) { }
         }
 
-        await new Promise(r => setTimeout(r, 1000));
-
-        // 4. Ultimate Fallback: หาก URL ปัจจุบันยังคงค้างอยู่ที่ /c/... (ห้องแชตเดิม) ให้บังคับนำทางไปที่ https://chatgpt.com/ ทันที
-        if (window.location.pathname.startsWith('/c/')) {
-            console.warn("[ATF Bridge] Navigation did not change chat URL. Force navigating to root: https://chatgpt.com/");
-            window.location.href = "https://chatgpt.com/";
-            return;
-        }
-
-        // ล้างชิปไฟล์แนบตกค้างเฉพาะใน Composer (ถ้ามี)
-        clearAttachmentChips();
-
-        // รอจนกว่ากล่อง Prompt textarea จะโหลดขึ้นมาพร้อมใช้งานจริง (Readiness Check)
-        let input = await waitForPromptInput(15000);
-        if (!input) {
-            console.warn("[ATF Bridge] Textarea not found after click. Forcing page redirect to root...");
-            window.location.href = "https://chatgpt.com/";
-            return;
-        }
-
-        await new Promise(r => setTimeout(r, 400));
-        updateStatus("New Chat Ready", "#22c55e");
-    }
-
-    // ฟังก์ชันล้างกล่องข้อความให้สะอาดเกลี้ยง 100% (ป้องกันไม่ให้วางข้อความต่อท้าย Token บวมเด็ดขาด)
-    function clearPromptInput(inputEl) {
-        if (!inputEl) return;
-        inputEl.focus();
-        try {
-            document.execCommand('selectAll', false, null);
-            document.execCommand('delete', false, null);
-        } catch (e) { }
-
-        if (inputEl.tagName && inputEl.tagName.toLowerCase() === 'textarea') {
-            inputEl.value = '';
-        } else {
-            inputEl.innerHTML = '<p><br class="ProseMirror-trailingBreak"></p>';
-        }
-
-        inputEl.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'deleteContentBackward' }));
-        inputEl.dispatchEvent(new Event('change', { bubbles: true }));
-    }
-
-    async function setPromptAndSend(promptText) {
-        // เคลียร์ไฟล์แนบเก่า (ถ้ามีค้างอยู่) เพื่อไม่ให้ขัดขวางการส่ง
-        clearAttachmentChips();
-
-        // รอให้กล่อง Prompt textarea โหลดขึ้นมาสูงสุด 15 วินาที
-        let inputEl = await waitForPromptInput(15000);
-        if (!inputEl) {
-            // หากยังไม่พบกล่องข้อความ ให้ลองสั่ง New Chat ฉุกเฉิน 1 ครั้งทันที (เผื่อหน้าเดิมติด Limit หรือ DOM ค้าง)
-            console.warn("[ATF Bridge] Prompt textarea missing in current chat. Attempting Emergency New Chat recovery...");
-            updateStatus("Input missing! Emergency New Chat...", "#f59e0b");
-            await triggerNewChat();
-            inputEl = await waitForPromptInput(10000, false);
-        }
-
-        if (!inputEl) {
-            throw new Error("Could not find prompt textarea in ChatGPT UI (Emergency recovery failed).");
-        }
-
-        inputEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
-        inputEl.click();
-        inputEl.focus();
-
-        await new Promise(r => setTimeout(r, 200));
-
-        // ล้างข้อความเก่าที่อาจตกค้างออกให้หมดจด 100% (ป้องกันการวางข้อความซ้ำสะสม Token บวมเด็ดขาด)
-        clearPromptInput(inputEl);
-        await new Promise(r => setTimeout(r, 150));
-
-        if (inputEl.tagName.toLowerCase() === 'textarea') {
-            inputEl.value = promptText;
-            inputEl.dispatchEvent(new Event('input', { bubbles: true }));
-            inputEl.dispatchEvent(new Event('change', { bubbles: true }));
-        } else {
-            // สำหรับ ContentEditable / ProseMirror editor ของ ChatGPT
-            // ตรวจสอบให้แน่ใจอีกครั้งว่ากล่องว่างเปล่าจริงๆ ก่อนพิมพ์
-            if (inputEl.textContent && inputEl.textContent.trim().length > 0) {
-                clearPromptInput(inputEl);
-                await new Promise(r => setTimeout(r, 100));
-            }
-
-            // 2. ป้อนข้อความด้วย document.execCommand('insertText') แบบแบ่ง Chunk (Chunked Direct Typing)
-            // ⚠️ ห้ามใช้ ClipboardEvent('paste') เด็ดขาด เพราะ ChatGPT จะดักจับข้อความยาวและแปลงเป็นไฟล์แนบ .txt ทันที
-            let inputAccepted = false;
-            try {
-                inputEl.focus();
-                const CHUNK_SIZE = 2500;
-                for (let i = 0; i < promptText.length; i += CHUNK_SIZE) {
-                    const chunk = promptText.slice(i, i + CHUNK_SIZE);
-                    document.execCommand('insertText', false, chunk);
-                }
-                if (inputEl.textContent && inputEl.textContent.trim().length > 0) {
-                    inputAccepted = true;
-                }
-            } catch (e) {
-                console.warn("[ATF Bridge] execCommand chunked insertText failed:", e);
-            }
-
-            // 3. Fallback 1: ใช้ InputEvent ('beforeinput')
-            if (!inputAccepted) {
-                try {
-                    inputEl.focus();
-                    const beforeInputEvt = new InputEvent('beforeinput', {
-                        bubbles: true,
-                        cancelable: true,
-                        inputType: 'insertText',
-                        data: promptText
-                    });
-                    inputEl.dispatchEvent(beforeInputEvt);
-                    if (inputEl.textContent && inputEl.textContent.trim().length > 0) {
-                        inputAccepted = true;
-                    }
-                } catch (e) {
-                    console.warn("[ATF Bridge] beforeinput fallback failed:", e);
-                }
-            }
-
-            // 4. Fallback 2: สร้าง Element <p> ตรงเข้าสู่ DOM ของ ProseMirror
-            if (!inputAccepted) {
-                try {
-                    inputEl.focus();
-                    const p = document.createElement('p');
-                    p.textContent = promptText;
-                    inputEl.innerHTML = '';
-                    inputEl.appendChild(p);
-                    inputAccepted = true;
-                } catch (e) {
-                    console.warn("[ATF Bridge] DOM paragraph fallback failed:", e);
-                }
-            }
-
-            // 5. แจ้ง Dispatch Event input/change เพื่อกระตุ้น React State Sync
-            inputEl.dispatchEvent(new Event('input', { bubbles: true }));
-            inputEl.dispatchEvent(new Event('change', { bubbles: true }));
-
-            // 6. ตรวจสอบหากมีปุ่ม "Show in text field" หรือ "แสดงในช่องข้อความ" (เผื่อ ChatGPT ยังพยายามแปลงเป็นชิป)
+        // ใช้เวลาจริง (Wall-Clock Time สูงสุด 2.5 วินาที) แทนการนับรอบ เพื่อไม่ให้ค้าง 40 วินาทีเมื่อแท็บอยู่เบื้องหลัง (Chrome Background Tab Throttling)
+        let transitionComplete = false;
+        const navWaitStart = Date.now();
+        while (Date.now() - navWaitStart < 2500) {
             await new Promise(r => setTimeout(r, 150));
-            const showInTextFieldBtns = Array.from(document.querySelectorAll('button')).filter(b => {
-                const t = (b.innerText || b.getAttribute('aria-label') || '').toLowerCase();
-                return t.includes('show in text field') || t.includes('แสดงในช่องข้อความ');
-            });
-            for (const btn of showInTextFieldBtns) {
-                console.log("[ATF Bridge] Clicking 'Show in text field' button:", btn);
-                try { btn.click(); } catch (e) { }
-            }
-        }
+            const isCleanUrl = !window.location.pathname.startsWith('/c/');
+            const turnsCleared = getConversationTurnCount() === 0;
+            const noLimitBanner = !hasContextLimitBanner();
+            const currentInput = findPromptInput();
 
-        // รอให้ React อัปเดตสถานะปุ่ม Send ให้พร้อมกด (สูงสุด 3 วินาที)
-        let sendBtn = null;
-        for (let i = 0; i < 15; i++) {
-            await new Promise(r => setTimeout(r, 200));
-            sendBtn = getSendButton();
-            if (sendBtn && !sendBtn.disabled && !sendBtn.hasAttribute('disabled')) {
+            if (isCleanUrl && turnsCleared && noLimitBanner && currentInput) {
+                transitionComplete = true;
                 break;
             }
         }
 
-        // จำลองการหยุดตรวจทานของผู้ใช้ (Human Hesitation: 600 - 1,200ms) ก่อนกดปุ่ม Send
-        const humanHesitation = 600 + Math.floor(Math.random() * 600);
-        await new Promise(r => setTimeout(r, humanHesitation));
+        if (!transitionComplete || window.location.pathname.startsWith('/c/') || getConversationTurnCount() > 0) {
+            console.warn(`[ATF Bridge] SPA New Chat transition incomplete (URL: ${window.location.pathname}, Turns: ${getConversationTurnCount()}). Force navigating to https://chatgpt.com/`);
+            updateStatus("Force loading clean New Chat...", "#f59e0b");
+            isNavigating = true;
+            savePendingTaskForHardNavigation();
+            window.location.href = "https://chatgpt.com/";
+            await new Promise(r => setTimeout(r, 12000));
+            throw new Error("NAVIGATION_IN_PROGRESS");
+        }
 
-        // ตรวจสอบและกดปุ่ม Send หรือปลด disabled เพื่อสั่งคลิก
-        if (sendBtn && !sendBtn.disabled && !sendBtn.hasAttribute('disabled')) {
-            sendBtn.click();
+        await new Promise(r => setTimeout(r, 250));
+        clearAttachmentChips();
+
+        const freshInput = await waitForPromptInput(8000, false);
+        if (!freshInput) {
+            isNavigating = true;
+            savePendingTaskForHardNavigation();
+            window.location.href = "https://chatgpt.com/";
+            await new Promise(r => setTimeout(r, 12000));
+            throw new Error("NAVIGATION_IN_PROGRESS");
+        }
+
+        clearPromptInput(freshInput);
+        await new Promise(r => setTimeout(r, 150));
+        console.log(`[ATF Bridge] ✅ Clean New Chat verified! (Old URL: ${oldUrl} -> New URL: ${window.location.pathname}, Turns: ${getConversationTurnCount()})`);
+        updateStatus("New Chat Ready", "#22c55e");
+    }
+
+    function clearPromptInput(inputEl) {
+        if (!inputEl || !inputEl.isConnected) return;
+        inputEl.focus();
+        if (inputEl.textContent && inputEl.textContent.trim().length > 0) {
+            try {
+                document.execCommand('selectAll', false, null);
+                document.execCommand('delete', false, null);
+            } catch (e) { }
+        }
+
+        if (inputEl.tagName && inputEl.tagName.toLowerCase() === 'textarea') {
+            inputEl.value = '';
+        }
+        inputEl.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+        inputEl.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
+    }
+
+    // --- 5. Strict Current-Room Prompt Injection ---
+    async function setPromptAndSend(promptText) {
+        clearAttachmentChips();
+
+        if (hasContextLimitBanner()) {
+            console.warn("[ATF Bridge] Context Limit Banner detected before sending! Switching to clean New Chat...");
+            updateStatus("Context Full! Switching to New Chat...", "#f59e0b");
+            await triggerNewChat();
+        }
+
+        let inputEl = await waitForPromptInput(8000);
+        if (!inputEl || !inputEl.isConnected) {
+            console.warn("[ATF Bridge] Prompt textarea missing or disconnected. Attempting Emergency New Chat recovery...");
+            updateStatus("Input missing! Emergency New Chat...", "#f59e0b");
+            await triggerNewChat();
+            inputEl = await waitForPromptInput(8000, false);
+        }
+
+        if (!inputEl || !inputEl.isConnected) {
+            throw new Error("Could not find active prompt textarea in current ChatGPT room.");
+        }
+
+        // บันทึก Baseline ของห้องปัจจุบัน ณ จุดที่จะส่งข้อความจริง
+        const baselineResponse = getLatestAssistantResponse();
+        const baselineTurns = getConversationTurnCount();
+        const baselineAssistantTurns = getAssistantTurnContainers().length;
+        const activeRoomPathBeforeTyping = window.location.pathname;
+
+        updateStatus("Injecting prompt...", "#3b82f6");
+
+        inputEl.scrollIntoView({ behavior: 'instant', block: 'center' });
+        inputEl.click();
+        inputEl.focus();
+
+        if (!inputEl.isConnected) {
+            inputEl = findPromptInput();
+            if (!inputEl) throw new Error("Prompt input became detached during focus.");
+            inputEl.focus();
+        }
+
+        if (inputEl.tagName.toLowerCase() === 'textarea') {
+            inputEl.value = promptText;
+            inputEl.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+            inputEl.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
         } else {
-            if (sendBtn) {
-                sendBtn.disabled = false;
-                sendBtn.removeAttribute('disabled');
-                sendBtn.click();
+            if (inputEl.textContent && inputEl.textContent.trim().length > 0) {
+                try {
+                    document.execCommand('selectAll', false, null);
+                    document.execCommand('delete', false, null);
+                    await new Promise(r => setTimeout(r, 50));
+                } catch (e) { }
             }
 
-            // กระตุ้นด้วย KeyboardEvent Enter (แบบมี cancelable: true)
-            inputEl.dispatchEvent(new KeyboardEvent('keydown', {
+            let inputAccepted = false;
+            try {
+                const dt = new DataTransfer();
+                dt.setData('text/plain', promptText);
+                const pasteEvt = new ClipboardEvent('paste', {
+                    bubbles: true,
+                    cancelable: true,
+                    composed: true,
+                    clipboardData: dt
+                });
+                inputEl.dispatchEvent(pasteEvt);
+                await new Promise(r => setTimeout(r, 120));
+
+                inputEl = findPromptInput() || inputEl;
+                if (inputEl.textContent && inputEl.textContent.trim().length > 0) {
+                    inputAccepted = true;
+                    console.log("[ATF Bridge] ✅ Synthetic paste accepted in active room! Length:", inputEl.textContent.length);
+                }
+            } catch (e) {
+                console.warn("[ATF Bridge] Synthetic paste error:", e);
+            }
+
+            if (!inputAccepted || !inputEl.textContent || inputEl.textContent.trim().length === 0) {
+                try {
+                    inputEl = findPromptInput() || inputEl;
+                    inputEl.focus();
+                    inputAccepted = document.execCommand('insertText', false, promptText);
+                } catch (e) {
+                    inputAccepted = false;
+                }
+            }
+
+            if (!inputAccepted || !inputEl.textContent || inputEl.textContent.trim().length === 0) {
+                console.warn("[ATF Bridge] execCommand did not populate text. Applying robust Paragraph injection...");
+                inputEl = findPromptInput() || inputEl;
+                let p = inputEl.querySelector('p');
+                if (!p) {
+                    p = document.createElement('p');
+                    inputEl.innerHTML = '';
+                    inputEl.appendChild(p);
+                }
+                p.textContent = promptText;
+            }
+
+            inputEl.dispatchEvent(new InputEvent('input', {
+                bubbles: true,
+                cancelable: true,
+                composed: true,
+                inputType: 'insertText',
+                data: promptText
+            }));
+            inputEl.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+            inputEl.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
+
+            const showInTextFieldBtns = Array.from(document.querySelectorAll('main button')).filter(b => {
+                const t = (b.innerText || b.getAttribute('aria-label') || '').toLowerCase();
+                return t.includes('show in text field') || t.includes('แสดงในช่องข้อความ');
+            });
+            for (const btn of showInTextFieldBtns) {
+                try { btn.click(); } catch (e) { }
+            }
+        }
+
+        const verifyInput = findPromptInput();
+        if (!verifyInput || (verifyInput.value || verifyInput.textContent || "").trim().length === 0) {
+            throw new Error("Prompt failed to populate into the visible chat input box.");
+        }
+
+        // ใช้เวลาจริง (Wall-Clock Time สูงสุด 2.5 วินาที) แทนการนับรอบ เพื่อป้องกัน Background Tab Throttling
+        let sendBtn = null;
+        const btnWaitStart = Date.now();
+        while (Date.now() - btnWaitStart < 2500) {
+            await new Promise(r => setTimeout(r, 100));
+            sendBtn = getSendButton();
+            if (sendBtn && sendBtn.isConnected && !sendBtn.disabled && sendBtn.getAttribute('aria-disabled') !== 'true') {
+                break;
+            }
+        }
+
+        if (sendBtn && sendBtn.isConnected && !sendBtn.disabled && sendBtn.getAttribute('aria-disabled') !== 'true') {
+            console.log(`[ATF Bridge] 🚀 Clicking Send in active room (${activeRoomPathBeforeTyping} -> ${window.location.pathname}).`);
+            sendBtn.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true }));
+            sendBtn.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }));
+            sendBtn.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, cancelable: true }));
+            sendBtn.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true }));
+            sendBtn.click();
+        } else {
+            console.warn("[ATF Bridge] ⚡ Send button pending, attempting Enter key & form submit on active input...");
+            const activeInputNow = findPromptInput() || inputEl;
+            activeInputNow.focus();
+            activeInputNow.dispatchEvent(new KeyboardEvent('keydown', {
                 key: 'Enter',
                 code: 'Enter',
                 keyCode: 13,
@@ -642,22 +892,28 @@
                 cancelable: true
             }));
 
-            // สั่ง form.requestSubmit() หาก element อยู่ในฟอร์ม
-            const form = inputEl.closest('form');
+            const form = activeInputNow.closest('form');
             if (form && typeof form.requestSubmit === 'function') {
-                try {
-                    form.requestSubmit();
-                } catch (e) { }
+                try { form.requestSubmit(); } catch (e) { }
             }
         }
+
+        return {
+            baselineResponse,
+            baselineTurns,
+            baselineAssistantTurns
+        };
     }
 
-    // --- 4. Main Polling and Task Execution Loop ---
+    // --- 6. Main Polling and Task Execution Loop ---
     async function processTask(task) {
+        if (isNavigating) return;
         isProcessing = true;
+        currentTask = task;
         currentTaskId = task.task_id;
+        currentTaskAction = task.action || "send_prompt";
 
-        // จัดการ Action: probe_status (ทดสอบสถานะความพร้อมและ Rate Limit สำหรับ Watchdog Sentinel)
+        // จัดการ Action: probe_status
         if (task.action === "probe_status") {
             try {
                 const limitInfo = checkAccountRateLimit();
@@ -680,15 +936,18 @@
                 });
             } finally {
                 isProcessing = false;
+                currentTask = null;
                 currentTaskId = null;
+                currentTaskAction = null;
             }
             return;
         }
 
-        // จัดการ Action: refresh_page (รีเฟรชหน้าเว็บเมื่อติด Cooldown ตามคำสั่ง Sentinel Watchdog)
+        // จัดการ Action: refresh_page
         if (task.action === "refresh_page") {
             console.log("[ATF Bridge] Refreshing page as requested by Sentinel Watchdog...");
             updateStatus("Refreshing page for cooldown check...", "#f59e0b");
+            isNavigating = true;
             await sendHttpRequest("POST", "/bridge/result", {
                 task_id: task.task_id,
                 status: "done",
@@ -696,7 +955,7 @@
             });
             setTimeout(() => {
                 window.location.reload();
-            }, 600);
+            }, 400);
             return;
         }
 
@@ -704,6 +963,7 @@
         if (task.action === "new_chat") {
             try {
                 await triggerNewChat();
+
                 await sendHttpRequest("POST", "/bridge/result", {
                     task_id: task.task_id,
                     content: "New chat initialized",
@@ -711,6 +971,10 @@
                     action: "new_chat"
                 });
             } catch (err) {
+                if (err && err.message === "NAVIGATION_IN_PROGRESS") {
+                    return;
+                }
+                console.warn("[ATF Bridge] new_chat handling error:", err);
                 await sendHttpRequest("POST", "/bridge/result", {
                     task_id: task.task_id,
                     content: "",
@@ -718,164 +982,180 @@
                     error: err.message
                 });
             } finally {
-                isProcessing = false;
-                currentTaskId = null;
+                if (!isNavigating) {
+                    isProcessing = false;
+                    currentTask = null;
+                    currentTaskId = null;
+                    currentTaskAction = null;
+                }
             }
             return;
         }
 
-        // จัดการ Action: send_prompt (การแปลปกติ)
+        // จัดการ Action: send_prompt
         await requestScreenWakeLock();
         updateStatus(`Running Task #${task.task_id.slice(0, 6)}...`, "#3b82f6");
 
         try {
-            const initialResponse = getLatestAssistantResponse();
-            const getTurnCount = () => document.querySelectorAll('article, div[data-testid^="conversation-turn-"], [data-message-author-role="assistant"]').length;
-            const initialTurns = getTurnCount();
+            const {
+                baselineResponse: initialResponse,
+                baselineTurns: initialTurns
+            } = await setPromptAndSend(task.prompt);
 
-            await setPromptAndSend(task.prompt);
-
-            // State-Based Generation Start Detection (Zero-Timeout Principle 100%)
-            // ไม่ใช้การจับเวลานับถอยหลังตัดจบเด็ดขาด แต่ตรวจสอบสถานะจริงของ DOM และการตอบสนอง
             updateStatus("Waiting for ChatGPT to start...", "#3b82f6");
+            const sendWaitStart = Date.now();
             let retryCycle = 0;
             while (true) {
-                await new Promise(r => setTimeout(r, 600));
+                await new Promise(r => setTimeout(r, 350));
                 retryCycle++;
+                const elapsedSendMs = Date.now() - sendWaitStart;
 
-                const currentTurns = getTurnCount();
+                const currentTurns = getConversationTurnCount();
                 const latestText = getLatestAssistantResponse();
                 const hasNewResponse = (latestText && latestText.trim().length > 0 && latestText !== initialResponse);
 
-                // หากพบว่าปุ่ม Stop แสดงขึ้นมา, หรือมี Turn ใหม่เกิดขึ้น, หรือมีข้อความคำตอบใหม่โผล่ขึ้นมา -> ถือว่าเริ่มสร้างแล้วทันที!
-                if (isGenerating() || currentTurns > initialTurns || hasNewResponse) {
+                const inputNow = findPromptInput();
+                const hasText = inputNow && (inputNow.value || inputNow.textContent || "").trim().length > 0;
+
+                // หากตรวจพบการตอบกลับ หรือจำนวน Turn เพิ่มขึ้น หรือข้อความถูกส่งออกจากกล่องพิมพ์เรียบร้อยแล้ว ให้เข้าสู่โหมดรอรับคำตอบทันที
+                if (isGenerating() || currentTurns > initialTurns || hasNewResponse || (!hasText && elapsedSendMs >= 1500)) {
+                    console.log(`[ATF Bridge] Transitioning to response monitor (Turns: ${initialTurns} -> ${currentTurns}, Generating: ${isGenerating()}, InputCleared: ${!hasText})`);
                     break;
                 }
 
-                // ตรวจสอบข้อผิดพลาดหรือขีดจำกัดชัดเจนบนหน้าเว็บ
-                if (checkChatLimitBanner()) {
+                if (checkChatLimitWarning()) {
                     throw new Error("ChatGPT Message Limit Reached (Banner detected).");
                 }
 
-                const alertEl = document.querySelector('[role="alert"], div[class*="error"], div[class*="danger"]');
-                if (alertEl) {
+                const alertEl = document.querySelector('main [role="alert"], [role="dialog"] [role="alert"], main div[class*="error"], main div[class*="danger"]');
+                if (alertEl && alertEl.isConnected) {
                     const alertText = alertEl.innerText ? alertEl.innerText.trim() : "";
                     if (alertText.length > 0 && !alertText.toLowerCase().includes("tip")) {
                         throw new Error(`ChatGPT Web Error: ${alertText}`);
                     }
                 }
 
-                // ตรวจสอบสถานะกล่องข้อความ
-                const inputNow = findPromptInput();
-                const hasText = inputNow && (inputNow.value || inputNow.textContent || "").trim().length > 0;
-
-                // ตรวจสอบกรณี Silent Block: จะถือว่าโดนบล็อกได้ก็ต่อเมื่อ "ยังมีข้อความค้างอยู่ในกล่องพิมพ์" และพยายามส่งเกิน 45 รอบ (~27 วินาที)
-                if (retryCycle >= 45 && !isGenerating() && !hasNewResponse) {
-                    if (hasText) {
-                        const limitStatus = checkAccountRateLimit();
-                        console.warn("[ATF Bridge] Send button is blocked / unresponsive! limitStatus:", limitStatus);
-                        if (inputNow) clearPromptInput(inputNow); // ล้างกล่องข้อความทิ้งทันที 100% ไม่ให้มีข้อความค้างสะสม
-                        throw new Error(limitStatus.isRateLimited ? `ChatGPT Rate Limit Active: ${limitStatus.reason}` : "ChatGPT Send Button Blocked or Unresponsive.");
-                    } else {
-                        // หากไม่มีข้อความค้างอยู่ในกล่องแล้ว แปลว่าข้อความถูกกดส่งออกไปเรียบร้อยแล้ว
-                        console.log("[ATF Bridge] Prompt input is clear (sent). Transitioning to response wait loop.");
-                        break;
+                // หากข้อความยังคงค้างอยู่ในกล่องพิมพ์ ให้กดปุ่ม Send ซ้ำ
+                if (hasText && retryCycle % 2 === 0) {
+                    console.log("[ATF Bridge] Text still in composer, re-triggering Send button...");
+                    const retryBtn = getSendButton();
+                    if (retryBtn && retryBtn.isConnected) {
+                        retryBtn.removeAttribute('disabled');
+                        retryBtn.setAttribute('aria-disabled', 'false');
+                        retryBtn.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true }));
+                        retryBtn.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }));
+                        retryBtn.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, cancelable: true }));
+                        retryBtn.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true }));
+                        retryBtn.click();
                     }
                 }
 
-                // Active Retry: หากผ่านไปทุกๆ 4 วินาที (retryCycle % 6 == 0) แล้วข้อความยังค้างอยู่ในกล่อง ให้กระตุ้นกดปุ่ม Send ซ้ำ
-                if (retryCycle % 6 === 0 && hasText) {
-                    const retryBtn = getSendButton();
-                    if (retryBtn) {
-                        console.log("[ATF Bridge] Active retry triggering Send button...");
-                        retryBtn.disabled = false;
-                        retryBtn.removeAttribute('disabled');
-                        retryBtn.click();
-                        const form = inputNow.closest('form');
-                        if (form && typeof form.requestSubmit === 'function') {
-                            try { form.requestSubmit(); } catch (e) { }
-                        }
-                    }
+                // หากพยายามกดส่งเกิน 10 วินาที (Wall-Clock) แล้วข้อความยังค้างในกล่อง
+                if (elapsedSendMs >= 10000 && hasText) {
+                    const limitStatus = checkAccountRateLimit();
+                    console.warn("[ATF Bridge] Send button is blocked / unresponsive! limitStatus:", limitStatus);
+                    if (inputNow) clearPromptInput(inputNow);
+                    throw new Error(limitStatus.isRateLimited ? `ChatGPT Rate Limit Active: ${limitStatus.reason}` : "ChatGPT Send Button Blocked or Unresponsive.");
                 }
             }
 
             updateStatus("Generating response...", "#8b5cf6");
 
-            // State-Based Generation Wait (No Arbitrary Timeout: รอจนกระทั่งพิมพ์จบสมบูรณ์ 100%)
             let lastText = "";
             let stableCount = 0;
-            let idleSecondsWithoutProgress = 0;
+            let stableValidJsonCount = 0;
+            let thinkingStartMs = Date.now();
+            let postStopIdleStartMs = null;
 
             while (true) {
-                await new Promise(r => setTimeout(r, 1000));
+                await new Promise(r => setTimeout(r, 900));
                 const currentText = getLatestAssistantResponse();
                 const generating = isGenerating();
+                const hasFreshText = Boolean(currentText && currentText.length > 20 && currentText !== initialResponse);
 
-                // ตรวจสอบ Error Banner บนหน้าเว็บทันที (เช่น "There was an error generating a response")
-                const alertEl = document.querySelector('[role="alert"], div[class*="error"], div[class*="danger"], button[aria-label*="Regenerate"]');
-                if (alertEl && !generating && (!currentText || currentText.length < 10)) {
+                // ตรวจสอบ Error Alert ของ ChatGPT
+                const alertEl = document.querySelector('main [role="alert"], main div[class*="error"], main div[class*="danger"]');
+                if (alertEl && alertEl.isConnected && !generating && !hasFreshText) {
                     const alertText = alertEl.innerText ? alertEl.innerText.trim() : "";
-                    if (alertText.length > 0) {
+                    if (alertText.length > 0 && !alertText.toLowerCase().includes("tip")) {
                         throw new Error(`ChatGPT Web Error: ${alertText}`);
                     }
                 }
 
+                // อัปเดตสถานะบน Widget ทุกกรณี (ป้องกันอาการค้างที่ "ChatGPT Thinking / Generating..." หลังตอบจบ!)
+                if (hasFreshText) {
+                    postStopIdleStartMs = null;
+                    updateStatus(`Receiving response (${currentText.length} chars)...`, "#8b5cf6");
+                } else if (generating) {
+                    postStopIdleStartMs = null;
+                    const thinkSec = Math.round((Date.now() - thinkingStartMs) / 1000);
+                    updateStatus(`ChatGPT Thinking / Generating (${thinkSec}s)...`, "#8b5cf6");
+                    if (thinkSec >= 240) {
+                        throw new Error("ChatGPT Thinking timed out after 240s.");
+                    }
+                } else {
+                    if (!postStopIdleStartMs) postStopIdleStartMs = Date.now();
+                    const idleSec = Math.round((Date.now() - postStopIdleStartMs) / 1000);
+                    updateStatus(`Waiting for response text (${idleSec}s/90s)...`, "#f59e0b");
+                    if (idleSec >= 90) {
+                        throw new Error("ChatGPT stopped generating without readable response text (90s timeout).");
+                    }
+                }
+
+                // กรณีที่สกัด JSON Object หรือ JSON Array ที่สมบูรณ์และ Parse ผ่านแล้ว และข้อความนิ่งสนิท
+                if (hasFreshText && currentText === lastText && isCompleteValidJson(currentText)) {
+                    stableValidJsonCount++;
+                    if ((!generating && stableValidJsonCount >= 1) || stableValidJsonCount >= 3) {
+                        console.log("[ATF Bridge] ✅ Complete & Valid JSON Confirmed! Length:", currentText.length);
+                        break;
+                    }
+                } else {
+                    stableValidJsonCount = 0;
+                }
+
                 if (generating) {
-                    // หากปุ่ม Stop ยังอยู่ หรือกำลังสตรีม ให้รีเซ็ตตัวนับความนิ่ง
                     stableCount = 0;
-                    idleSecondsWithoutProgress = 0;
                     lastText = currentText;
                     continue;
                 }
 
-                // หากข้อความยังยาวขึ้นเรื่อยๆ แสดงว่ายังมีการอัปเดต DOM
                 if (currentText.length > lastText.length) {
                     lastText = currentText;
                     stableCount = 0;
-                    idleSecondsWithoutProgress = 0;
                     continue;
                 }
 
-                // หากไม่มีปุ่ม Stop แล้ว และข้อความนิ่งยาวเกิน 30 ตัวอักษร
-                if (currentText && currentText.length > 30 && currentText === lastText) {
+                if (hasFreshText && currentText === lastText) {
                     stableCount++;
-
-                    // ตรวจสอบความสมบูรณ์ของโครงสร้าง JSON
                     const trimmed = currentText.trim();
                     const isJsonArray = trimmed.startsWith("[") || trimmed.includes("```json\n[") || trimmed.includes("```\n[");
-                    const isJsonComplete = trimmed.endsWith("]") || trimmed.endsWith("```");
+                    const isJsonObj = trimmed.startsWith("{") || trimmed.includes("```json\n{") || trimmed.includes("```\n{");
+                    const isJsonComplete =
+                        (isJsonArray && (trimmed.endsWith("]") || trimmed.endsWith("```"))) ||
+                        (isJsonObj && (trimmed.endsWith("}") || trimmed.endsWith("```")));
 
-                    // ถ้านิ่งครบ 2 วินาที และโครงสร้างปิดสมบูรณ์ (หรือนิ่งครบ 3 วินาทีสำหรับข้อความทั่วไป) -> ถือว่าเสร็จสมบูรณ์ทันที
-                    if ((isJsonArray && isJsonComplete && stableCount >= 2) || stableCount >= 3) {
+                    if ((isJsonComplete && stableCount >= 1) || stableCount >= 3) {
                         console.log("[ATF Bridge] State-Based Completion Confirmed! Response size:", currentText.length);
                         break;
                     }
-                } else if (!currentText || currentText.length <= 30) {
-                    // กรณีไม่มีข้อความเลยและไม่มีปุ่ม Stop
-                    idleSecondsWithoutProgress++;
-                    if (idleSecondsWithoutProgress >= 40) {
-                        throw new Error("ChatGPT stopped generating without producing any response text.");
-                    }
-                } else {
+                } else if (hasFreshText) {
                     lastText = currentText;
                     stableCount = 0;
                 }
             }
 
-            const finalResponse = getLatestAssistantResponse();
+            const finalResponse = getLatestAssistantResponse() || lastText;
             const limitDetected = checkChatLimitWarning();
 
-            // ตรวจสอบว่าคำตอบว่างเปล่าหรือไม่ ป้องกันส่งค่าว่างกลับไป
-            if (!finalResponse || finalResponse.trim().length === 0) {
-                const alertEl = document.querySelector('[role="alert"], div[class*="error"], div[class*="danger"], div[class*="warning"]');
+            if (!finalResponse || finalResponse.trim().length === 0 || finalResponse === initialResponse) {
+                const alertEl = document.querySelector('main [role="alert"], main div[class*="error"], main div[class*="danger"], main div[class*="warning"]');
                 const rawAlert = alertEl ? (alertEl.innerText || "").trim() : "";
-                const errMsg = rawAlert.length > 0 ? rawAlert : "ChatGPT returned an empty response or generation was interrupted.";
+                const errMsg = rawAlert.length > 0 ? rawAlert : "ChatGPT returned an empty or unchanged response.";
                 throw new Error(errMsg);
             }
 
             updateStatus("Submitting result...", "#10b981");
 
-            // ส่งผลลัพธ์กลับไปยัง Local Bridge Server พร้อม flag แจ้งเตือนลิมิตแชต
             await sendHttpRequest("POST", "/bridge/result", {
                 task_id: task.task_id,
                 content: finalResponse,
@@ -885,19 +1165,17 @@
 
             updateStatus(limitDetected ? "Limit Detected! Need New Chat" : "Ready (Task Completed)", limitDetected ? "#f59e0b" : "#22c55e");
         } catch (err) {
+            if (err && err.message === "NAVIGATION_IN_PROGRESS") {
+                return;
+            }
             console.error("[ATF Bridge Error]:", err);
-            // เมื่อเกิดข้อผิดพลาดในการส่งหรือพบ Limit ให้สั่ง Emergency New Chat ล้างห้องเดิมทิ้งทันที!
-            // ป้องกันไม่ให้แชตเดิมที่ปุ่มล็อกค้างอยู่ขวางการส่งรอบถัดไป 100%
+
             try {
                 const lingeringInput = findPromptInput();
                 if (lingeringInput) {
                     clearPromptInput(lingeringInput);
                 }
-                console.warn("[ATF Bridge] Execution error occurred. Triggering auto-recovery New Chat to escape dead room...");
-                await triggerNewChat();
-            } catch (recErr) {
-                console.warn("[ATF Bridge] Recovery New Chat failed:", recErr);
-            }
+            } catch (recErr) { }
 
             const safeErrMsg = (err && err.message && err.message.trim().length > 0) ? err.message.trim() : "Unknown ChatGPT Bridge Error";
             const limitCheck = checkAccountRateLimit();
@@ -911,19 +1189,72 @@
                     content: "",
                     status: isAccountRateLimit ? "rate_limited" : "error",
                     is_rate_limited: isAccountRateLimit,
+                    chat_limit_reached: hasContextLimitBanner() !== null,
                     error: safeErrMsg
                 });
             } catch (postErr) {
                 console.error("[ATF Bridge Error Report Failed]:", postErr);
             }
         } finally {
-            isProcessing = false;
-            currentTaskId = null;
+            if (!isNavigating) {
+                isProcessing = false;
+                currentTask = null;
+                currentTaskId = null;
+                currentTaskAction = null;
+            }
+        }
+    }
+
+    // --- 7. Hard Navigation Recovery Handshake (รองรับทั้ง new_chat และ send_prompt ที่สั่งรีโหลดหน้าใหม่) ---
+    async function handlePendingHardNavigation() {
+        const pendingTaskJson = sessionStorage.getItem("atf_pending_task");
+        const legacyPendingNewChatId = sessionStorage.getItem("atf_pending_new_chat");
+
+        sessionStorage.removeItem("atf_pending_task");
+        sessionStorage.removeItem("atf_pending_new_chat");
+
+        let restoredTask = null;
+        if (pendingTaskJson) {
+            try {
+                restoredTask = JSON.parse(pendingTaskJson);
+            } catch (e) { }
+        } else if (legacyPendingNewChatId) {
+            restoredTask = { task_id: legacyPendingNewChatId, action: "new_chat" };
+        }
+
+        if (!restoredTask || !restoredTask.task_id) return;
+
+        console.log("[ATF Bridge] 🔄 Completing Hard Navigation handshake for Task:", restoredTask.task_id, "Action:", restoredTask.action);
+        updateStatus("Initializing Fresh Chat...", "#f59e0b");
+
+        const freshInput = await waitForPromptInput(12000, false);
+        if (freshInput) {
+            clearAttachmentChips();
+            clearPromptInput(freshInput);
+            updateStatus("New Chat Ready", "#22c55e");
+        }
+
+        if (restoredTask.action === "send_prompt" && restoredTask.prompt) {
+            console.log("[ATF Bridge] 🚀 Resuming pending send_prompt task immediately in fresh New Chat!");
+            await processTask(restoredTask);
+            return;
+        }
+
+        try {
+            await sendHttpRequest("POST", "/bridge/result", {
+                task_id: restoredTask.task_id,
+                content: "New chat initialized after hard navigation",
+                status: "done",
+                action: "new_chat"
+            });
+            console.log("[ATF Bridge] ✅ Hard Navigation New Chat confirmed to Bridge Server.");
+        } catch (e) {
+            console.warn("[ATF Bridge] Failed to report hard navigation new_chat result:", e);
         }
     }
 
     async function pollLoop() {
-        if (!isProcessing && !isPaused) {
+        if (!isProcessing && !isPaused && !isNavigating) {
             try {
                 const res = await sendHttpRequest("GET", "/bridge/poll");
                 if (res && res.has_task && res.task) {
@@ -938,6 +1269,9 @@
         setTimeout(pollLoop, POLL_INTERVAL_MS);
     }
 
-    console.log("[ATF] ChatGPT Web Bridge Userscript v1.2 initialized.");
-    setTimeout(pollLoop, 1500);
+    console.log("[ATF] ChatGPT Web Bridge Userscript v3.1 initialized.");
+    (async () => {
+        await handlePendingHardNavigation();
+        setTimeout(pollLoop, 1000);
+    })();
 })();

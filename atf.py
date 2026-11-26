@@ -84,12 +84,14 @@ def main():
     # 3b. prepare-glossary
     subparsers.add_parser("prepare-glossary", help="[3b] สกัดชื่อตัวละคร ไอเทม สถานที่ สกิลจากฐานข้อมูลเกมจริง")
     subparsers.add_parser("translate-glossary", help="[AI] แปลชื่อตัวละคร สถานที่ และ UI ใน Glossary ผ่าน ChatGPT Web Bridge")
+    subparsers.add_parser("prepare-aliases", help="[3b+] สแกนหาชื่อเล่น ชื่อเต็ม ชื่อลากเสียง และตัวสะกดผิดของตัวละครอัตโนมัติ (alias_mapping.json)")
 
     # 3c. prepare-whitelist
     subparsers.add_parser("prepare-whitelist", help="[3c] คัดกรองตัวละครสำคัญเข้าสู่ character_whitelist.json (ADR-035)")
 
-    # 3d. prepare-profiles
-    subparsers.add_parser("prepare-profiles", help="[3d] สังเคราะห์ Character Profiles จากบทพูดจริงด้วย ChatGPT")
+    # 3d. Two-Stage Decoupled Engine: prepare-triad & prepare-profiles
+    subparsers.add_parser("prepare-triad", help="[3d-1] วิเคราะห์ Conversational Triad (Speaker, Listener, Third_Person) ตามฉากด้วย AI")
+    subparsers.add_parser("prepare-profiles", help="[3d-2] สังเคราะห์ Character Profiles จากบทพูดจริงด้วย ChatGPT (รองรับ --dry-run, --max-lines N, --fresh)")
 
     # 3e. prepare-matrix
     subparsers.add_parser("prepare-matrix", help="[3e] สร้างตารางสรรพนามคู่สนทนาและ Demographic Pronoun Matrix")
@@ -99,6 +101,7 @@ def main():
 
     # 3g. prepare-table
     subparsers.add_parser("prepare-table", help="[3g] สร้างตารางแปล 10 มิติ (Conversational Triad & Game Shielding)")
+    subparsers.add_parser("clean-table", help="ล้างแถวคำแปลที่ผิดพลาด/ปนภาษาญี่ปุ่นออกจาก Enriched CSV ให้พร้อมสำหรับการแปลใหม่")
 
     # 3h. prepare-taxonomy
     subparsers.add_parser("prepare-taxonomy", help="[3h] สร้าง taxonomy.json สะอาดประจำเกมจากแม่แบบสากล")
@@ -106,7 +109,9 @@ def main():
     # ทางลัดคำสั่งเตรียมข้อมูลเดิม (Aliases for backwards compatibility)
     subparsers.add_parser("scan", help="[Alias: 3c] สแกนรายชื่อตัวละคร (Character Whitelist)")
     subparsers.add_parser("glossary", help="[Alias: 3b] สกัด Master Glossary จากตัวเกมจริง")
+    subparsers.add_parser("aliases", help="[Alias: 3b+] ค้นหาชื่อเล่น/ชื่อเต็ม/ตัวสะกดผิดของตัวละคร")
     subparsers.add_parser("packets", help="[Alias: 3a] สกัด Scene Packets")
+    subparsers.add_parser("triad", help="[Alias: 3d-1] วิเคราะห์ Conversational Triad ตามฉาก")
     subparsers.add_parser("matrix", help="[Alias: 3e] สร้าง Demographic Pronoun Matrix")
     subparsers.add_parser("build-table", help="[Alias: 3g] สร้างตารางแปล 10 มิติ")
 
@@ -131,6 +136,9 @@ def main():
 
     # 14. export
     subparsers.add_parser("export", help="ส่งออกไฟล์ CSV ผลลัพธ์สำหรับแพตช์คืนเกม")
+
+    # 15. watchdog
+    subparsers.add_parser("watchdog", help="เฝ้าดูโพรเซสงานแปล/ATF ที่กำลังรันอยู่ และสั่ง Force Shutdown (Shut down Anyway) ทันทีเมื่อหยุดทำงาน")
 
     args, unknown = parser.parse_known_args()
 
@@ -164,12 +172,20 @@ def main():
         print("\n🌐 [ATF Glossary AI] กำลังส่งคำศัพท์และชื่อเฉพาะไปแปลผ่าน ChatGPT Web Bridge...")
         sys.exit(run_script("translate_master_glossary.py", unknown))
 
+    elif cmd in ["prepare-aliases", "aliases"]:
+        print("\n🏷️ [ATF Alias Discovery] กำลังสแกนหาชื่อเล่น ชื่อเต็ม และตัวสะกดผิดของตัวละครทั้งเกม...")
+        sys.exit(run_script("discover_character_aliases.py", unknown))
+
     elif cmd in ["prepare-whitelist", "scan"]:
         print("\n👥 [ATF Stage 3c] กำลังวิเคราะห์และคัดกรอง Character Whitelist (ADR-035)...")
         sys.exit(run_script("build_character_whitelist.py", unknown))
 
+    elif cmd in ["prepare-triad", "triad"]:
+        print("\n🎭 [ATF Stage 3d-1] กำลังวิเคราะห์ Conversational Triad (Speaker, Listener, Third_Person) ตามฉาก...")
+        sys.exit(run_script("resolve_scene_triad_ai.py", unknown))
+
     elif cmd == "prepare-profiles":
-        print("\n🧠 [ATF Stage 3d] กำลังวิเคราะห์สังเคราะห์ Character Profiles ด้วย ChatGPT...")
+        print("\n🧠 [ATF Stage 3d-2] กำลังวิเคราะห์สังเคราะห์ Character Profiles ด้วย ChatGPT...")
         sys.exit(run_script("analyze_character_profiles.py", unknown))
 
     elif cmd in ["prepare-matrix", "matrix"]:
@@ -184,22 +200,27 @@ def main():
         print("\n📊 [ATF Stage 3g] กำลังประกอบตาราง 10 มิติ (Conversational Triad & Game Shielding)...")
         sys.exit(run_script("generate_enriched_localization_csv.py", unknown))
 
+    elif cmd == "clean-table":
+        print("\n🧹 [ATF Table Cleaner] กำลังทำความสะอาดตาราง Enriched CSV...")
+        sys.exit(run_script("clean_enriched_table.py", unknown))
+
     elif cmd == "prepare-taxonomy":
         print("\n🏷️ [ATF Stage 3h] กำลังสร้างไฟล์ Taxonomy เฉพาะสำหรับเกมใหม่...")
         sys.exit(run_script("generate_game_taxonomy.py", unknown))
 
-    # --- 10. PREPARE ALL (THE COMPLETE 8-STAGE AUTOMATION) ---
+    # --- 10. PREPARE ALL (THE COMPLETE PREPARATION AUTOMATION) ---
     elif cmd == "prepare-all":
         print("\n" + "=" * 75)
-        print("🚀 [ATF Universal Preparation Pipeline - The 8 Preparation Stages]")
-        print("   ระบบจะวิเคราะห์และเตรียมข้อมูลของเกมจริงอัตโนมัติครบ 8 ขั้นตอน (3a ถึง 3h)")
+        print("🚀 [ATF Universal Preparation Pipeline - The Complete Preparation Stages]")
+        print("   ระบบจะวิเคราะห์และเตรียมข้อมูลของเกมจริงอัตโนมัติครบทุกขั้นตอน")
         print("=" * 75)
 
         stages = [
             ("Stage 3a: สกัดฉากและ Event Flow (extract_scene_packets.py)", "extract_scene_packets.py"),
             ("Stage 3b: สกัด Entity Master Glossary (build_master_glossary.py)", "build_master_glossary.py"),
             ("Stage 3c: คัดกรอง Character Whitelist (build_character_whitelist.py)", "build_character_whitelist.py"),
-            ("Stage 3d: วิเคราะห์สังเคราะห์ Profiles ด้วย AI (analyze_character_profiles.py)", "analyze_character_profiles.py"),
+            ("Stage 3d-1: วิเคราะห์ Conversational Triad ด้วย AI (resolve_scene_triad_ai.py)", "resolve_scene_triad_ai.py"),
+            ("Stage 3d-2: สังเคราะห์ Character Profiles ด้วย AI (analyze_character_profiles.py)", "analyze_character_profiles.py"),
             ("Stage 3e: สร้างตารางสรรพนามคู่สนทนา (sync_profiles_and_matrix.py)", "sync_profiles_and_matrix.py"),
             ("Stage 3f: สกัด Onomatopoeia และ Dic Glossary (extract_sfx_and_dic.py)", "extract_sfx_and_dic.py"),
             ("Stage 3g: ประกอบตารางแปล 10 มิติ (generate_enriched_localization_csv.py)", "generate_enriched_localization_csv.py"),
@@ -258,6 +279,10 @@ def main():
     elif cmd == "export":
         print("\n📦 [ATF Export] กำลังส่งออกไฟล์ CSV ผลลัพธ์สำหรับแพตช์เกม...")
         sys.exit(run_script("export_final_game_patch_csv.py", unknown))
+
+    # --- 15. WATCHDOG ---
+    elif cmd == "watchdog":
+        sys.exit(run_script("atf_watchdog.py", unknown))
 
     else:
         parser.print_help()

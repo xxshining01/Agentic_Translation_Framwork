@@ -159,6 +159,14 @@ class BridgeHTTPRequestHandler(BaseHTTPRequestHandler):
 
         elif path in ("/v1/bridge/new_chat", "/bridge/new_chat"):
             # สั่งให้ Userscript บนหน้าเว็บเปิด New Chat
+            # ล้างคิวงานเก่าที่อาจค้างอยู่ (เช่น new_chat ที่ timeout ไปแล้ว) เพื่อไม่ให้ไปรันแทรกหลังส่งพร็อมพ์
+            while not TASK_QUEUE.empty():
+                try:
+                    stale = TASK_QUEUE.get_nowait()
+                    logger.warning(f"Cleared stale queued task before new completion: {stale.get('task_id')} (action={stale.get('action')})")
+                except queue.Empty:
+                    break
+
             task_id = str(uuid.uuid4())
             task_item = {
                 "task_id": task_id,
@@ -173,9 +181,8 @@ class BridgeHTTPRequestHandler(BaseHTTPRequestHandler):
             logger.info(f"Triggering New Chat action on ChatGPT Web UI (Task {task_id})...")
             TASK_QUEUE.put(task_item)
 
-            while not completion_event.wait(timeout=5.0):
-                if (time.time() - CLIENT_CONNECTED["last_seen"]) > 30.0:
-                    logger.warning("Userscript seems disconnected or inactive on chatgpt.com!")
+            # รอให้ Userscript เปิด New Chat สูงสุด 20 วินาที (รองรับทั้ง SPA transition และ Hard Reload recovery)
+            completion_event.wait(timeout=20.0)
 
             res_data = ACTIVE_TASKS[task_id]["response"] if task_id in ACTIVE_TASKS else {"status": "done", "content": "New chat initialized"}
             if task_id in ACTIVE_TASKS:
@@ -190,6 +197,14 @@ class BridgeHTTPRequestHandler(BaseHTTPRequestHandler):
 
         elif path in ("/v1/bridge/refresh", "/bridge/refresh"):
             # สั่งให้ Userscript บนหน้าเว็บทำการรีเฟรชหน้า (Reload Page) เพื่อเคลียร์ Cooldown / DOM
+            # ล้างคิวงานเก่าที่อาจค้างอยู่ (เช่น new_chat ที่ timeout ไปแล้ว) เพื่อไม่ให้ไปรันแทรกหลังส่งพร็อมพ์
+            while not TASK_QUEUE.empty():
+                try:
+                    stale = TASK_QUEUE.get_nowait()
+                    logger.warning(f"Cleared stale queued task before new completion: {stale.get('task_id')} (action={stale.get('action')})")
+                except queue.Empty:
+                    break
+
             task_id = str(uuid.uuid4())
             task_item = {
                 "task_id": task_id,
@@ -217,6 +232,14 @@ class BridgeHTTPRequestHandler(BaseHTTPRequestHandler):
 
         elif path in ("/v1/bridge/probe", "/bridge/probe"):
             # ทดสอบสถานะว่า ChatGPT พร้อมส่งหรือติด Rate Limit (Watchdog Sentinel Probe)
+            # ล้างคิวงานเก่าที่อาจค้างอยู่ (เช่น new_chat ที่ timeout ไปแล้ว) เพื่อไม่ให้ไปรันแทรกหลังส่งพร็อมพ์
+            while not TASK_QUEUE.empty():
+                try:
+                    stale = TASK_QUEUE.get_nowait()
+                    logger.warning(f"Cleared stale queued task before new completion: {stale.get('task_id')} (action={stale.get('action')})")
+                except queue.Empty:
+                    break
+
             task_id = str(uuid.uuid4())
             task_item = {
                 "task_id": task_id,
@@ -276,6 +299,14 @@ class BridgeHTTPRequestHandler(BaseHTTPRequestHandler):
             
             full_prompt = "\n\n---\n\n".join(full_prompt_parts) if full_prompt_parts else "Hello"
 
+            # ล้างคิวงานเก่าที่อาจค้างอยู่ (เช่น new_chat ที่ timeout ไปแล้ว) เพื่อไม่ให้ไปรันแทรกหลังส่งพร็อมพ์
+            while not TASK_QUEUE.empty():
+                try:
+                    stale = TASK_QUEUE.get_nowait()
+                    logger.warning(f"Cleared stale queued task before new completion: {stale.get('task_id')} (action={stale.get('action')})")
+                except queue.Empty:
+                    break
+
             task_id = str(uuid.uuid4())
             task_item = {
                 "task_id": task_id,
@@ -326,7 +357,8 @@ class BridgeHTTPRequestHandler(BaseHTTPRequestHandler):
                     "error": {
                         "message": err_msg,
                         "type": "rate_limit_error" if is_rate_limited else "server_error",
-                        "wait_minutes": wait_minutes
+                        "wait_minutes": wait_minutes,
+                        "chat_limit_reached": res_data.get("chat_limit_reached", False) if res_data else False
                     }
                 }
                 self.wfile.write(json.dumps(err_resp).encode("utf-8"))

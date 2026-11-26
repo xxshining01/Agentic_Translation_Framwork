@@ -397,44 +397,38 @@ def save_manifest(data: Dict[str, Any], seed_output_workspace: bool = False) -> 
     }
 
     # หากผู้ใช้เลือก Seed Output Workspace ให้ทำการคัดลอกไฟล์จาก Baseline ไปยัง Target
+    def _safe_seed_copy(src: str, dst: str) -> bool:
+        """คัดลอกไฟล์อย่างปลอดภัย โดยไม่เกิด SameFileError หากต้นทางและปลายทางชี้ที่เดียวกัน"""
+        if not src or not os.path.exists(src):
+            return False
+        if os.path.normcase(os.path.abspath(src)) == os.path.normcase(os.path.abspath(dst)):
+            return True
+        shutil.copy2(src, dst)
+        return True
+
     if seed_output_workspace:
         # 1. คัดลอก Baseline Profiles
         src_profiles = data.get("baseline_profiles_dir")
         if src_profiles and os.path.exists(src_profiles):
             for pf in glob.glob(os.path.join(src_profiles, "*.json")):
                 dst_pf = os.path.join(out_profiles_dir, os.path.basename(pf))
-                shutil.copy2(pf, dst_pf)
-                seed_report["profiles_copied"] += 1
+                if _safe_seed_copy(pf, dst_pf):
+                    seed_report["profiles_copied"] += 1
 
         # 2. คัดลอก Taxonomy
-        src_tax = data.get("baseline_taxonomy_json")
-        if src_tax and os.path.exists(src_tax):
-            shutil.copy2(src_tax, out_taxonomy_json)
-            seed_report["taxonomy_copied"] = True
+        seed_report["taxonomy_copied"] = _safe_seed_copy(data.get("baseline_taxonomy_json"), out_taxonomy_json)
 
         # 3. คัดลอก Pronoun Matrix
-        src_mat = data.get("baseline_pronoun_matrix_json")
-        if src_mat and os.path.exists(src_mat):
-            shutil.copy2(src_mat, out_pronoun_matrix_json)
-            seed_report["matrix_copied"] = True
+        seed_report["matrix_copied"] = _safe_seed_copy(data.get("baseline_pronoun_matrix_json"), out_pronoun_matrix_json)
 
         # 4. คัดลอก Aliases Mapping
-        src_alias = data.get("baseline_alias_mapping_json")
-        if src_alias and os.path.exists(src_alias):
-            shutil.copy2(src_alias, out_alias_mapping_json)
-            seed_report["aliases_copied"] = True
+        seed_report["aliases_copied"] = _safe_seed_copy(data.get("baseline_alias_mapping_json"), out_alias_mapping_json)
 
         # 5. คัดลอก Glossary
-        src_glossary = data.get("baseline_glossary_json")
-        if src_glossary and os.path.exists(src_glossary):
-            shutil.copy2(src_glossary, out_glossary_json)
-            seed_report["glossary_copied"] = True
+        seed_report["glossary_copied"] = _safe_seed_copy(data.get("baseline_glossary_json"), out_glossary_json)
 
         # 6. คัดลอก Checkpoint
-        src_cp = data.get("baseline_checkpoint_json")
-        if src_cp and os.path.exists(src_cp):
-            shutil.copy2(src_cp, out_checkpoint_json)
-            seed_report["checkpoint_copied"] = True
+        seed_report["checkpoint_copied"] = _safe_seed_copy(data.get("baseline_checkpoint_json"), out_checkpoint_json)
 
     return MANIFEST_PATH, seed_report
 

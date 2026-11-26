@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-ATF Identity-Driven Demographic Matrix & Profile Cleaner (v5.0 Unified)
-========================================================================
+ATF Identity-Driven Demographic Matrix & Profile Cleaner (v6.0 - 100% Taxonomy-Driven)
+======================================================================================
 1. นำ target_pronoun และ third_person_pronoun ออกจาก base_speech_style ในทุก Profile
 2. ตรวจสอบและระบุ identity.number (SINGULAR / PLURAL)
 3. กำหนด demographic_persona สำหรับการจับคู่กลุ่มประชากร
 4. สกัด Specific Pairwise Rules จาก relationships ของโปรไฟล์ทุกตัว
-5. สร้าง Demographic Matrix (Speaker Persona x Listener Demographic) ครอบคลุม 100%
-6. อัปเดต data/tlas/global_pronoun_matrix.json
+5. สร้าง Demographic Matrix (Speaker Persona x Listener Demographic) จาก taxonomy.json 100% (Zero Hardcode)
+6. อัปเดต global_pronoun_matrix.json
 """
 
 import os
@@ -16,7 +16,6 @@ import sys
 import json
 import glob
 
-# Ensure UTF-8 output on Windows terminals
 if sys.stdout and hasattr(sys.stdout, "reconfigure"):
     try:
         sys.stdout.reconfigure(encoding="utf-8", line_buffering=True)
@@ -24,6 +23,16 @@ if sys.stdout and hasattr(sys.stdout, "reconfigure"):
         pass
 
 BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
+SRC_DIR = os.path.join(BASE_DIR, "src")
+if SRC_DIR not in sys.path:
+    sys.path.insert(0, SRC_DIR)
+
+from atf.core.taxonomy_pronoun_engine import (
+    load_project_taxonomy,
+    resolve_pronouns_from_taxonomy,
+    sanitize_speech_style_with_taxonomy,
+)
+
 MANIFEST_PATH = os.path.join(BASE_DIR, "data", "project_manifest.json")
 
 
@@ -41,42 +50,118 @@ _manifest = load_manifest()
 tlas_dir = _manifest.get("output_tlas_dir") or os.path.join(BASE_DIR, "data", "tlas")
 PROFILES_DIR = _manifest.get("output_profiles_dir") or os.path.join(tlas_dir, "profiles")
 MATRIX_FILE = _manifest.get("output_pronoun_matrix_json") or os.path.join(tlas_dir, "global_pronoun_matrix.json")
+TAXONOMY_DATA = load_project_taxonomy(_manifest)
 
 
 def infer_demographic_persona(pdata):
-    """วิเคราะห์ Persona Category จาก Identity และ Base State Personality/Habits"""
+    """วิเคราะห์ Persona Category จาก Dominant Personality Tag (#1), Speech Habits และ Identity (Age)"""
     ident = pdata.get("identity", {})
     age = ident.get("age", "").upper()
+
+    bs = pdata.get("base_state", {})
+    per_tags = [x.get("tag", "") for x in bs.get("personality", []) if isinstance(x, dict)]
+    hab_tags = [x.get("tag", "") for x in bs.get("speech_habit", []) if isinstance(x, dict)]
+    primary_tag = per_tags[0] if per_tags else ""
+    all_tags = set(per_tags + hab_tags)
+
+    # 1. ตรวจ Dominant Rough / Vulgar ก่อน Age เพื่อไม่ให้ตัวละครสูงอายุที่หยาบคายถูกปัดเป็น ELDER_AFFECTIONATE
+    if primary_tag in ("PER_SOC_VULGAR", "PER_SOC_RUDE", "PER_SOC_ARROGANT", "PER_SOC_PEEPING") or any(
+        t in all_tags for t in ("PER_SOC_VULGAR", "PER_SOC_ARROGANT", "PER_SOC_PEEPING", "SPR_SLANG", "SPR_BLUNT")
+    ):
+        return "THUG_VULGAR"
+
+    if any(t in all_tags for t in ("PER_SOC_CHARMING", "PER_MIND_MANIPULATIVE", "SPR_SMOOTH_TALK")):
+        return "CHARMING_MANIPULATIVE"
+
     if age == "CHILD":
         return "CHILD_POLITE"
     if age == "ELDER":
         return "ELDER_AFFECTIONATE"
 
-    bs = pdata.get("base_state", {})
-    per_tags = [x.get("tag", "") for x in bs.get("personality", [])]
-    hab_tags = [x.get("tag", "") for x in bs.get("speech_habit", [])]
-    all_tags = set(per_tags + hab_tags)
+    if primary_tag in ("PER_SOC_POLITE", "PER_VIBE_SERIOUS"):
+        return "CALM_POLITE"
 
-    if any(t in all_tags for t in ["PER_SOC_VULGAR", "PER_SOC_ARROGANT", "PER_SOC_PEEPING", "SPR_SLANG", "SPR_BLUNT"]):
-        return "THUG_VULGAR"
-    if any(t in all_tags for t in ["PER_SOC_CHARMING", "PER_MIND_MANIPULATIVE", "SPR_SMOOTH_TALK"]):
-        return "CHARMING_MANIPULATIVE"
+    if primary_tag in ("PER_SOC_CASUAL", "PER_VIBE_CHEERFUL", "PER_SOC_PLAYFUL"):
+        return "CASUAL_FRIENDLY"
 
     return "CALM_POLITE"
 
 
+def generate_taxonomy_demographic_rules(taxonomy_data):
+    """
+    สังเคราะห์ Demographic Rules ทั้งหมดแบบไดนามิกจาก taxonomy.json 100%
+    ปราศจากการฮาร์ดโค้ดคำสรรพนาม/หางเสียง หรือชื่อตัวละครเฉพาะเกมในซอร์สโค้ด
+    """
+    persona_specs = [
+        ("THUG_VULGAR", "THUG", "MALE", "ADULT", 1, ["ROLE_CON_ENEMY"], "AFF_HOSTILE", "DYN_DOMINANT"),
+        ("CASUAL_FRIENDLY", "CASUAL", "UNKNOWN", "ADULT", 2, [], "AFF_FOND", "DYN_EQUAL"),
+        ("CALM_POLITE", "POLITE", "UNKNOWN", "ADULT", 3, [], "AFF_NEUTRAL", "DYN_EQUAL"),
+        ("CHARMING_MANIPULATIVE", "CHARMING", "MALE", "ADULT", 2, [], "AFF_INTRIGUED", "DYN_DOMINANT"),
+        ("ELDER_AFFECTIONATE", "ELDER", "UNKNOWN", "ELDER", 2, [], "AFF_FOND", "DYN_EQUAL"),
+        ("CHILD_POLITE", "CHILD", "UNKNOWN", "CHILD", 3, [], "AFF_NEUTRAL", "DYN_SUBMISSIVE"),
+    ]
+
+    listener_specs = [
+        ("TO_GROUP", {"number": "PLURAL"}, "UNKNOWN", "ADULT", "PLURAL"),
+        ("TO_MALE_CHILD", {"gender": "MALE", "age": "CHILD", "number": "SINGULAR"}, "MALE", "CHILD", "SINGULAR"),
+        ("TO_FEMALE_CHILD", {"gender": "FEMALE", "age": "CHILD", "number": "SINGULAR"}, "FEMALE", "CHILD", "SINGULAR"),
+        ("TO_FEMALE_TEEN", {"gender": "FEMALE", "age": "TEEN", "number": "SINGULAR"}, "FEMALE", "TEEN", "SINGULAR"),
+        ("TO_FEMALE_ADULT", {"gender": "FEMALE", "age": "ADULT", "number": "SINGULAR"}, "FEMALE", "ADULT", "SINGULAR"),
+        ("TO_MALE_ADULT", {"gender": "MALE", "age": "ADULT", "number": "SINGULAR"}, "MALE", "ADULT", "SINGULAR"),
+        ("TO_MALE_TEEN", {"gender": "MALE", "age": "TEEN", "number": "SINGULAR"}, "MALE", "TEEN", "SINGULAR"),
+        ("TO_MALE_ELDER", {"gender": "MALE", "age": "ELDER", "number": "SINGULAR"}, "MALE", "ELDER", "SINGULAR"),
+        ("TO_FEMALE_ELDER", {"gender": "FEMALE", "age": "ELDER", "number": "SINGULAR"}, "FEMALE", "ELDER", "SINGULAR"),
+    ]
+
+    demographic_rules = []
+    for persona, short_code, spk_gender, spk_age, f_lvl, roles, affinity, power_dyn in persona_specs:
+        for l_suffix, l_match, t_gender, t_age, t_num in listener_specs:
+            # กรณีเด็กคุยกับผู้ใหญ่ให้ยกระดับความสุภาพ
+            eff_lvl = f_lvl
+            if persona == "CHILD_POLITE" and t_age in ("ADULT", "ELDER"):
+                eff_lvl = 4
+            resolved = resolve_pronouns_from_taxonomy(
+                speaker_gender=spk_gender,
+                speaker_age=spk_age,
+                target_gender=t_gender,
+                target_age=t_age,
+                target_number=t_num,
+                roles=roles,
+                intimacy="INT_DISTANT" if eff_lvl >= 3 else "INT_CASUAL",
+                formality_level=eff_lvl,
+                power_dynamic=power_dyn,
+                affinity=affinity,
+                taxonomy=taxonomy_data,
+            )
+            demographic_rules.append({
+                "type": "DEMOGRAPHIC_RULE",
+                "rule_id": f"DEMO_{short_code}_{l_suffix}",
+                "speaker_persona": persona,
+                "listener_match": l_match,
+                "speech_style": {
+                    "target_pronoun": resolved["target_pronoun"],
+                    "third_person_pronoun": resolved["third_person_pronoun"],
+                    "ending_particle": resolved["ending_particle"],
+                    "formality_level": resolved["formality_level"],
+                },
+            })
+
+    return demographic_rules
+
+
 def clean_profiles_and_enrich():
     """
-    1. นำ target_pronoun และ third_person_pronoun ออกจาก base_speech_style
+    1. นำ target_pronoun และ third_person_pronoun ออกจาก base_speech_style และกรองตาม taxonomy.json
     2. เติม identity.number และ demographic_persona
     """
+    print(f"[*] Loaded Project Taxonomy: {TAXONOMY_DATA.get('_loaded_from', 'N/A')}")
     print("[*] Processing and sanitizing character profiles on disk...")
     profile_files = glob.glob(os.path.join(PROFILES_DIR, "*.json"))
     if not profile_files:
         print("[*] No profiles found in profiles directory. Synthesizing clean profiles from whitelist...")
         try:
-            from atf.tools.analyze_character_profiles import analyze_character_profiles
-            analyze_character_profiles()
+            from atf.tools.analyze_character_profiles import main as analyze_profiles_main
+            analyze_profiles_main()
             profile_files = glob.glob(os.path.join(PROFILES_DIR, "*.json"))
         except Exception as e:
             print(f"[!] Warning: Could not auto-synthesize profiles: {e}")
@@ -92,27 +177,28 @@ def clean_profiles_and_enrich():
             char_name = data.get("name") or os.path.splitext(os.path.basename(pfile))[0]
             base_style = data.get("base_speech_style", {})
 
-            # 1. นำ target_pronoun และ third_person_pronoun ออกจาก base
             if "target_pronoun" in base_style:
                 del base_style["target_pronoun"]
             if "third_person_pronoun" in base_style:
                 del base_style["third_person_pronoun"]
-            data["base_speech_style"] = base_style
+            data["base_speech_style"] = sanitize_speech_style_with_taxonomy(base_style, TAXONOMY_DATA)
 
-            # 2. ตั้งค่า identity.number
+            bs_rels = data.get("base_state", {}).get("relationships", [])
+            for rel in bs_rels:
+                if isinstance(rel, dict) and isinstance(rel.get("speech_style"), dict):
+                    rel["speech_style"] = sanitize_speech_style_with_taxonomy(rel["speech_style"], TAXONOMY_DATA)
+
             ident = data.setdefault("identity", {})
             if "2人" in char_name or "PAIR" in data.get("character_id", ""):
                 ident["number"] = "PLURAL"
             else:
                 ident.setdefault("number", "SINGULAR")
 
-            # 3. กำหนด demographic_persona
             persona = infer_demographic_persona(data)
             data["demographic_persona"] = persona
 
             all_profiles[char_name] = data
 
-            # บันทึกลงไฟล์
             with open(pfile, "w", encoding="utf-8") as f:
                 json.dump(data, f, ensure_ascii=False, indent=2)
 
@@ -127,16 +213,15 @@ def clean_profiles_and_enrich():
 
 def build_unified_matrix(all_profiles):
     """
-    สร้าง Unified Pronoun Matrix (v5.0):
-    1. Specific Pairwise Rules จาก relationships ในโปรไฟล์ทุกตัว
-    2. Identity Demographic Rules (Speaker Persona x Listener Demographic)
+    สร้าง Unified Pronoun Matrix (v6.0 - 100% Taxonomy-Driven):
+    1. Specific Pairwise Rules จาก relationships ในโปรไฟล์ทุกตัว (Sanitized ด้วย taxonomy.json)
+    2. Identity Demographic Rules สังเคราะห์จาก taxonomy.json 100%
     """
-    print("[*] Synthesizing Unified Pronoun Matrix (Specific Pairs + Demographic ID Rules)...")
+    print("[*] Synthesizing Unified Pronoun Matrix (Specific Pairs + Taxonomy Demographic Rules)...")
 
     specific_rules = []
     seen_pairs = set()
 
-    # 1. รวบรวม Specific Rules จาก relationships
     for speaker_name, pdata in all_profiles.items():
         base_state = pdata.get("base_state", {})
         relationships = base_state.get("relationships", [])
@@ -153,7 +238,10 @@ def build_unified_matrix(all_profiles):
                 continue
             seen_pairs.add(pair_key)
 
-            speech_style = rel.get("speech_style") or rel.get("specific_speech") or {}
+            speech_style = sanitize_speech_style_with_taxonomy(
+                rel.get("speech_style") or rel.get("specific_speech") or {},
+                TAXONOMY_DATA,
+            )
             specific_rules.append({
                 "type": "SPECIFIC_PAIR",
                 "speaker": speaker_name,
@@ -163,430 +251,34 @@ def build_unified_matrix(all_profiles):
                 "intimacy": rel.get("intimacy", "INT_DISTANT"),
                 "power_dynamic": rel.get("power_dynamic", "DYN_EQUAL"),
                 "speech_style": {
-                    "self_pronoun": speech_style.get("self_pronoun", "ฉัน"),
-                    "target_pronoun": speech_style.get("target_pronoun", "คุณ"),
-                    "third_person_pronoun": speech_style.get("third_person_pronoun", "เขา"),
+                    "self_pronoun": speech_style.get("self_pronoun", ""),
+                    "target_pronoun": speech_style.get("target_pronoun", ""),
+                    "third_person_pronoun": speech_style.get("third_person_pronoun", ""),
                     "ending_particle": speech_style.get("ending_particle", ""),
                     "formality_level": speech_style.get("formality_level", 3),
-                    "derivation_rule": speech_style.get("derivation_rule", "RULE_PAIRWISE_OVERRIDE")
-                }
+                    "derivation_rule": speech_style.get("derivation_rule", "RULE_PAIRWISE_OVERRIDE"),
+                },
             })
 
-    # 2. Demographic Rules ครอบคลุมทุกความสัมพันธ์
-    demographic_rules = [
-        # =============================================================
-        # Persona 1: THUG_VULGAR (นักเลง / คะนอง / หยาบคาย)
-        # ตัวอย่าง: 学生A, 学生B, 学生2人, 西原
-        # =============================================================
-        {
-            "type": "DEMOGRAPHIC_RULE",
-            "rule_id": "DEMO_THUG_TO_GROUP",
-            "speaker_persona": "THUG_VULGAR",
-            "listener_match": {"number": "PLURAL"},
-            "speech_style": {
-                "target_pronoun": "พวกแก / พวกมึง / พวกเธอ",
-                "third_person_pronoun": "พวกมัน / พวกนั้น",
-                "ending_particle": "วะ / โว้ย",
-                "formality_level": 1
-            }
-        },
-        {
-            "type": "DEMOGRAPHIC_RULE",
-            "rule_id": "DEMO_THUG_TO_MALE_CHILD",
-            "speaker_persona": "THUG_VULGAR",
-            "listener_match": {"gender": "MALE", "age": "CHILD", "number": "SINGULAR"},
-            "speech_style": {
-                "target_pronoun": "ไอ้หนู / เจ้าหนู",
-                "third_person_pronoun": "เจ้าหนูนั่น / มัน",
-                "ending_particle": "วะ / โว้ย",
-                "formality_level": 1
-            }
-        },
-        {
-            "type": "DEMOGRAPHIC_RULE",
-            "rule_id": "DEMO_THUG_TO_FEMALE_CHILD",
-            "speaker_persona": "THUG_VULGAR",
-            "listener_match": {"gender": "FEMALE", "age": "CHILD", "number": "SINGULAR"},
-            "speech_style": {
-                "target_pronoun": "หนูน้อย / ยัยหนู",
-                "third_person_pronoun": "ยัยหนูนั่น / มัน",
-                "ending_particle": "วะ / โว้ย",
-                "formality_level": 1
-            }
-        },
-        {
-            "type": "DEMOGRAPHIC_RULE",
-            "rule_id": "DEMO_THUG_TO_FEMALE_TEEN",
-            "speaker_persona": "THUG_VULGAR",
-            "listener_match": {"gender": "FEMALE", "age": "TEEN", "number": "SINGULAR"},
-            "speech_style": {
-                "target_pronoun": "สาวน้อย / น้องสาว / เธอ",
-                "third_person_pronoun": "ยัยนั่น / เธอ",
-                "ending_particle": "วะ",
-                "formality_level": 1
-            }
-        },
-        {
-            "type": "DEMOGRAPHIC_RULE",
-            "rule_id": "DEMO_THUG_TO_FEMALE_ADULT",
-            "speaker_persona": "THUG_VULGAR",
-            "listener_match": {"gender": "FEMALE", "age": "ADULT", "number": "SINGULAR"},
-            "speech_style": {
-                "target_pronoun": "พี่สาว / คุณนาย / เธอ",
-                "third_person_pronoun": "เธอ / ยัยคนสวย",
-                "ending_particle": "ครับ / วะ",
-                "formality_level": 2
-            }
-        },
-        {
-            "type": "DEMOGRAPHIC_RULE",
-            "rule_id": "DEMO_THUG_TO_MALE_ADULT",
-            "speaker_persona": "THUG_VULGAR",
-            "listener_match": {"gender": "MALE", "age": "ADULT", "number": "SINGULAR"},
-            "speech_style": {
-                "target_pronoun": "แก / นาย / มึง",
-                "third_person_pronoun": "หมอนั่น / มัน",
-                "ending_particle": "วะ / โว้ย",
-                "formality_level": 1
-            }
-        },
-        {
-            "type": "DEMOGRAPHIC_RULE",
-            "rule_id": "DEMO_THUG_TO_MALE_TEEN",
-            "speaker_persona": "THUG_VULGAR",
-            "listener_match": {"gender": "MALE", "age": "TEEN", "number": "SINGULAR"},
-            "speech_style": {
-                "target_pronoun": "แก / นาย / มึง",
-                "third_person_pronoun": "หมอนั่น / มัน",
-                "ending_particle": "วะ / โว้ย",
-                "formality_level": 1
-            }
-        },
-        {
-            "type": "DEMOGRAPHIC_RULE",
-            "rule_id": "DEMO_THUG_TO_MALE_ELDER",
-            "speaker_persona": "THUG_VULGAR",
-            "listener_match": {"gender": "MALE", "age": "ELDER", "number": "SINGULAR"},
-            "speech_style": {
-                "target_pronoun": "ลุง / ตาแก่ / คุณลุง",
-                "third_person_pronoun": "ลุงนั่น / ตาแก่นั่น",
-                "ending_particle": "วะ",
-                "formality_level": 1
-            }
-        },
-        {
-            "type": "DEMOGRAPHIC_RULE",
-            "rule_id": "DEMO_THUG_TO_FEMALE_ELDER",
-            "speaker_persona": "THUG_VULGAR",
-            "listener_match": {"gender": "FEMALE", "age": "ELDER", "number": "SINGULAR"},
-            "speech_style": {
-                "target_pronoun": "ยาย / ยายแก่ / คุณยาย",
-                "third_person_pronoun": "ยายแก่นั่น / ป้านั่น",
-                "ending_particle": "วะ",
-                "formality_level": 1
-            }
-        },
-
-        # =============================================================
-        # Persona 2: CALM_POLITE (สุภาพชนทั่วไป / ผู้ใหญ่ใจดี)
-        # ตัวอย่าง: 夫, 凛
-        # =============================================================
-        {
-            "type": "DEMOGRAPHIC_RULE",
-            "rule_id": "DEMO_POLITE_TO_GROUP",
-            "speaker_persona": "CALM_POLITE",
-            "listener_match": {"number": "PLURAL"},
-            "speech_style": {
-                "target_pronoun": "พวกคุณ / ทุกคน",
-                "third_person_pronoun": "พวกเขา / ทุกคน",
-                "ending_particle": "ครับ / ค่ะ",
-                "formality_level": 3
-            }
-        },
-        {
-            "type": "DEMOGRAPHIC_RULE",
-            "rule_id": "DEMO_POLITE_TO_CHILD",
-            "speaker_persona": "CALM_POLITE",
-            "listener_match": {"age": "CHILD", "number": "SINGULAR"},
-            "speech_style": {
-                "target_pronoun": "หนูน้อย / เจ้าหนู / เธอ",
-                "third_person_pronoun": "เด็กคนนั้น / เขา / เธอ",
-                "ending_particle": "จ้ะ / ครับ",
-                "formality_level": 3
-            }
-        },
-        {
-            "type": "DEMOGRAPHIC_RULE",
-            "rule_id": "DEMO_POLITE_TO_MALE_ELDER",
-            "speaker_persona": "CALM_POLITE",
-            "listener_match": {"gender": "MALE", "age": "ELDER", "number": "SINGULAR"},
-            "speech_style": {
-                "target_pronoun": "คุณลุง / คุณตา",
-                "third_person_pronoun": "คุณลุง / เขา",
-                "ending_particle": "ครับ / ค่ะ",
-                "formality_level": 4
-            }
-        },
-        {
-            "type": "DEMOGRAPHIC_RULE",
-            "rule_id": "DEMO_POLITE_TO_FEMALE_ELDER",
-            "speaker_persona": "CALM_POLITE",
-            "listener_match": {"gender": "FEMALE", "age": "ELDER", "number": "SINGULAR"},
-            "speech_style": {
-                "target_pronoun": "คุณป้า / คุณยาย",
-                "third_person_pronoun": "คุณยาย / เธอ",
-                "ending_particle": "ครับ / ค่ะ",
-                "formality_level": 4
-            }
-        },
-        {
-            "type": "DEMOGRAPHIC_RULE",
-            "rule_id": "DEMO_POLITE_TO_PEER_ADULT",
-            "speaker_persona": "CALM_POLITE",
-            "listener_match": {"age": "ADULT", "number": "SINGULAR"},
-            "speech_style": {
-                "target_pronoun": "คุณ",
-                "third_person_pronoun": "เขา / เธอ",
-                "ending_particle": "ครับ / ค่ะ",
-                "formality_level": 3
-            }
-        },
-        {
-            "type": "DEMOGRAPHIC_RULE",
-            "rule_id": "DEMO_POLITE_TO_TEEN",
-            "speaker_persona": "CALM_POLITE",
-            "listener_match": {"age": "TEEN", "number": "SINGULAR"},
-            "speech_style": {
-                "target_pronoun": "เธอ / นาย",
-                "third_person_pronoun": "เขา / เธอ",
-                "ending_particle": "ครับ / ค่ะ",
-                "formality_level": 3
-            }
-        },
-
-        # =============================================================
-        # Persona 3: CHARMING_MANIPULATIVE (เจ้าเล่ห์ / มีเสน่ห์)
-        # ตัวอย่าง: 遠藤
-        # =============================================================
-        {
-            "type": "DEMOGRAPHIC_RULE",
-            "rule_id": "DEMO_CHARMING_TO_GROUP",
-            "speaker_persona": "CHARMING_MANIPULATIVE",
-            "listener_match": {"number": "PLURAL"},
-            "speech_style": {
-                "target_pronoun": "พวกคุณ / ทุกคน",
-                "third_person_pronoun": "พวกเขา",
-                "ending_particle": "",
-                "formality_level": 2
-            }
-        },
-        {
-            "type": "DEMOGRAPHIC_RULE",
-            "rule_id": "DEMO_CHARMING_TO_FEMALE_ADULT",
-            "speaker_persona": "CHARMING_MANIPULATIVE",
-            "listener_match": {"gender": "FEMALE", "age": "ADULT", "number": "SINGULAR"},
-            "speech_style": {
-                "target_pronoun": "เธอ / คุณ",
-                "third_person_pronoun": "เธอ / คุณผู้หญิง",
-                "ending_particle": "ครับ / นะ",
-                "formality_level": 3
-            }
-        },
-        {
-            "type": "DEMOGRAPHIC_RULE",
-            "rule_id": "DEMO_CHARMING_TO_FEMALE_TEEN",
-            "speaker_persona": "CHARMING_MANIPULATIVE",
-            "listener_match": {"gender": "FEMALE", "age": "TEEN", "number": "SINGULAR"},
-            "speech_style": {
-                "target_pronoun": "สาวน้อย / เธอ",
-                "third_person_pronoun": "เธอ / เด็กสาวคนนั้น",
-                "ending_particle": "นะ / ครับ",
-                "formality_level": 2
-            }
-        },
-        {
-            "type": "DEMOGRAPHIC_RULE",
-            "rule_id": "DEMO_CHARMING_TO_MALE_ADULT",
-            "speaker_persona": "CHARMING_MANIPULATIVE",
-            "listener_match": {"gender": "MALE", "age": "ADULT", "number": "SINGULAR"},
-            "speech_style": {
-                "target_pronoun": "นาย / คุณ",
-                "third_person_pronoun": "เขา / หมอนั่น",
-                "ending_particle": "",
-                "formality_level": 2
-            }
-        },
-        {
-            "type": "DEMOGRAPHIC_RULE",
-            "rule_id": "DEMO_CHARMING_TO_CHILD",
-            "speaker_persona": "CHARMING_MANIPULATIVE",
-            "listener_match": {"age": "CHILD", "number": "SINGULAR"},
-            "speech_style": {
-                "target_pronoun": "เจ้าหนู / หนูน้อย",
-                "third_person_pronoun": "เด็กคนนั้น",
-                "ending_particle": "นะ",
-                "formality_level": 2
-            }
-        },
-        {
-            "type": "DEMOGRAPHIC_RULE",
-            "rule_id": "DEMO_CHARMING_TO_ELDER",
-            "speaker_persona": "CHARMING_MANIPULATIVE",
-            "listener_match": {"age": "ELDER", "number": "SINGULAR"},
-            "speech_style": {
-                "target_pronoun": "คุณลุง / คุณป้า / คุณยาย",
-                "third_person_pronoun": "ท่าน / คุณยาย",
-                "ending_particle": "ครับ",
-                "formality_level": 3
-            }
-        },
-
-        # =============================================================
-        # Persona 4: ELDER_AFFECTIONATE (ผู้อาวุโสใจดี / คุณยาย)
-        # ตัวอย่าง: 受付のおばあさん
-        # =============================================================
-        {
-            "type": "DEMOGRAPHIC_RULE",
-            "rule_id": "DEMO_ELDER_TO_GROUP",
-            "speaker_persona": "ELDER_AFFECTIONATE",
-            "listener_match": {"number": "PLURAL"},
-            "speech_style": {
-                "target_pronoun": "พวกเธอ / ทุกคน",
-                "third_person_pronoun": "พวกเด็กๆ / พวกเขา",
-                "ending_particle": "จ้ะ",
-                "formality_level": 3
-            }
-        },
-        {
-            "type": "DEMOGRAPHIC_RULE",
-            "rule_id": "DEMO_ELDER_TO_CHILD",
-            "speaker_persona": "ELDER_AFFECTIONATE",
-            "listener_match": {"age": "CHILD", "number": "SINGULAR"},
-            "speech_style": {
-                "target_pronoun": "หลาน / เจ้าหนู / หนู",
-                "third_person_pronoun": "เจ้าหนู / หลาน",
-                "ending_particle": "จ้ะ",
-                "formality_level": 3
-            }
-        },
-        {
-            "type": "DEMOGRAPHIC_RULE",
-            "rule_id": "DEMO_ELDER_TO_FEMALE_ADULT",
-            "speaker_persona": "ELDER_AFFECTIONATE",
-            "listener_match": {"gender": "FEMALE", "age": "ADULT", "number": "SINGULAR"},
-            "speech_style": {
-                "target_pronoun": "แม่หนู / คุณผู้หญิง / เธอ",
-                "third_person_pronoun": "แม่หนู / เธอ",
-                "ending_particle": "จ้ะ",
-                "formality_level": 3
-            }
-        },
-        {
-            "type": "DEMOGRAPHIC_RULE",
-            "rule_id": "DEMO_ELDER_TO_MALE_ADULT",
-            "speaker_persona": "ELDER_AFFECTIONATE",
-            "listener_match": {"gender": "MALE", "age": "ADULT", "number": "SINGULAR"},
-            "speech_style": {
-                "target_pronoun": "พ่อหนุ่ม / นาย / เธอ",
-                "third_person_pronoun": "พ่อหนุ่ม / เขา",
-                "ending_particle": "จ้ะ",
-                "formality_level": 3
-            }
-        },
-        {
-            "type": "DEMOGRAPHIC_RULE",
-            "rule_id": "DEMO_ELDER_TO_TEEN",
-            "speaker_persona": "ELDER_AFFECTIONATE",
-            "listener_match": {"age": "TEEN", "number": "SINGULAR"},
-            "speech_style": {
-                "target_pronoun": "พ่อหนุ่ม / แม่หนู / พวกเธอ",
-                "third_person_pronoun": "เด็กคนนั้น / พวกเขา",
-                "ending_particle": "จ้ะ",
-                "formality_level": 3
-            }
-        },
-
-        # =============================================================
-        # Persona 5: CHILD_POLITE (เด็ก / เด็กเล็ก)
-        # ตัวอย่าง: 孫
-        # =============================================================
-        {
-            "type": "DEMOGRAPHIC_RULE",
-            "rule_id": "DEMO_CHILD_TO_GROUP",
-            "speaker_persona": "CHILD_POLITE",
-            "listener_match": {"number": "PLURAL"},
-            "speech_style": {
-                "target_pronoun": "พวกพี่ๆ / ทุกคน",
-                "third_person_pronoun": "พวกพี่ๆ / พวกเขา",
-                "ending_particle": "ครับ",
-                "formality_level": 3
-            }
-        },
-        {
-            "type": "DEMOGRAPHIC_RULE",
-            "rule_id": "DEMO_CHILD_TO_FEMALE_ADULT",
-            "speaker_persona": "CHILD_POLITE",
-            "listener_match": {"gender": "FEMALE", "age": "ADULT", "number": "SINGULAR"},
-            "speech_style": {
-                "target_pronoun": "พี่สาว / น้าสาว",
-                "third_person_pronoun": "พี่สาว / น้าสาว",
-                "ending_particle": "ครับ",
-                "formality_level": 3
-            }
-        },
-        {
-            "type": "DEMOGRAPHIC_RULE",
-            "rule_id": "DEMO_CHILD_TO_MALE_ADULT",
-            "speaker_persona": "CHILD_POLITE",
-            "listener_match": {"gender": "MALE", "age": "ADULT", "number": "SINGULAR"},
-            "speech_style": {
-                "target_pronoun": "พี่ชาย / ลุง",
-                "third_person_pronoun": "พี่ชาย / ลุง",
-                "ending_particle": "ครับ",
-                "formality_level": 3
-            }
-        },
-        {
-            "type": "DEMOGRAPHIC_RULE",
-            "rule_id": "DEMO_CHILD_TO_ELDER",
-            "speaker_persona": "CHILD_POLITE",
-            "listener_match": {"age": "ELDER", "number": "SINGULAR"},
-            "speech_style": {
-                "target_pronoun": "คุณตา / คุณยาย / คุณปู่",
-                "third_person_pronoun": "คุณตา / คุณยาย",
-                "ending_particle": "ครับ",
-                "formality_level": 3
-            }
-        },
-        {
-            "type": "DEMOGRAPHIC_RULE",
-            "rule_id": "DEMO_CHILD_TO_CHILD",
-            "speaker_persona": "CHILD_POLITE",
-            "listener_match": {"age": "CHILD", "number": "SINGULAR"},
-            "speech_style": {
-                "target_pronoun": "นาย / เธอ",
-                "third_person_pronoun": "เขา / เธอ",
-                "ending_particle": "ครับ",
-                "formality_level": 3
-            }
-        }
-    ]
+    demographic_rules = generate_taxonomy_demographic_rules(TAXONOMY_DATA)
 
     unified_matrix = {
         "_metadata": {
-            "version": "5.0",
-            "description": "Unified TLAS Pronoun Matrix (Specific Pairs + Identity Demographic Rules)",
+            "version": "6.0",
+            "description": "Unified TLAS Pronoun Matrix (100% Taxonomy-Driven Specific Pairs + Demographic Rules)",
+            "taxonomy_source": TAXONOMY_DATA.get("_loaded_from", ""),
             "specific_pair_rules_count": len(specific_rules),
-            "demographic_rules_count": len(demographic_rules)
+            "demographic_rules_count": len(demographic_rules),
         },
         "specific_pair_rules": specific_rules,
-        "demographic_rules": demographic_rules
+        "demographic_rules": demographic_rules,
     }
 
+    os.makedirs(os.path.dirname(MATRIX_FILE), exist_ok=True)
     with open(MATRIX_FILE, "w", encoding="utf-8") as mf:
         json.dump(unified_matrix, mf, ensure_ascii=False, indent=2)
 
-    print(f"[✔] Successfully generated Unified Matrix (v5.0):")
+    print(f"[✔] Successfully generated Unified Matrix (v6.0 - Taxonomy Driven):")
     print(f"    - Specific Pairwise Rules : {len(specific_rules)}")
     print(f"    - Demographic Matching    : {len(demographic_rules)}")
     print(f"    - Saved to: {MATRIX_FILE}")
