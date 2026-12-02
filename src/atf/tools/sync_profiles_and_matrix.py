@@ -187,6 +187,9 @@ def clean_profiles_and_enrich():
             for rel in bs_rels:
                 if isinstance(rel, dict) and isinstance(rel.get("speech_style"), dict):
                     rel["speech_style"] = sanitize_speech_style_with_taxonomy(rel["speech_style"], TAXONOMY_DATA)
+                    if rel.get("target_name") == "Self":
+                        rel["speech_style"].pop("target_pronoun", None)
+                        rel["speech_style"].pop("third_person_pronoun", None)
 
             ident = data.setdefault("identity", {})
             if "2人" in char_name or "PAIR" in data.get("character_id", ""):
@@ -242,6 +245,15 @@ def build_unified_matrix(all_profiles):
                 rel.get("speech_style") or rel.get("specific_speech") or {},
                 TAXONOMY_DATA,
             )
+            rule_speech = {
+                "self_pronoun": speech_style.get("self_pronoun", ""),
+                "ending_particle": speech_style.get("ending_particle", ""),
+                "formality_level": speech_style.get("formality_level", 3),
+                "derivation_rule": speech_style.get("derivation_rule", "RULE_PAIRWISE_OVERRIDE"),
+            }
+            if target_name != "Self":
+                rule_speech["target_pronoun"] = speech_style.get("target_pronoun", "")
+                rule_speech["third_person_pronoun"] = speech_style.get("third_person_pronoun", "")
             specific_rules.append({
                 "type": "SPECIFIC_PAIR",
                 "speaker": speaker_name,
@@ -250,14 +262,7 @@ def build_unified_matrix(all_profiles):
                 "affinity": rel.get("affinity", "AFF_NEUTRAL"),
                 "intimacy": rel.get("intimacy", "INT_DISTANT"),
                 "power_dynamic": rel.get("power_dynamic", "DYN_EQUAL"),
-                "speech_style": {
-                    "self_pronoun": speech_style.get("self_pronoun", ""),
-                    "target_pronoun": speech_style.get("target_pronoun", ""),
-                    "third_person_pronoun": speech_style.get("third_person_pronoun", ""),
-                    "ending_particle": speech_style.get("ending_particle", ""),
-                    "formality_level": speech_style.get("formality_level", 3),
-                    "derivation_rule": speech_style.get("derivation_rule", "RULE_PAIRWISE_OVERRIDE"),
-                },
+                "speech_style": rule_speech,
             })
 
     demographic_rules = generate_taxonomy_demographic_rules(TAXONOMY_DATA)

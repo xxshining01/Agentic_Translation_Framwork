@@ -33,6 +33,19 @@ import time
 import html
 import urllib.request
 import urllib.error
+
+SRC_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+if SRC_DIR not in sys.path:
+    sys.path.insert(0, SRC_DIR)
+
+from atf.tools.watchdog_telemetry import (
+    EXIT_CODE_API_BRIDGE_ERROR,
+    EXIT_CODE_SYSTEM_CRASH,
+    classify_exception,
+    report_bridge_response,
+    report_command_finish,
+    report_progress,
+)
 import re
 from typing import Dict, List, Any, Optional, Tuple
 
@@ -359,42 +372,133 @@ def _expand_triad_actor_vars(text: str, actor_id_map: Dict[str, str]) -> str:
     return _TRIAD_ACTOR_VAR_RE.sub(lambda m: actor_id_map.get(m.group(1), m.group(0)), text)
 
 
+_FIRST_PERSON_RE = re.compile(r"\b(?:I|I'm|I've|I'll|I'd|my|mine|me|myself)\b")
+_QUOTED_SPEECH_RE = re.compile(r'^["“「『].+["”」』][.!?~…]*$')
+
+
+def classify_unattributed_line(text: str, pov_character: str = "") -> Tuple[str, str, str]:
+    """
+    จำแนกประโยคที่ไม่มี Speaker Tag (Unknown / "") แบบสากล:
+      1. หากเป็นคำพูดในเครื่องหมายคำพูด ("..." / 「...」) -> ("AMBIGUOUS_DIALOGUE", "", "")
+      2. หากมีสรรพนามบุรุษที่ 1 (I/my/me/I'm) -> ("POV_MONOLOGUE", pov_character or "Protagonist", "Self")
+      3. หากเป็นคำบรรยายมุมมองบุคคลที่ 3 -> ("NARRATION_3RD", "Narrator", "None")
+    """
+    clean = (text or "").strip()
+    if not clean:
+        return "NARRATION_3RD", "Narrator", "None"
+
+    if _QUOTED_SPEECH_RE.match(clean):
+        return "AMBIGUOUS_DIALOGUE", "", ""
+
+    outside_quotes = re.sub(r'["“「『][^"”」』]*["”」』]', "", clean)
+    if _FIRST_PERSON_RE.search(outside_quotes):
+        return "POV_MONOLOGUE", (pov_character or "Protagonist"), "Self"
+
+    return "NARRATION_3RD", "Narrator", "None"
+
+
+def enforce_triad_guardrails(
+    target_dialogues: List[Dict[str, Any]],
+    batch_results: Dict[str, Dict[str, Any]],
+    resolved_triads: Dict[str, Dict[str, Any]],
+    active_leader: str = "",
+) -> None:
+    """
+    Post-LLM Logical Fact Guardrail (ไม่ใช้ Regex ทับการตีความ POV/บทสนทนาของ LLM):
+      1. แถวที่มีชื่อตัวละครชัดเจนจาก Engine (orig_spk ไม่อยู่ใน mystery_tags) -> ล็อก Speaker ตาม Engine 100%
+      2. แถวไร้ชื่อ/แท็กปริศนา ("", "Untagged", "???", "? ? ?") -> เคารพการวิเคราะห์เชิงความหมายของ LLM
+         (ไม่บังคับทับด้วย active_leader หรือ Narrator เพื่อรองรับฉากสลับ POV และบทพูดที่ละประธาน)
+      3. Disjointness & Self-Equality -> ห้าม Listener == Third_Person และห้าม Speaker == Listener (ที่ไม่ใช่ Self)
+    """
+    mystery_tags = {"", "Untagged", "Choice", "System", "???", "? ? ?"}
+    for d in target_dialogues:
+        r_k = str(d.get("csv_row", d.get("row_idx", "")))
+        entry = batch_results.get(r_k)
+        if not entry:
+            continue
+        orig_spk = (d.get("speaker") or "").strip()
+
+        if orig_spk not in mystery_tags and entry.get("speaker") != orig_spk:
+            entry["speaker"] = orig_spk
+
+        if entry.get("listener") not in ("None", "") and entry.get("listener") == entry.get("third_person"):
+            entry["third_person"] = "None"
+        if entry.get("speaker") == entry.get("listener") and entry.get("listener") not in ("Self", "None", ""):
+            entry["listener"] = "Self"
+
+        resolved_triads[r_k] = entry
+
+
 def build_triad_batches_from_packets(
     packets: List[Dict[str, Any]],
-    active_leader: str = "Controlled Actor",
+    active_leader: str = "",
     max_batch_size: int = 40,
     context_overlap: int = 8,
     glossary_chars: Optional[List[str]] = None,
     actor_id_map: Optional[Dict[str, str]] = None,
+    pre_resolved_out: Optional[Dict[str, Dict[str, Any]]] = None,
+    sample_only: bool = False,
+    max_scenes_per_char: int = 3,
 ) -> List[Dict[str, Any]]:
     """
     จัดกลุ่มบทสนทนาเป็น Scene Batches ตามความต่อเนื่องของฉาก (ซีนใครซีนมัน):
-    1. Scene Isolation: กักบริเวณตัวละครเฉพาะที่อยู่ในฉากนั้นเท่านั้น (รวมตัวประกอบจาก Glossary และ Actor Variables \\N[id] ที่ถูกกล่าวถึงในฉาก)
-    2. Contiguous Memory: หากฉากยาว ให้ส่งบริบทก่อนหน้าของฉากเดียวกันแนบไปด้วย
-    3. ข้ามฉากที่ไม่ใช่บทสนทนา (System / Noise) อัตโนมัติ
+    1. Scene Isolation: กักบริเวณตัวละครเฉพาะที่อยู่ในฉากนั้นเท่านั้น
+    2. Deterministic Pre-Resolution: แยกแยะประโยคไร้ Speaker เป็น 1st-Person POV (Self)
+       หรือ 3rd-Person Narrator โดยตรง และข้ามฉากบรรยายล้วนที่ไม่มีบทสนทนา (ประหยัด Token 100%)
+    3. Sample-Only Mode: เลือกเฉพาะฉากที่มีบทสนทนาตัวละคร (สูงสุด N ฉากต่อตัวละคร) เพื่อสร้าง Profile
     """
     batches = []
     glossary_list = glossary_chars or []
     actor_id_map = {str(k): str(v).strip() for k, v in (actor_id_map or {}).items() if str(v or "").strip()}
+    char_scene_counts: Dict[str, int] = {}
+    skipped_narration_scenes = 0
 
     for pkt in packets:
         packet_id = pkt.get("packet_id", "Unknown")
         filename = pkt.get("filename", "")
         event_ctx = pkt.get("event_context") or "Scene"
         dialogues = pkt.get("dialogues", [])
-        explicit_spks = pkt.get("explicit_speakers", [])
+        explicit_spks = pkt.get("explicit_speakers") or pkt.get("speakers") or []
 
         if not dialogues:
             continue
 
-        # หากไม่มีบทพูดของตัวละครเลย (System/Items/Noise) ให้ผ่าน
-        if not explicit_spks and all(d.get("speaker") in ("Untagged", "Choice", "System") for d in dialogues):
-            continue
+        # หากไม่มีบทพูดของตัวละครเลย (System/Items/Noise/Narration) ให้จำแนกและข้ามถ้าไม่กำกวม
+        if not explicit_spks and all(d.get("speaker") in ("Untagged", "Choice", "System", "", None) for d in dialogues):
+            all_deterministic = True
+            scene_det_map: Dict[str, Dict[str, Any]] = {}
+            for d in dialogues:
+                row_id = str(d.get("csv_row", d.get("row_idx", "")))
+                txt = d.get("raw_text") or d.get("clean_text") or d.get("text") or ""
+                kind, det_spk, det_lst = classify_unattributed_line(txt, pov_character=active_leader)
+                if kind == "AMBIGUOUS_DIALOGUE":
+                    all_deterministic = False
+                    break
+                if row_id:
+                    scene_det_map[row_id] = {
+                        "speaker": det_spk,
+                        "listener": det_lst,
+                        "third_person": "None",
+                        "reason": f"Deterministic {kind}",
+                    }
+            if all_deterministic:
+                if pre_resolved_out is not None:
+                    pre_resolved_out.update(scene_det_map)
+                skipped_narration_scenes += 1
+                continue
+
+        # โหมด --sample-only: ข้ามฉากที่ตัวละครหลักในฉากถูกเก็บตัวอย่างครบโควต้าแล้ว
+        if sample_only and explicit_spks:
+            needs_sample = any(char_scene_counts.get(s, 0) < max_scenes_per_char for s in explicit_spks)
+            if not needs_sample:
+                continue
+            for s in explicit_spks:
+                char_scene_counts[s] = char_scene_counts.get(s, 0) + 1
 
         # เสริมตัวละครประกอบจาก Master Glossary และ Engine Actor Variables (\N[id]) ที่ถูกกล่าวถึงในบทสนทนาของฉากนี้
         mentioned_in_scene = []
         combined_scene_text = "\n".join(
-            f"{d.get('raw_text', '')} {d.get('clean_text', '')}" for d in dialogues
+            f"{d.get('raw_text', '')} {d.get('clean_text', '')} {d.get('text', '')}" for d in dialogues
         )
         if actor_id_map and "\\" in combined_scene_text:
             for aid in _TRIAD_ACTOR_VAR_RE.findall(combined_scene_text):
@@ -433,7 +537,7 @@ def build_triad_batches_from_packets(
                 "actor_id_map": actor_id_map,
                 "previous_context": [],
                 "target_dialogues": dialogues,
-                "range_desc": f"Rows {dialogues[0]['csv_row']}..{dialogues[-1]['csv_row']} ({total_lines} lines)"
+                "range_desc": f"Rows {dialogues[0].get('csv_row', dialogues[0].get('row_idx', '?'))}..{dialogues[-1].get('csv_row', dialogues[-1].get('row_idx', '?'))} ({total_lines} lines)"
             })
         else:
             # ฉากยาว -> แบ่งเป็นหลาย Batch พร้อมแนบบริบทก่อนหน้าของซีนเดียวกัน
@@ -458,9 +562,11 @@ def build_triad_batches_from_packets(
                     "actor_id_map": actor_id_map,
                     "previous_context": prev_ctx,
                     "target_dialogues": chunk_dlgs,
-                    "range_desc": f"Rows {chunk_dlgs[0]['csv_row']}..{chunk_dlgs[-1]['csv_row']} (Lines {start+1}..{end} of {total_lines})"
+                    "range_desc": f"Rows {chunk_dlgs[0].get('csv_row', chunk_dlgs[0].get('row_idx', '?'))}..{chunk_dlgs[-1].get('csv_row', chunk_dlgs[-1].get('row_idx', '?'))} (Lines {start+1}..{end} of {total_lines})"
                 })
 
+    if skipped_narration_scenes > 0:
+        print(f"⚡ [Smart Scene Filter] ข้ามฉากบรรยาย/ความคิดล้วนที่ไม่ต้องใช้ AI: {skipped_narration_scenes} ฉาก")
     return batches
 
 
@@ -493,9 +599,12 @@ Your mission is to resolve the Conversational Triad for each in-game dialogue ro
    - When 3 or more characters are present, do NOT blindly assume the listener is always the same person.
    - Look at vocative direct address (calling someone's name/title e.g. "佐藤様", "先生", "ママ", "由美"), question-answer adjacency pairs, and emotional reactions to determine who is actually being addressed.
    - When a character turns to greet or speak to someone else (e.g. "あ、どうも！", "新婚旅行とかですか？"), identify the new interlocutor immediately.
-4. Untagged, Masked & Meta-Speaker Resolution:
-   - If 'Untagged': Determine whether it is the active player protagonist speaking/thinking, an omniscient environmental description ('System' / listener: 'Player'), or continuation of the previous speaker.
-   - If 'Unknown' (masked/anonymous speaker tag): Check 'candidate_speakers' (if supplied from cross-scene/same-scene dialogue evidence) and the surrounding conversation. If evidence confirms a candidate, use that character's name; otherwise keep 'speaker' as 'Unknown'. NEVER attribute an 'Unknown' in-story speaker to an out-of-universe meta/developer tag or 'System'!
+4. Untagged, Masked & POV-Narration Resolution:
+   - First-Person POV Narration ('I/my/me' outside quotes): Identify the TRUE POV narrator of THIS scene from scene context and 'scene_presence' (usually the active protagonist if present, OR another character if the scene switches POV). NEVER blindly attribute 1st-person narration to a bystander/NPC in the scene!
+   - First-Person Action Narration vs Spoken Dialogue: If an unattributed 1st-person line describes the narrator's own physical action or inner thought involving another character (e.g. "I nudge [k] to get her to hold back a little bit."), that character is 'third_person' (NOT 'listener'), and 'listener' is 'Self' (or 'None'), 'role' is 'Monologue'. Only set 'listener' to another character when the line is actually SPOKEN TO them.
+   - Third-Person Narration vs Omitted-Subject Dialogue: An unattributed line without 'I/my/me' can still be spoken dialogue if the subject is omitted (e.g. "Seriously?", "Wait..."). Use conversational flow and adjacency pairs to distinguish 'Narrator' (3rd-person description, listener='None'/'Player') from spoken dialogue.
+   - Punctuation, Moans, Interjections & Sound-Only Lines: Lines consisting solely of punctuation ("...", "?!"), moans/panting ("Haa...", "Nghh~"), stage-action cues ("*gulp*"), or isolated exclamations ("Ah!", "Huh?") are NOT communicative dialogue and NOT 'Self' monologues. Keep 'speaker' as the character making the sound, and set 'listener' = "None", 'third_person' = "None".
+   - If 'Unknown' / '???' (masked/anonymous speaker tag): Check 'candidate_speakers' and surrounding conversation. If evidence confirms a character's identity (e.g. Kanade), resolve 'speaker' to that canonical character name so their profile applies; otherwise keep 'Unknown'/'???'. NEVER attribute an in-story speaker to an out-of-universe meta/developer tag or 'System'!
    - Out-of-universe meta / fourth-wall / developer notes addressing the player directly ALWAYS have listener='Player' and role='System'; they are NEVER in-story conversation partners of characters.
    - If multiple characters speak in unison, 'speaker' may also be comma-separated (e.g. "CharA, CharB").
 5. Third Person Disambiguation (Single or Multi-Entity):
@@ -596,6 +705,7 @@ def _run_triad_batch_with_bisect(
     for attempt in range(1, 3):
         try:
             raw_resp = call_chatgpt_api(sys_prompt, usr_prompt, bridge_url=bridge_url, max_retries=3)
+            report_bridge_response(raw_resp, batch_id=batch.get("batch_id"), command="prepare-triad")
             parsed_items = clean_json_response(raw_resp)
             if isinstance(parsed_items, list) and len(parsed_items) > 0:
                 return parsed_items
@@ -653,7 +763,9 @@ def resolve_scene_triads(
     output_dir: Optional[str] = None,
     bridge_url: str = BRIDGE_URL,
     max_batches: int = 0,
-    dry_run: bool = False
+    dry_run: bool = False,
+    sample_only: bool = False,
+    max_scenes_per_char: int = 3,
 ) -> Dict[int, Dict[str, Any]]:
     """
     Main Runner: วิเคราะห์และบันทึก Conversational Triad ทีละ Scene ครบ 100%
@@ -687,7 +799,7 @@ def resolve_scene_triads(
         scenes_data = json.load(f)
 
     packets = scenes_data.get("packets", [])
-    active_leader = scenes_data.get("active_party_leader", "夫")
+    active_leader = scenes_data.get("active_party_leader", "")
     glossary_chars = load_glossary_characters(manifest, output_dir=output_dir)
     glossary_chars_set = set(glossary_chars)
 
@@ -722,6 +834,9 @@ def resolve_scene_triads(
         max_batch_size=40,
         glossary_chars=glossary_chars,
         actor_id_map=actor_id_map,
+        pre_resolved_out=resolved_triads,
+        sample_only=sample_only,
+        max_scenes_per_char=max_scenes_per_char,
     )
     print(f"[*] Coherent Dialogue Batches to Process: {len(batches)} batches")
 
@@ -824,6 +939,8 @@ def resolve_scene_triads(
                         batch_results[r_k] = repair_entry
                         resolved_triads[r_k] = repair_entry
 
+                enforce_triad_guardrails(batch["target_dialogues"], batch_results, resolved_triads, active_leader=active_leader)
+
                 # บันทึกลง JSONL Log
                 with open(log_file, "a", encoding="utf-8") as f_log:
                     log_entry = {
@@ -840,6 +957,7 @@ def resolve_scene_triads(
 
                 # State Persistence Checkpoint แบบ Atomic
                 _save_triad_checkpoint(checkpoint_file, completed_batches, resolved_triads)
+                report_progress(batches_done=len(completed_batches), batch_id=b_id, command="prepare-triad")
 
                 print(f"    ✅ สำเร็จ: สรุป Triad ได้ {len(batch_results)} แถว (รวมสะสม: {len(resolved_triads)} แถว)")
                 batch_done = True
@@ -858,7 +976,13 @@ def resolve_scene_triads(
                     print(f"    🛑 Batch {b_id} ล้มเหลวต่อเนื่อง {max_batch_auto_resumes} รอบ (No-Skip Abort) — สามารถรันคำสั่งซ้ำเพื่อทำงานต่อจาก Checkpoint ได้ทันที")
 
         if not batch_done:
-            break
+            report_command_finish(
+                status="api_bridge_error",
+                error_category="api_bridge_error",
+                error_detail=f"Batch {b_id} failed after {max_batch_auto_resumes} attempts (No-Skip Abort)",
+                command="prepare-triad",
+            )
+            sys.exit(EXIT_CODE_API_BRIDGE_ERROR)
 
     # สรุปผลสุดท้าย
     if not dry_run:
@@ -884,11 +1008,26 @@ if __name__ == "__main__":
     parser.add_argument("--dry-run", action="store_true", help="จำลองผลลัพธ์ออฟไลน์เพื่อทดสอบระบบ")
     parser.add_argument("--batches", type=int, default=0, help="จำนวน Batch ที่ต้องการรัน (0 = ทั้งหมด)")
     parser.add_argument("--scenes", type=str, default="", help="ระบุตำแหน่งไฟล์ scene_packets.json เอง")
+    parser.add_argument("--sample-only", action="store_true", help="วิเคราะห์เฉพาะฉากตัวอย่างที่มีบทสนทนาตัวละคร (เร็วขึ้นมากสำหรับสร้าง Profile)")
+    parser.add_argument("--max-scenes-per-char", type=int, default=3, help="จำนวนฉากสูงสุดต่อตัวละครในโหมด --sample-only (ค่าเริ่มต้น: 3)")
     args = parser.parse_args()
+
+    def _triad_excepthook(exc_type, exc_val, exc_tb):
+        import traceback as _tb
+        cat = classify_exception(exc_val)
+        detail = "".join(_tb.format_exception(exc_type, exc_val, exc_tb))
+        report_command_finish(status=cat, error_category=cat, error_detail=detail, command="prepare-triad")
+        sys.__excepthook__(exc_type, exc_val, exc_tb)
+        sys.exit(EXIT_CODE_API_BRIDGE_ERROR if cat == "api_bridge_error" else EXIT_CODE_SYSTEM_CRASH)
+
+    sys.excepthook = _triad_excepthook
 
     resolve_scene_triads(
         scenes_json_path=args.scenes or None,
         max_batches=args.batches,
-        dry_run=args.dry_run
+        dry_run=args.dry_run,
+        sample_only=args.sample_only,
+        max_scenes_per_char=args.max_scenes_per_char,
     )
+    report_command_finish(status="completed", command="prepare-triad")
 

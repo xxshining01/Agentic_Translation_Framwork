@@ -29,13 +29,28 @@ Agentic Translation Framework (ATF) - Master Universal CLI (v6.0)
 
 import os
 import sys
+import json
 import argparse
 import subprocess
-from typing import List
+from typing import List, Dict, Any
 
 # กำหนด Root Directory
 ROOT_DIR = os.path.abspath(os.path.dirname(__file__))
 TOOLS_DIR = os.path.join(ROOT_DIR, "src", "atf", "tools")
+SRC_DIR = os.path.join(ROOT_DIR, "src")
+if SRC_DIR not in sys.path:
+    sys.path.insert(0, SRC_DIR)
+
+
+def load_active_manifest() -> Dict[str, Any]:
+    manifest_path = os.path.join(ROOT_DIR, "data", "project_manifest.json")
+    if os.path.exists(manifest_path):
+        try:
+            with open(manifest_path, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            pass
+    return {}
 
 
 def run_script(script_name: str, extra_args: List[str] = None) -> int:
@@ -92,6 +107,7 @@ def main():
     # 3d. Two-Stage Decoupled Engine: prepare-triad & prepare-profiles
     subparsers.add_parser("prepare-triad", help="[3d-1] วิเคราะห์ Conversational Triad (Speaker, Listener, Third_Person) ตามฉากด้วย AI")
     subparsers.add_parser("prepare-profiles", help="[3d-2] สังเคราะห์ Character Profiles จากบทพูดจริงด้วย ChatGPT (รองรับ --dry-run, --max-lines N, --fresh)")
+    subparsers.add_parser("enrich-profiles", help="[3d-3] สรุปคำอธิบายตัวละคร/ความสัมพันธ์ภาษาไทยอ่านง่าย + ตรวจเทียบ Description vs Keys (รองรับ --dry-run, --audit-only, --fresh, --char NAME)")
 
     # 3e. prepare-matrix
     subparsers.add_parser("prepare-matrix", help="[3e] สร้างตารางสรรพนามคู่สนทนาและ Demographic Pronoun Matrix")
@@ -140,6 +156,15 @@ def main():
     # 15. watchdog
     subparsers.add_parser("watchdog", help="เฝ้าดูโพรเซสงานแปล/ATF ที่กำลังรันอยู่ และสั่ง Force Shutdown (Shut down Anyway) ทันทีเมื่อหยุดทำงาน")
 
+    # 16. images
+    parser_images = subparsers.add_parser("images", help="สแกนภาพที่มีตัวอักษรในเกมออกมาแก้ใน Photoshop (--scan) และส่งกลับเข้าโหมดภาษาไทย (--push)")
+    parser_images.add_argument("--scan", action="store_true", help="สแกนหาภาพที่มีตัวอักษรด้วย OCR และคัดลอกไปที่ output/images_for_photoshop/")
+    parser_images.add_argument("--push", action="store_true", help="ส่งภาพที่แก้ใน Photoshop แล้วเข้าสู่ game/tl/<lang>/ (สลับภาษาอัตโนมัติ)")
+
+    # 17. prepare-audit (Pre-SDK Ren'Py Displayable Audit & _() Wrapper)
+    parser_audit = subparsers.add_parser("prepare-audit", help="[Ren'Py Pre-SDK] ตรวจสอบและครอบ _(\"...\") ให้ข้อความแสดงผลที่ตกหล่นทั้งเกมก่อนสั่ง SDK Generate Translations")
+    parser_audit.add_argument("--audit-only", action="store_true", help="ตรวจและสร้างรายงานอย่างเดียว โดยยังไม่แก้ไขไฟล์ .rpy")
+
     args, unknown = parser.parse_known_args()
 
     if not args.command:
@@ -147,6 +172,54 @@ def main():
         sys.exit(0)
 
     cmd = args.command
+    manifest = load_active_manifest()
+    engine = manifest.get("engine", "rpgm")
+
+    if cmd not in ("watchdog", "bridge"):
+        from atf.tools.watchdog_telemetry import (
+            EXIT_CODE_API_BRIDGE_ERROR,
+            classify_exception,
+            format_exception_detail,
+            read_runtime_status,
+            report_command_finish,
+            report_command_start,
+        )
+        report_command_start(cmd, sys.argv, pid=os.getpid())
+        try:
+            _dispatch_command(cmd, args, unknown, manifest, engine)
+            st = read_runtime_status()
+            if st.get("status") == "running":
+                report_command_finish(status="completed", command=cmd)
+        except SystemExit as se:
+            code = se.code if isinstance(se.code, int) else (0 if se.code is None else 1)
+            st = read_runtime_status()
+            if code == 0:
+                if st.get("status") == "running":
+                    report_command_finish(status="completed", command=cmd)
+            else:
+                if st.get("status") not in ("api_bridge_error", "system_crash"):
+                    cat = "api_bridge_error" if code == EXIT_CODE_API_BRIDGE_ERROR else "system_crash"
+                    report_command_finish(
+                        status=cat,
+                        error_category=cat,
+                        error_detail=f"Command '{cmd}' exited with code {code}",
+                        command=cmd,
+                    )
+            raise
+        except Exception as ex:
+            cat = classify_exception(ex)
+            report_command_finish(
+                status=cat,
+                error_category=cat,
+                error_detail=format_exception_detail(ex),
+                command=cmd,
+            )
+            raise
+    else:
+        _dispatch_command(cmd, args, unknown, manifest, engine)
+
+
+def _dispatch_command(cmd: str, args: argparse.Namespace, unknown: List[str], manifest: Dict[str, Any], engine: str) -> None:
 
     # --- 0. SETUP ---
     if cmd == "setup":
@@ -161,11 +234,24 @@ def main():
 
     # --- 2. INDIVIDUAL PREPARATION STAGES (3a - 3h) ---
     elif cmd in ["prepare-scenes", "packets"]:
-        print("\n🎬 [ATF Stage 3a] กำลังสกัด Scene Packets และวิเคราะห์ Event Flow...")
+        print(f"\n🎬 [ATF Stage 3a - {engine.upper()}] กำลังสกัด Scene Packets และวิเคราะห์ Event Flow...")
+        if engine == "renpy":
+            from atf.renpy.pipeline import run_renpy_prepare_scenes
+            run_renpy_prepare_scenes(manifest)
+            sys.exit(0)
         sys.exit(run_script("extract_scene_packets.py", unknown))
 
     elif cmd in ["prepare-glossary", "glossary"]:
-        print("\n📖 [ATF Stage 3b] กำลังสกัด Entity Master Glossary จากตัวเกมจริง...")
+        print(f"\n📖 [ATF Stage 3b - {engine.upper()}] กำลังสกัด Entity Master Glossary จากตัวเกมจริง...")
+        if engine == "renpy":
+            from atf.renpy.pipeline import run_renpy_prepare_glossary
+            run_renpy_prepare_glossary(
+                manifest,
+                include_places_items=("--places-items" in unknown),
+                offline=("--offline" in unknown),
+                fresh=("--fresh" in unknown),
+            )
+            sys.exit(0)
         sys.exit(run_script("build_master_glossary.py", unknown))
 
     elif cmd in ["translate-glossary", "glossary-ai"]:
@@ -188,6 +274,10 @@ def main():
         print("\n🧠 [ATF Stage 3d-2] กำลังวิเคราะห์สังเคราะห์ Character Profiles ด้วย ChatGPT...")
         sys.exit(run_script("analyze_character_profiles.py", unknown))
 
+    elif cmd == "enrich-profiles":
+        print("\n📝 [ATF Stage 3d-3] กำลังสรุปคำอธิบายตัวละคร/ความสัมพันธ์ + ตรวจเทียบ Description vs Keys...")
+        sys.exit(run_script("enrich_profile_bios.py", unknown))
+
     elif cmd in ["prepare-matrix", "matrix"]:
         print("\n⚖️ [ATF Stage 3e] กำลังสร้างตารางสรรพนามคู่สนทนาและ Demographic Matrix...")
         sys.exit(run_script("sync_profiles_and_matrix.py", unknown))
@@ -197,7 +287,11 @@ def main():
         sys.exit(run_script("extract_sfx_and_dic.py", unknown))
 
     elif cmd in ["prepare-table", "build-table"]:
-        print("\n📊 [ATF Stage 3g] กำลังประกอบตาราง 10 มิติ (Conversational Triad & Game Shielding)...")
+        print(f"\n📊 [ATF Stage 3g - {engine.upper()}] กำลังประกอบตาราง 10 มิติ (Conversational Triad & Game Shielding)...")
+        if engine == "renpy":
+            from atf.renpy.pipeline import run_renpy_prepare_table
+            run_renpy_prepare_table(manifest)
+            sys.exit(0)
         sys.exit(run_script("generate_enriched_localization_csv.py", unknown))
 
     elif cmd == "clean-table":
@@ -211,9 +305,41 @@ def main():
     # --- 10. PREPARE ALL (THE COMPLETE PREPARATION AUTOMATION) ---
     elif cmd == "prepare-all":
         print("\n" + "=" * 75)
-        print("🚀 [ATF Universal Preparation Pipeline - The Complete Preparation Stages]")
+        print(f"🚀 [ATF Universal Preparation Pipeline ({engine.upper()})]")
         print("   ระบบจะวิเคราะห์และเตรียมข้อมูลของเกมจริงอัตโนมัติครบทุกขั้นตอน")
         print("=" * 75)
+
+        if engine == "renpy":
+            from atf.renpy.pipeline import (
+                run_renpy_prepare_scenes,
+                run_renpy_prepare_glossary,
+                run_renpy_prepare_table,
+            )
+            print("\n▶️ กำลังทำงาน: Stage 3a (Ren'Py Scene Packets)...")
+            run_renpy_prepare_scenes(manifest)
+            print("\n▶️ กำลังทำงาน: Stage 3b (Ren'Py Master Glossary)...")
+            run_renpy_prepare_glossary(manifest)
+            renpy_shared_stages = [
+                ("Stage 3c: คัดกรอง Character Whitelist (build_character_whitelist.py)", "build_character_whitelist.py"),
+                ("Stage 3d-1: วิเคราะห์ Conversational Triad ด้วย AI (resolve_scene_triad_ai.py)", "resolve_scene_triad_ai.py"),
+                ("Stage 3d-2: สังเคราะห์ Character Profiles ด้วย AI (analyze_character_profiles.py)", "analyze_character_profiles.py"),
+                ("Stage 3e: สร้างตารางสรรพนามคู่สนทนา (sync_profiles_and_matrix.py)", "sync_profiles_and_matrix.py"),
+                ("Stage 3f: สกัด Onomatopoeia และ Dic Glossary (extract_sfx_and_dic.py)", "extract_sfx_and_dic.py"),
+            ]
+            for desc, script in renpy_shared_stages:
+                print(f"\n▶️ กำลังทำงาน: {desc}...")
+                ret = run_script(script)
+                if ret != 0:
+                    print(f"\n❌ ผิดพลาดในขั้นตอน: {desc} (Exit Code: {ret})")
+                    sys.exit(ret)
+            print("\n▶️ กำลังทำงาน: Stage 3g (Ren'Py 10-Column Localization Table)...")
+            run_renpy_prepare_table(manifest)
+            print("\n▶️ กำลังทำงาน: Stage 3h (generate_game_taxonomy.py)...")
+            ret = run_script("generate_game_taxonomy.py")
+            if ret != 0:
+                sys.exit(ret)
+            print("\n✅ [ATF Ren'Py Preparation Complete] เตรียมข้อมูลครบทุกขั้นตอน 100%!")
+            sys.exit(0)
 
         stages = [
             ("Stage 3a: สกัดฉากและ Event Flow (extract_scene_packets.py)", "extract_scene_packets.py"),
@@ -277,12 +403,45 @@ def main():
 
     # --- 14. EXPORT ---
     elif cmd == "export":
-        print("\n📦 [ATF Export] กำลังส่งออกไฟล์ CSV ผลลัพธ์สำหรับแพตช์เกม...")
+        print(f"\n📦 [ATF Export - {engine.upper()}] กำลังส่งออกผลลัพธ์สำหรับแพตช์เกม...")
+        if engine == "renpy":
+            from atf.renpy.pipeline import run_renpy_export
+            run_renpy_export(manifest)
+            sys.exit(0)
         sys.exit(run_script("export_final_game_patch_csv.py", unknown))
 
     # --- 15. WATCHDOG ---
     elif cmd == "watchdog":
         sys.exit(run_script("atf_watchdog.py", unknown))
+
+    # --- 16. IMAGES ---
+    elif cmd == "images":
+        if engine == "renpy":
+            from atf.renpy.image_localizer import push_renpy_images, scan_renpy_images
+            if args.scan:
+                scan_renpy_images(manifest)
+                sys.exit(0)
+            elif args.push:
+                push_renpy_images(manifest)
+                sys.exit(0)
+            else:
+                print("⚠️ กรุณาระบุ --scan (สแกนภาพที่มีตัวอักษร) หรือ --push (ส่งภาพที่แก้แล้วเข้าโหมดภาษาไทย)")
+                sys.exit(1)
+        else:
+            print(f"ℹ️ สำหรับเอนจิน {engine.upper()} กรุณาใช้: python src/atf/tools/image_chat_localizer.py")
+            sys.exit(0)
+
+    # --- 17. PREPARE-AUDIT ---
+    elif cmd == "prepare-audit":
+        if engine == "renpy":
+            from atf.renpy.display_auditor import audit_and_wrap_renpy_scripts
+            g_dir = manifest.get("renpy_game_dir") or manifest.get("game_data_directory")
+            o_dir = manifest.get("output_dir")
+            audit_and_wrap_renpy_scripts(g_dir, out_dir=o_dir, wrap=(not args.audit_only))
+            sys.exit(0)
+        else:
+            print(f"ℹ️ คำสั่ง prepare-audit ใช้สำหรับเอนจิน Ren'Py (ปัจจุบัน: {engine.upper()})")
+            sys.exit(0)
 
     else:
         parser.print_help()

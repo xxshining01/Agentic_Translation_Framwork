@@ -27,7 +27,21 @@ import urllib.request
 import urllib.error
 import hashlib
 import re
-from typing import Dict, Any, List, Set, Tuple
+from typing import Dict, Any, List, Set, Tuple, Optional
+
+_SRC_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+if _SRC_DIR not in sys.path:
+    sys.path.insert(0, _SRC_DIR)
+
+from atf.tools.watchdog_telemetry import (
+    EXIT_CODE_API_BRIDGE_ERROR,
+    EXIT_CODE_SYSTEM_CRASH,
+    classify_exception,
+    format_exception_detail,
+    report_bridge_response,
+    report_command_finish,
+    report_progress,
+)
 
 if sys.stdout and hasattr(sys.stdout, "reconfigure"):
     try:
@@ -1170,6 +1184,32 @@ def archive_non_target_profiles(output_profiles_dir: str, active_whitelist: Set[
     return archived
 
 
+def collect_characters_with_self(
+    triad_map: Dict[str, Any],
+    alias_lower_to_canonical: Optional[Dict[str, str]] = None,
+    active_leader: str = "",
+    min_self_lines: int = 5,
+) -> Set[str]:
+    """รวบรวมรายชื่อตัวละครที่มีบทพูด/ความคิดกับ Self อย่างมีนัยสำคัญจาก triad_resolution_map.json"""
+    alias_map = alias_lower_to_canonical or {}
+    counts: Dict[str, int] = {}
+    chars_with_self: Set[str] = set()
+    if active_leader:
+        chars_with_self.add(alias_map.get(active_leader.lower(), active_leader))
+    for entry in (triad_map or {}).values():
+        if not isinstance(entry, dict):
+            continue
+        if entry.get("listener") == "Self" or entry.get("role") == "Monologue":
+            spk = (entry.get("speaker") or "").strip()
+            if spk and spk not in ("Narrator", "System", "Unknown", "???"):
+                canon = alias_map.get(spk.lower(), spk)
+                counts[canon] = counts.get(canon, 0) + 1
+    for canon, cnt in counts.items():
+        if cnt >= min_self_lines:
+            chars_with_self.add(canon)
+    return chars_with_self
+
+
 def synthesize_and_save_profiles(
     master_profiles: Dict[str, Any],
     whitelist_names: Set[str],
@@ -1177,6 +1217,7 @@ def synthesize_and_save_profiles(
     output_profiles_dir: str,
     taxonomy: Dict[str, Any] = None,
     canonical_alias_details: Dict[str, Dict[str, List[str]]] = None,
+    chars_with_self: Optional[Set[str]] = None,
 ) -> int:
     """
     ประกอบและบันทึก Character Profiles ลงดิสก์แบบ Pure Universal Data-Driven 100%
@@ -1313,6 +1354,36 @@ def synthesize_and_save_profiles(
                 "intimacy": intimacy,
                 "power_dynamic": power_dynamic,
                 "speech_style": pair_speech
+            })
+
+        # เพิ่มความสัมพันธ์หมวด "Self" เฉพาะตัวละครที่มีบทพูด/ความคิดกับตัวเองจริง (ไม่ใส่ให้ตัวละครที่ไม่มี Self)
+        should_have_self = (name in chars_with_self) if chars_with_self is not None else False
+        if should_have_self and not any(r.get("target_name") == "Self" for r in rels_output):
+            self_f_lvl = 1 if base_f_lvl <= 2 else base_f_lvl
+            self_speech = derive_pronouns_from_taxonomy(
+                speaker_gender=gender,
+                speaker_age=age,
+                target_gender=gender,
+                target_age=age,
+                target_number="SINGULAR",
+                roles=["ROLE_SELF"] + base_roles,
+                intimacy="INT_INTIMATE",
+                formality_level=self_f_lvl,
+                power_dynamic="DYN_EQUAL",
+                affinity=base_affinity,
+                taxonomy=taxonomy
+            )
+            self_speech.pop("target_pronoun", None)
+            self_speech.pop("third_person_pronoun", None)
+            self_speech["ending_particle"] = ""
+            rels_output.append({
+                "target_name": "Self",
+                "target_th_name": "ตัวเอง",
+                "roles": ["ROLE_SELF"],
+                "affinity": "AFF_NEUTRAL",
+                "intimacy": "INT_INTIMATE",
+                "power_dynamic": "DYN_EQUAL",
+                "speech_style": self_speech
             })
 
         # Universal Deterministic Character ID
@@ -1459,6 +1530,7 @@ def main():
     parser.add_argument("--dry-run", action="store_true", help="Preview filtered whitelist, alias consolidation map, and planned batch count without calling Bridge")
     parser.add_argument("--fresh", "--reset-checkpoint", dest="fresh", action="store_true", help="Backup existing checkpoint and restart v7.1 analysis from batch 1")
     parser.add_argument("--max-lines", type=int, default=300, help="Max dialogue lines per full-scene batch (default: 300, zero truncation)")
+    parser.add_argument("--skip-bio", action="store_true", help="Skip automatic Stage 3d-3 bio & relationship description enrichment after profile synthesis")
     cli_args, _ = parser.parse_known_args()
 
     max_lines_cfg = max(40, cli_args.max_lines)
@@ -1569,6 +1641,12 @@ def main():
             }, cf, ensure_ascii=False, indent=2)
         os.replace(tmp_cp, checkpoint_file)
 
+    chars_with_self = collect_characters_with_self(
+        triad_map,
+        alias_lower_to_canonical=alias_lower_to_canonical,
+        active_leader=scenes_data.get("active_party_leader", ""),
+    )
+
     # หากสั่ง --resynthesize-only หรือทำครบทุก Scene Batch แล้ว ให้สังเคราะห์ลงดิสก์ทันทีโดยไม่ต้องเปิด Bridge
     pending_batches = [b for b in scene_batches if b["batch_id"] not in completed_batch_ids]
     if cli_args.resynthesize_only or (not pending_batches and master_profiles):
@@ -1580,6 +1658,7 @@ def main():
             profiles_dir,
             taxonomy=taxonomy_data,
             canonical_alias_details=canonical_alias_details,
+            chars_with_self=chars_with_self,
         )
         print(f"🎉 [Stage 2 Complete] สังเคราะห์ Character Profiles สำเร็จ {saved_count} โปรไฟล์!")
         print(f"   - Profiles Directory : {profiles_dir}\n")
@@ -1610,6 +1689,7 @@ def main():
             sys_prompt, usr_prompt = build_scene_prompt(batch, canonical_alias_details=canonical_alias_details)
             try:
                 raw_response = call_chatgpt_api(usr_prompt, system_prompt=sys_prompt, bridge_url=BRIDGE_URL)
+                report_bridge_response(raw_response, batch_id=b_id, command="prepare-profiles")
                 scene_result = extract_json_object(raw_response)
                 if not isinstance(scene_result.get("characters"), dict):
                     raise ValueError("Missing 'characters' object in JSON response.")
@@ -1679,13 +1759,22 @@ def main():
                 profiles_dir,
                 taxonomy=taxonomy_data,
                 canonical_alias_details=canonical_alias_details,
+                chars_with_self=chars_with_self,
             )
             print(f"    ✅ [Scene OK] บันทึก Checkpoint & อัปเดตโปรไฟล์เรียบร้อย ({saved_count} ตัวละคร | เสร็จแล้ว {len(completed_batch_ids)}/{len(scene_batches)})")
+            report_progress(batches_done=len(completed_batch_ids), batch_id=b_id, command="prepare-profiles")
         except Exception as fatal_err:
+            cat = classify_exception(fatal_err)
             print(f"\n❌ [ABORT - NO SKIP GUARANTEE] หยุดทำงานเพื่อป้องกันการข้ามข้อมูลที่ฉาก {b_id}: {fatal_err}")
             print(f"   💾 ความคืบหน้าก่อนหน้าทั้งหมดถูกบันทึกไว้แล้วที่: {checkpoint_file}")
             print("   👉 สามารถสั่งรัน 'python atf.py prepare-profiles' ซ้ำเพื่อ Resume ต่อจากจุดนี้ได้ทันที")
-            sys.exit(1)
+            report_command_finish(
+                status=cat,
+                error_category=cat,
+                error_detail=format_exception_detail(fatal_err),
+                command="prepare-profiles",
+            )
+            sys.exit(EXIT_CODE_API_BRIDGE_ERROR if cat == "api_bridge_error" else EXIT_CODE_SYSTEM_CRASH)
 
     print("\n" + "=" * 80)
     print("🎉 [Analysis Completed] วิเคราะห์บทสนทนาครบทุกซีน (Zero Truncation) และสังเคราะห์ Character Profiles สำเร็จ 100%!")
@@ -1694,6 +1783,16 @@ def main():
     print(f"   - Checkpoint File    : {checkpoint_file}")
     print(f"   - Analysis Log File  : {log_file}")
     print("=" * 80)
+
+    if not cli_args.skip_bio:
+        print("\n📝 [Auto-Chain Stage 3d-3] กำลังสรุป character_description / relationship_description และตรวจเทียบ Key...")
+        from atf.tools.enrich_profile_bios import main as enrich_bios_main
+        orig_argv = sys.argv
+        try:
+            sys.argv = ["enrich_profile_bios.py"]
+            enrich_bios_main()
+        finally:
+            sys.argv = orig_argv
 
 
 if __name__ == "__main__":

@@ -8,6 +8,9 @@
 - [1. สิ่งที่ต้องเตรียมพร้อม (Prerequisites)](#1-สิ่งที่ต้องเตรียมพร้อม-prerequisites)
 - [2. ผังขั้นตอนการทำงานครบวงจร (Complete Pipeline Workflow)](#2-ผังขั้นตอนการทำงานครบวงจร-complete-pipeline-workflow)
 - [3. ขั้นตอนที่ 1: ตั้งค่าพื้นที่ทำงานและโปรเจกต์ (Workspace & Manifest Setup)](#3-ขั้นตอนที่-1-ตั้งค่าพื้นที่ทำงานและโปรเจกต์-workspace--manifest-setup)
+  - [3.0 สำหรับ RPG Maker: สกัดข้อความ UI จากปลั๊กอิน (`extract_game_plugins.py`)](#30-สำหรับ-rpg-maker-สกัดข้อความ-ui-จากปลั๊กอิน-extract_game_pluginspy)
+  - [3.1 การจับคู่ตำแหน่งไฟล์และสร้าง Project Manifest (`atf.py setup`)](#31-การจับคู่ตำแหน่งไฟล์และสร้าง-project-manifest-atfpy-setup)
+  - [3.2 สำหรับ Ren'Py: ตรวจสอบและครอบ `_("...")` + Generate Translations (`prepare-audit`)](#32-สำหรับ-renpy-ตรวจสอบและครอบ-_-และ-generate-translations-prepare-audit)
 - [4. ขั้นตอนที่ 2: เชื่อมต่อ ChatGPT Web Bridge (Web Bridge Setup)](#4-ขั้นตอนที่-2-เชื่อมต่อ-chatgpt-web-bridge-web-bridge-setup)
 - [5. ขั้นตอนที่ 3: เตรียมข้อมูลบทสนทนาและบริบทเกม (Preparation Pipeline & Table Maintenance)](#5-ขั้นตอนที่-3-เตรียมข้อมูลบทสนทนาและบริบทเกม-preparation-pipeline--table-maintenance)
   - [5.1 รันเตรียมข้อมูลแบบอัตโนมัติครบ 8 ขั้นตอน (One-Command Automation - แนะนำ)](#51-รันเตรียมข้อมูลแบบอัตโนมัติครบ-8-ขั้นตอน-one-command-automation---แนะนำ)
@@ -15,7 +18,7 @@
   - [5.3 การล้างและบำรุงรักษาตารางแปล (`clean-table`)](#53-การล้างและบำรุงรักษาตารางแปล-clean-table)
 - [6. ขั้นตอนที่ 4: สั่งรันการแปลเกม (Translation Runner)](#6-ขั้นตอนที่-4-สั่งรันการแปลเกม-translation-runner)
 - [7. ขั้นตอนที่ 5: ตรวจสอบคุณภาพและความสมบูรณ์ 8 มิติ (8D LQA Audit & Verification)](#7-ขั้นตอนที่-5-ตรวจสอบคุณภาพและความสมบูรณ์-8-มิติ-8d-lqa-audit--verification)
-- [8. ขั้นตอนที่ 6: ฉีดคำแปลและแพตช์คืนเกม (Game Patch Deployment)](#8-ขั้นตอนที่-6-ฉีดคำแปลและแพตช์คืนเกม-game-patch-deployment)
+- [8. ขั้นตอนที่ 6: ส่งออกแพตช์และแพ็กเกจม็อดคืนเกม (Game Patch & Mod Deployment)](#8-ขั้นตอนที่-6-ส่งออกแพตช์และแพ็กเกจม็อดคืนเกม-game-patch--mod-deployment)
 - [9. ตารางสรุปคำสั่งด่วน (Command Cheat Sheet)](#9-ตารางสรุปคำสั่งด่วน-command-cheat-sheet)
 
 ---
@@ -29,9 +32,13 @@
      ```bash
      pip install -r requirements.txt
      ```
+   - *(สำหรับ Ren'Py Mod Packager)* หากต้องการให้ `export` คอมไพล์ `Thai_mod_Uninstall.exe` อัตโนมัติ ให้ติดตั้ง PyInstaller ด้วย: `pip install pyinstaller`
 3. **เว็บเบราว์เซอร์** (Chrome, Edge หรือ Brave)
 4. **ส่วนขยาย Tampermonkey** (ติดตั้งจาก [tampermonkey.net](https://www.tampermonkey.net/))
 5. **บัญชี OpenAI ChatGPT** (เข้าสู่ระบบที่ [chatgpt.com](https://chatgpt.com))
+6. **สำหรับโปรเจกต์ Ren'Py เพิ่มเติม:**
+   - **Ren'Py SDK** (สำหรับสั่ง `Generate Translations` สร้างโฟลเดอร์ `game/tl/Thai/`)
+   - *(ทางเลือก)* ไฟล์ภาพหน้าปก Donate ชื่อ `CoffeeMe_Donation.jpg` วางไว้ที่ Root Directory ของ ATF สำหรับฝังหน้าต่าง Splash ก่อนเข้าเกมในขั้นตอน `export`
 
 ---
 
@@ -39,25 +46,28 @@
 
 ```mermaid
 flowchart TD
-    Setup["1. Setup Workspace<br/>(Game Dir, CSV, Output)"] --> Bridge["2. ChatGPT Web Bridge<br/>(Userscript on chatgpt.com)"]
+    Setup["1. Setup Workspace<br/>(python atf.py setup)<br/>Auto-detect RPG Maker / Ren'Py"] --> PreRenpy{"เป็นเกม Ren'Py?"}
+    PreRenpy -- ใช่ --> Audit["1b. Ren'Py Pre-SDK Audit<br/>(python atf.py prepare-audit)<br/>+ Ren'Py SDK Generate Translations"]
+    PreRenpy -- ไม่ใช่ --> Bridge["2. ChatGPT Web Bridge<br/>(python atf.py bridge)"]
+    Audit --> Bridge
     Bridge --> Prep["3. Automated Preparation<br/>(python atf.py prepare-all)"]
     subgraph Prep_Detail["รายละเอียดการเตรียมข้อมูล"]
-        P1["Scan Speakers"] --> P2["Master Glossary & Whitelist"]
-        P2 --> P3["Scene Packets & Choice Pair"]
+        P1["Scan Speakers / Scenes"] --> P2["Master Glossary & Whitelist"]
+        P2 --> P3["Triad & Scene Packets"]
         P3 --> P4["Profiles & Demographic Matrix"]
         P4 --> P5["10-Column Localization Table<br/>(Triad & Game Shielding)"]
     end
     Prep --> Trans["4. Translation Execution<br/>(python atf.py translate)"]
-    Trans --> Audit["5. 8D LQA & Ground Truth Audit<br/>(python atf.py verify)"]
-    Audit --> Patch["6. Game Patch Deployment<br/>(Plugins UI + Final CSV Patch)"]
+    Trans --> AuditLQA["5. 8D LQA & Ground Truth Audit<br/>(python atf.py verify)"]
+    AuditLQA --> Patch["6. Patch / Mod Deployment<br/>(python atf.py export)<br/>RPGM: CSV + plugins.js | Ren'Py: tl/*.rpy + Mod ZIP"]
 ```
 
 ---
 
 ## 3. ขั้นตอนที่ 1: ตั้งค่าพื้นที่ทำงานและโปรเจกต์ (Workspace & Manifest Setup)
 
-### 3.0 ขั้นตอนเตรียมไฟล์: สกัดข้อความ UI จากปลั๊กอิน (`extract_game_plugins.py`)
-> 💡 **สำหรับโปรเจกต์เกมใหม่ที่ยังไม่มีไฟล์ `plugins_texts.csv`:**  
+### 3.0 สำหรับ RPG Maker: สกัดข้อความ UI จากปลั๊กอิน (`extract_game_plugins.py`)
+> 💡 **สำหรับโปรเจกต์ RPG Maker ใหม่ที่ยังไม่มีไฟล์ `plugins_texts.csv`:** *(โปรเจกต์ Ren'Py ข้ามขั้นตอนนี้ไปทำข้อ 3.1 ได้เลย)*  
 > คุณสามารถใช้เครื่องมือสกัดอิสระ (Standalone Extractor) เพื่อดึงข้อความเมนู UI จากทุกไฟล์ใน `/js` (`plugins.js` และ `plugins/*.js`) ออกมาเป็นไฟล์ตารางก่อนเริ่มโปรเจกต์:
 
 - **PowerShell / CMD:**
@@ -73,13 +83,12 @@ flowchart TD
 
 ### 3.1 การจับคู่ตำแหน่งไฟล์และสร้าง Project Manifest (`atf.py setup`)
 
-เครื่องมือตั้งค่าจะค้นหาและจับคู่ตำแหน่งไฟล์ของเกมอัตโนมัติ:
-- โฟลเดอร์เกมเป้าหมาย (`Game Directory` เช่น โฟลเดอร์เกมใหม่ของคุณ)
-- โฟลเดอร์ข้อมูลเกม (`Game Data Directory` เช่น `www/data` หรือ `data`)
-- สคริปต์ปลั๊กอิน (`www/js/plugins.js` หรือ `js/plugins.js`)
-- ไฟล์ตารางข้อความต้นฉบับบทสนทนา (`raw_pre_csv` ที่รวมมาจาก Translator++)
-- ไฟล์ตารางข้อความ UI ปลั๊กอิน (`legacy_plugin_csv` เช่น `data/plugins_texts.csv` ที่เพิ่งสกัดได้)
-- โฟลเดอร์ผลลัพธ์ (`output_dir`)
+เครื่องมือตั้งค่าจะตรวจจับเอนจิน (`rpgm` หรือ `renpy`) และค้นหาตำแหน่งไฟล์ของเกมอัตโนมัติ:
+- **กรณี RPG Maker (`engine: "rpgm"`):**
+  - โฟลเดอร์เกมเป้าหมาย, โฟลเดอร์ `www/data` หรือ `data`, สคริปต์ `plugins.js`, ไฟล์ตารางข้อความต้นฉบับ (`raw_pre_csv`), ไฟล์ `plugins_texts.csv`, และโฟลเดอร์ผลลัพธ์ (`output_dir`)
+- **กรณี Ren'Py (`engine: "renpy"`):**
+  - โฟลเดอร์เกมหลัก และระบบจะตรวจหาโฟลเดอร์ `game/` (`renpy_game_dir`) และ `game/tl/Thai/` (`renpy_tl_dir`) อัตโนมัติ โดย**ไม่จำเป็นต้องมี `raw_pre_csv`**
+  - โฟลเดอร์ผลลัพธ์ (`output_dir`)
 
 ### คำสั่งรันตั้งค่า Workspace:
 - **PowerShell:**
@@ -91,6 +100,18 @@ flowchart TD
   python atf.py setup
   ```
 *ผลลัพธ์:* ระบบจะบันทึกการตั้งค่าทั้งหมดลงใน `data/project_manifest.json` ซึ่งทุกโมดูลในระบบจะใช้เป็นค่าอ้างอิงอัตโนมัติ
+
+---
+
+### 3.2 สำหรับ Ren'Py: ตรวจสอบและครอบ `_("...")` + Generate Translations (`prepare-audit`)
+> 💡 **เฉพาะเอนจิน Ren'Py:** ก่อนรัน `prepare-all` แนะนำให้เตรียมสคริปต์ `.rpy` ของเกมให้พร้อมแปล 100% ตามลำดับนี้:
+1. *(แนะนำ)* เพิ่มปุ่มเลือกภาษาไทยใน `game/screens.rpy` (เช่น `textbutton _("Thai") action Language("Thai")`) เพื่อให้ผู้เล่นสลับภาษาในหน้า Preferences ได้
+2. รันสคริปต์ตรวจสอบและครอบ `_("...")` ให้ข้อความ UI/Screen ที่ตกหล่นในไฟล์ `.rpy`:
+   - **ตรวจดูรายงานอย่างเดียว (ยังไม่แก้ไฟล์):** `python atf.py prepare-audit --audit-only`
+   - **ตรวจและครอบ `_("...")` พร้อมสำรองไฟล์ต้นฉบับอัตโนมัติ:** `python atf.py prepare-audit`
+   *(ไฟล์ต้นฉบับก่อนแก้จะถูกสำรองไว้ที่ `<output_dir>/backups/scripts/` เพื่อใช้รวมและคืนค่าใน Mod Package)*
+3. เปิด **Ren'Py SDK** เลือกโปรเจกต์เกม แล้วกด **Generate Translations** โดยตั้งชื่อภาษาเป็น `Thai` เพื่อให้ได้ไฟล์ `game/tl/Thai/*.rpy` ครบทั้งเกม
+4. หากเพิ่งสร้าง `game/tl/Thai/` ใหม่หลังจากรัน `setup` ไปแล้ว ให้ตรวจสอบใน `data/project_manifest.json` ว่า `renpy_tl_dir` ชี้ไปยัง `.../game/tl/Thai` ถูกต้องแล้ว (หรือรัน `python atf.py setup` ซ้ำอีกครั้ง)
 
 ---
 
@@ -122,7 +143,7 @@ flowchart TD
 การเตรียมข้อมูลของระบบถูกออกแบบให้เป็น **การวิเคราะห์บริบทเกมอัตโนมัติแท้จริง (True Universal Game Analyzer)** โดยแบ่งออกเป็น 8 ขั้นตอนย่อยอย่างเป็นระบบ ปราศจาก Hardcode ข้อมูลเกมเก่า 100%:
 
 ### 5.1 รันเตรียมข้อมูลแบบอัตโนมัติครบ 8 ขั้นตอน (One-Command Automation - แนะนำ)
-คำสั่งเดียวจะรันต่อเนื่องครบทั้ง 8 ขั้นตอนหลัก (3a ถึง 3h):
+คำสั่งเดียวจะรันต่อเนื่องครบทั้ง 8 ขั้นตอนหลัก (3a ถึง 3h) โดย**รองรับทั้งเอนจิน RPG Maker และ Ren'Py อัตโนมัติ**ตามค่า `engine` ใน `project_manifest.json`:
 - **PowerShell / CMD:**
   ```bash
   python atf.py prepare-all
@@ -279,9 +300,9 @@ flowchart TD
 
 ---
 
-## 8. ขั้นตอนที่ 6: ฉีดคำแปลและแพตช์คืนเกม (Game Patch Deployment)
+## 8. ขั้นตอนที่ 6: ส่งออกแพตช์และแพ็กเกจม็อดคืนเกม (Game Patch & Mod Deployment)
 
-### 8.1 สกัดและฉีดคำแปล UI เมนูของปลั๊กอิน (`plugins.js`):
+### 8.1 สำหรับ RPG Maker: สกัดและฉีดคำแปล UI เมนูของปลั๊กอิน (`plugins.js`):
 - **สกัด UI Strings จากปลั๊กอิน:**
   ```bash
   python atf.py plugins --extract
@@ -292,7 +313,7 @@ flowchart TD
   ```
   *(ระบบจะสร้างไฟล์แบ็กอัป `plugins.js.backup_plugin_<timestamp>.js` ป้องกันความเสียหายอัตโนมัติ)*
 
-### 8.2 ส่งออกไฟล์ตารางแปลสำหรับแพตช์เกม (Final CSV Export):
+### 8.2 สำหรับ RPG Maker: ส่งออกไฟล์ตารางแปลสำหรับแพตช์เกม (Final CSV Export):
 ส่งออกไฟล์ CSV พร้อมนำไป Import ผ่าน Translator++ หรือ Tool ฉีดแพตช์ของ Game Engine:
 - **PowerShell:**
   ```powershell
@@ -303,26 +324,55 @@ flowchart TD
   python atf.py export
   ```
 
+### 8.3 สำหรับ Ren'Py: แปลภาพข้อความ (`images`) และสร้างแพ็กเกจ Mod (`.rpy` + Mod ZIP):
+1. **แปลภาพที่มีตัวอักษรในเกมด้วย Photoshop (ทางเลือก):**
+   - สแกนหาภาพที่มีข้อความด้วย OCR และคัดลอกไปยัง `<output_dir>/images_for_photoshop/`:
+     ```bash
+     python atf.py images --scan
+     ```
+   - เมื่อแก้ไขภาพเสร็จแล้ว ส่งภาพกลับเข้า `game/tl/<lang>/` (สลับภาพตามภาษาอัตโนมัติ):
+     ```bash
+     python atf.py images --push
+     ```
+2. **ส่งออกคำแปล `.rpy` และสร้างแพ็กเกจ Mod พร้อมตัวถอนการติดตั้ง (`export`):**
+   - **PowerShell:**
+     ```powershell
+     python atf.py export
+     ```
+   - **CMD:**
+     ```cmd
+     python atf.py export
+     ```
+   - **ผลลัพธ์การทำงานอัตโนมัติสำหรับ Ren'Py:**
+     1. สำรองโฟลเดอร์ `tl` ต้นฉบับไว้ที่ `<output_dir>/backups/tl_<timestamp>`
+     2. ซ่อมแซมชื่อเฉพาะจาก `tlas_glossary.json` และฉีดคำแปลจาก `_repaired.csv` (หรือ `_enriched.csv`) กลับเข้า `game/tl/Thai/*.rpy`
+     3. ติดตั้งฟอนต์ภาษาไทย (`LeelawUI.ttf`, `leelawdb.ttf`) และสร้าง `atf_thai_font.rpy` สำหรับสลับฟอนต์ 1:1
+     4. ฝังสคริปต์หน้าต่าง Donate Splash (จาก `CoffeeMe_Donation.jpg` ใน Root Directory) ลงใน `options.rpy`
+     5. รวบรวมไฟล์ Mod ทั้งหมด (รวมถึงไฟล์ที่แก้ไขอย่าง `screens.rpy`, `phone.rpy`, `script/replay.rpy`, `script/gallery.rpy` และไฟล์ใน `backups/scripts/`), คอมไพล์ **`Thai_mod_Uninstall.exe`** (ลบ Mod ทั้งหมด, คืนค่าไฟล์ต้นฉบับ และลบตัวเองทิ้งทันทีเมื่อเสร็จสิ้น), และแพ็กเป็น **`<output_dir>/<GameName>_thai_mod (by Kotoba Works).zip`** พร้อมนำไป Extract ทับโฟลเดอร์เกมต้นฉบับได้ทันที
+
 ---
 
 ## 9. ตารางสรุปคำสั่งด่วน (Command Cheat Sheet)
 
 | ขั้นตอน | งานที่ทำ | คำสั่งหลัก (และ Aliases) |
 | :---: | :--- | :--- |
-| **0.1** | **สกัดข้อความ UI จากปลั๊กอินเกมใหม่** | `python extract_game_plugins.py` |
+| **0.1** | *[RPGM]* สกัดข้อความ UI จากปลั๊กอินเกมใหม่ | `python extract_game_plugins.py` |
 | **0.2** | เปิดสะพานเชื่อมต่อ ChatGPT (พอร์ต 8765) | `python atf.py bridge` |
-| **1** | ตั้งค่า Workspace & Manifest | `python atf.py setup` |
+| **1** | ตั้งค่า Workspace & Manifest (Auto-detect RPGM/Ren'Py) | `python atf.py setup` |
+| **1.1** | *[Ren'Py]* ตรวจและครอบ `_("...")` ก่อน SDK Generate Translations | `python atf.py prepare-audit` *(หรือ `--audit-only`)* |
 | **2** | **เตรียมข้อมูลทั้ง 8 ขั้นตอนในคำสั่งเดียว** | `python atf.py prepare-all` |
 | 2.1 | [3a] สกัด Scene Packets & Event Flow | `python atf.py prepare-scenes` *(Alias: `packets`)* |
 | 2.2 | [3b] สกัด Entity Master Glossary | `python atf.py prepare-glossary` *(Alias: `glossary`)* |
 | 2.3 | [3b.2] แปลชื่อ/คำศัพท์ใน Glossary ด้วย AI | `python atf.py translate-glossary` *(Alias: `glossary-ai`)* |
-| 2.4 | [3c] คัดกรอง Character Whitelist | `python atf.py prepare-whitelist` *(Alias: `scan`)* |
-| 2.5 | [3d-1] วิเคราะห์ Conversational Triad ด้วย AI | `python atf.py prepare-triad` *(Alias: `triad`)* |
-| 2.6 | [3d-2] สังเคราะห์ Character Profiles ด้วย AI | `python atf.py prepare-profiles` |
-| 2.7 | [3e] สร้างตารางสรรพนามคู่สนทนา & Matrix | `python atf.py prepare-matrix` *(Alias: `matrix`)* |
-| 2.8 | [3f] สกัด SFX & Custom Dictionary Glossary | `python atf.py prepare-sfx-dic` |
-| 2.9 | [3g] สร้างตารางแปล 10 มิติ (`_enriched.csv`) | `python atf.py prepare-table` *(Alias: `build-table`)* |
-| 2.10 | [3h] สร้าง `taxonomy.json` ประจำเกม | `python atf.py prepare-taxonomy` |
+| 2.4 | [3b+] สแกนหาชื่อเล่น/ชื่อเต็ม/คำสะกดต่างของตัวละคร | `python atf.py prepare-aliases` *(Alias: `aliases`)* |
+| 2.5 | [3c] คัดกรอง Character Whitelist | `python atf.py prepare-whitelist` *(Alias: `scan`)* |
+| 2.6 | [3d-1] วิเคราะห์ Conversational Triad ด้วย AI | `python atf.py prepare-triad` *(Alias: `triad`)* |
+| 2.7 | [3d-2] สังเคราะห์ Character Profiles ด้วย AI | `python atf.py prepare-profiles` |
+| 2.8 | [3d-3] สรุปคำอธิบายตัวละคร/ความสัมพันธ์ภาษาไทย | `python atf.py enrich-profiles` |
+| 2.9 | [3e] สร้างตารางสรรพนามคู่สนทนา & Matrix | `python atf.py prepare-matrix` *(Alias: `matrix`)* |
+| 2.10 | [3f] สกัด SFX & Custom Dictionary Glossary | `python atf.py prepare-sfx-dic` |
+| 2.11 | [3g] สร้างตารางแปล 10 มิติ (`_enriched.csv`) | `python atf.py prepare-table` *(Alias: `build-table`)* |
+| 2.12 | [3h] สร้าง `taxonomy.json` ประจำเกม | `python atf.py prepare-taxonomy` |
 | **3.1** | ทำความสะอาด/ซ่อมแซมแถวคำแปลที่ผิดพลาด | `python atf.py clean-table` |
 | **3.2** | ล้างผลแปลทั้งหมดเพื่อเริ่มแปลใหม่จาก 0 | `python atf.py clean-table --reset-all` |
 | **4.1** | ทดสอบแปลออฟไลน์ (Dry Run) | `python atf.py translate --dry-run` |
@@ -332,6 +382,8 @@ flowchart TD
 | **4.5** | แปลเฉพาะ Plugins UI | `python atf.py translate --plugins` |
 | **4.6** | ล้าง Checkpoint แล้วเริ่มแปลใหม่ | `python atf.py translate --reset-checkpoint` |
 | **5** | ตรวจสอบคุณภาพ LQA 8 มิติ | `python atf.py verify` |
-| **6.1** | สกัดข้อความ UI จาก `plugins.js` สู่ CSV | `python atf.py plugins --extract` |
-| **6.2** | ฉีดคำแปล UI คืน `plugins.js` ของเกม | `python atf.py plugins --inject` |
-| **7** | ส่งออกไฟล์แปลพร้อมแพตช์คืนเกม | `python atf.py export` |
+| **6.1** | *[RPGM]* สกัดข้อความ UI จาก `plugins.js` สู่ CSV | `python atf.py plugins --extract` |
+| **6.2** | *[RPGM]* ฉีดคำแปล UI คืน `plugins.js` ของเกม | `python atf.py plugins --inject` |
+| **6.3** | *[Ren'Py]* สแกน/ส่งภาพที่มีตัวอักษรสำหรับ Photoshop | `python atf.py images --scan` / `python atf.py images --push` |
+| **7** | ส่งออกผลลัพธ์ (`RPGM`: CSV / `Ren'Py`: `.rpy` + Mod ZIP) | `python atf.py export` |
+| **8** | เฝ้าดูสถานะงานแปล/ระบบอัตโนมัติ | `python atf.py watchdog` |

@@ -618,24 +618,27 @@ class GlossaryScanner:
             info["target_pronoun"] = bss.get("target_pronoun", "")
             info["third_person_pronoun"] = bss.get("third_person_pronoun", "")
             info["ending_particle"] = bss.get("ending_particle", "")
+            info["formality_level"] = int(bss.get("formality_level", 2) or 2)
 
             speaker_persona = self._infer_persona(pdata)
 
             # ตรวจสอบความสัมพันธ์เฉพาะคู่กับ context_characters จาก Specific Pairwise Rules
             if self.specific_pair_rules and context_characters:
                 for rule in self.specific_pair_rules:
-                    if rule.get("speaker") == name and rule.get("listener") in context_characters and rule.get("listener") != name:
-                        tgt_name = rule.get("listener")
+                    tgt_name = rule.get("listener", "")
+                    if rule.get("speaker") == name and (tgt_name in context_characters or tgt_name == "Self") and tgt_name != name:
                         sp = rule.get("speech_style", {})
                         if sp and not any(r["target"] == tgt_name for r in info["pair_rules"]):
                             tgt_self = sp.get("self_pronoun") or info["self_pronoun"]
                             tgt_target = sp.get("target_pronoun") or ""
-                            tgt_end = sp.get("ending_particle") or info["ending_particle"]
+                            tgt_end = sp.get("ending_particle", info["ending_particle"])
+                            tgt_f = int(sp.get("formality_level", info["formality_level"]) or info["formality_level"])
                             info["pair_rules"].append({
                                 "target": tgt_name,
                                 "self_pronoun": tgt_self,
                                 "target_pronoun": tgt_target,
-                                "ending_particle": tgt_end
+                                "ending_particle": tgt_end,
+                                "formality_level": tgt_f,
                             })
 
             # ตรวจสอบเพิ่มเติมจาก relationships ภายในตัว Profile เอง
@@ -645,18 +648,20 @@ class GlossaryScanner:
 
             for rel in raw_rels:
                 tgt_name = rel.get("target_name", "")
-                if tgt_name in context_characters and tgt_name != name:
+                if (tgt_name in context_characters or tgt_name == "Self") and tgt_name != name:
                     if not any(r["target"] == tgt_name for r in info["pair_rules"]):
                         sp = rel.get("speech_style", {}) or rel.get("specific_speech", {})
                         if sp:
                             tgt_self = sp.get("self_pronoun") or info["self_pronoun"]
                             tgt_target = sp.get("target_pronoun") or ""
-                            tgt_end = sp.get("ending_particle") or info["ending_particle"]
+                            tgt_end = sp.get("ending_particle", info["ending_particle"])
+                            tgt_f = int(sp.get("formality_level", info["formality_level"]) or info["formality_level"])
                             info["pair_rules"].append({
                                 "target": tgt_name,
                                 "self_pronoun": tgt_self,
                                 "target_pronoun": tgt_target,
-                                "ending_particle": tgt_end
+                                "ending_particle": tgt_end,
+                                "formality_level": tgt_f,
                             })
 
             # ตรวจสอบตัวละครคู่สนทนาที่ยังไม่มี Pair Rule: ทำ Dynamic Identity Demographic Resolution
@@ -737,6 +742,22 @@ class GlossaryScanner:
                 distinct_parts.append(f"`{elongated_samples[0]}`,`{elongated_samples[1]}` (+{len(elongated_samples) - 2} elongated)")
 
         return ", ".join(distinct_parts)
+
+    @staticmethod
+    def _format_ending_particle_rule(ep: str, formality_level: int, gender_str: str, is_self: bool = False) -> str:
+        """สร้างกฎกำกับคำลงท้ายแบบสั้นกระชับตามระดับความสุภาพและเพศของตัวละคร"""
+        if is_self:
+            return "ท้าย=ไม่มี (ห้ามใส่หางเสียง เว้นแต่ขอโทษ/ขอบคุณบุคคลที่ 3)"
+        ep_clean = (ep or "").strip()
+        if ep_clean:
+            return f"ท้าย=**{ep_clean}** (ห้ามสลับใช้ จ้ะ/ครับ/ค่ะ นอกกรอบ)"
+        g_up = (gender_str or "").upper()
+        polite_word = "ค่ะ" if ("หญิง" in gender_str or "FEMALE" in g_up) else ("ครับ" if ("ชาย" in gender_str or "MALE" in g_up) else "ครับ/ค่ะ")
+        if formality_level <= 1:
+            return "ท้าย=ไม่มี (หลีกเลี่ยง ครับ/ค่ะ/จ้ะ)"
+        if formality_level == 2:
+            return f"ท้าย=ไม่มี (ห้ามใช้ จ้ะ; ใช้ {polite_word} ได้เฉพาะจุดที่จำเป็น)"
+        return f"ท้าย={polite_word} (ห้ามใช้ จ้ะ)"
 
     def format_glossary_for_prompt(self, matched: Dict[str, Dict[str, Any]]) -> str:
         """
@@ -823,8 +844,10 @@ class GlossaryScanner:
                 pro_parts.append(f"บุรุษ3=**{cinfo['third_person_pronoun']}**")
             elif cinfo.get("pronoun_summary") and not pro_parts:
                 pro_parts.append(f"สรรพนาม={cinfo['pronoun_summary']}")
-            if cinfo.get("ending_particle"):
-                pro_parts.append(f"ท้าย=**{cinfo['ending_particle']}**")
+            base_f = int(cinfo.get("formality_level", 2) or 2)
+            pro_parts.append(self._format_ending_particle_rule(
+                cinfo.get("ending_particle", ""), base_f, cinfo.get("gender", ""), is_self=False
+            ))
 
             line_segments = [f"  * {name_hdr}{meta_str}"]
             if pro_parts:
@@ -840,10 +863,12 @@ class GlossaryScanner:
                     r_parts = []
                     if rule.get("self_pronoun"):
                         r_parts.append(f"ตัว=**{rule['self_pronoun']}**")
-                    if rule.get("target_pronoun"):
+                    if rule.get("target_pronoun") and tgt != "Self":
                         r_parts.append(f"เรียก=**{rule['target_pronoun']}**")
-                    if rule.get("ending_particle"):
-                        r_parts.append(f"ท้าย=**{rule['ending_particle']}**")
+                    r_f = int(rule.get("formality_level", base_f) or base_f)
+                    r_parts.append(self._format_ending_particle_rule(
+                        rule.get("ending_particle", ""), r_f, cinfo.get("gender", ""), is_self=(tgt == "Self")
+                    ))
                     if r_parts:
                         pair_chunks.append(f"`{tgt}`({', '.join(r_parts)})")
                 if pair_chunks:

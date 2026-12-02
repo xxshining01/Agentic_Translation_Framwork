@@ -223,7 +223,7 @@ class MessageCodeMasker:
 
         return tags
 
-    def unmask(self, masked_translated: str, expected_tags: Optional[List[str]] = None) -> UnmaskResult:
+    def unmask(self, masked_translated: str, expected_tags: Optional[List[str]] = None, engine: str = "rpgm") -> UnmaskResult:
         """
         Converts Semantic XML-like tags back to original game control codes.
         Performs Tag Parity Verification against expected_tags if provided.
@@ -283,11 +283,17 @@ class MessageCodeMasker:
 
         res = re.sub(r"<italic>(.*?)</italic>", _clean_italic_speaker, res, flags=re.DOTALL)
 
-        # 1. Reverse Paired Formatting: <italic>...</italic> -> \fi...\fi
-        res = re.sub(r"<italic>(.*?)</italic>", r"\\fi\1\\fi", res, flags=re.DOTALL)
+        is_renpy = (engine or "").strip().lower() == "renpy"
+        if is_renpy:
+            # Ren'Py ใช้ {i}...{/i} และ {b}...{/b}
+            res = re.sub(r"<italic>(.*?)</italic>", r"{i}\1{/i}", res, flags=re.DOTALL)
+            res = re.sub(r"<bold>(.*?)</bold>", r"{b}\1{/b}", res, flags=re.DOTALL)
+        else:
+            # 1. Reverse Paired Formatting: <italic>...</italic> -> \fi...\fi
+            res = re.sub(r"<italic>(.*?)</italic>", r"\\fi\1\\fi", res, flags=re.DOTALL)
 
-        # 2. Reverse Paired Formatting: <bold>...</bold> -> \fb...\fb
-        res = re.sub(r"<bold>(.*?)</bold>", r"\\fb\1\\fb", res, flags=re.DOTALL)
+            # 2. Reverse Paired Formatting: <bold>...</bold> -> \fb...\fb
+            res = re.sub(r"<bold>(.*?)</bold>", r"\\fb\1\\fb", res, flags=re.DOTALL)
 
         # 3. Reverse Paired Color: <color id="n">...</color> -> \C[n]...\C[0]
         res = re.sub(r"<color id=[\"']?(\d+)[\"']?>(.*?)</color>", r"\\C[\1]\2\\C[0]", res, flags=re.DOTALL)

@@ -102,38 +102,79 @@ def detect_defaults() -> Dict[str, str]:
 # ==============================================================================
 
 def validate_game_dir(game_dir: str) -> Tuple[bool, str, Dict[str, str]]:
-    """ตรวจสอบความสมบูรณ์ของโฟลเดอร์ตัวเกม RPG Maker"""
+    """ตรวจสอบความสมบูรณ์ของโฟลเดอร์ตัวเกม (รองรับทั้ง RPG Maker และ Ren'Py อัตโนมัติ)"""
     if not game_dir or not os.path.exists(game_dir):
         return False, "ไม่พบโฟลเดอร์เกมที่ระบุ", {}
 
+    # 1. ตรวจสอบ RPG Maker MV/MZ (www/data หรือ data ที่มี .json)
     data_dir = None
     for sub in ["www/data", "data"]:
         p = os.path.join(game_dir, sub.replace("/", os.sep))
         if os.path.exists(p) and os.path.isdir(p):
-            data_dir = p
-            break
+            json_files = [f for f in os.listdir(p) if f.endswith(".json")]
+            if json_files:
+                data_dir = p
+                break
 
-    if not data_dir:
-        return False, "ไม่พบโฟลเดอร์ 'data' หรือ 'www/data' ในตัวเกม", {}
+    if data_dir:
+        json_count = len([f for f in os.listdir(data_dir) if f.endswith(".json")])
+        plugins_js = None
+        for sub in ["www/js/plugins.js", "js/plugins.js"]:
+            p = os.path.join(game_dir, sub.replace("/", os.sep))
+            if os.path.exists(p):
+                plugins_js = p
+                break
 
-    json_count = len([f for f in os.listdir(data_dir) if f.endswith(".json")])
-    if json_count == 0:
-        return False, f"ไม่พบไฟล์ .json ใน {data_dir}", {}
+        subpaths = {
+            "engine": "rpgm",
+            "data_dir": data_dir,
+            "plugins_js": plugins_js or "",
+            "json_count": str(json_count)
+        }
+        status_msg = f"[RPG Maker] พบไฟล์ข้อมูลเกม {json_count} ไฟล์ JSON" + (" (มี plugins.js)" if plugins_js else " (ไม่มี plugins.js)")
+        return True, status_msg, subpaths
 
-    plugins_js = None
-    for sub in ["www/js/plugins.js", "js/plugins.js"]:
-        p = os.path.join(game_dir, sub.replace("/", os.sep))
-        if os.path.exists(p):
-            plugins_js = p
-            break
+    # 2. ตรวจสอบ Ren'Py (โฟลเดอร์ game/ ที่มีไฟล์ .rpy หรือ tl/)
+    renpy_game_dir = None
+    if os.path.basename(os.path.abspath(game_dir)).lower() == "game" and os.path.isdir(game_dir):
+        renpy_game_dir = os.path.abspath(game_dir)
+    elif os.path.isdir(os.path.join(game_dir, "game")):
+        renpy_game_dir = os.path.join(os.path.abspath(game_dir), "game")
+    else:
+        for entry in os.listdir(game_dir):
+            cand = os.path.join(game_dir, entry, "game")
+            if os.path.isdir(cand):
+                renpy_game_dir = cand
+                break
 
-    subpaths = {
-        "data_dir": data_dir,
-        "plugins_js": plugins_js or "",
-        "json_count": str(json_count)
-    }
-    status_msg = f"พบไฟล์ข้อมูลเกม {json_count} ไฟล์ JSON" + (" (มี plugins.js)" if plugins_js else " (ไม่มี plugins.js)")
-    return True, status_msg, subpaths
+    if renpy_game_dir:
+        rpy_count = 0
+        for root, dirs, files in os.walk(renpy_game_dir):
+            dirs[:] = [d for d in dirs if d.lower() not in {"tl", "cache", "__pycache__"}]
+            rpy_count += sum(1 for f in files if f.lower().endswith(".rpy"))
+
+        tl_root = os.path.join(renpy_game_dir, "tl")
+        renpy_tl_dir = os.path.join(tl_root, "Thai")
+        if os.path.isdir(tl_root) and not os.path.isdir(renpy_tl_dir):
+            for lang_entry in sorted(os.listdir(tl_root)):
+                lp = os.path.join(tl_root, lang_entry)
+                if os.path.isdir(lp) and lang_entry.lower() != "none":
+                    renpy_tl_dir = lp
+                    break
+
+        tl_exists = os.path.isdir(renpy_tl_dir)
+        tl_label = os.path.basename(renpy_tl_dir) + (" (พร้อมใช้งาน)" if tl_exists else " (ยังไม่ได้ Generate)")
+        subpaths = {
+            "engine": "renpy",
+            "renpy_game_dir": renpy_game_dir,
+            "renpy_tl_dir": renpy_tl_dir,
+            "data_dir": renpy_game_dir,
+            "plugins_js": "",
+        }
+        status_msg = f"[Ren'Py] พบสคริปต์ {rpy_count} ไฟล์ .rpy | โฟลเดอร์แปล: tl/{tl_label}"
+        return True, status_msg, subpaths
+
+    return False, "ไม่พบโครงสร้างเกม RPG Maker (data/*.json) หรือ Ren'Py (game/*.rpy)", {}
 
 
 def validate_pre_csv(csv_path: str) -> Tuple[bool, str, int]:
@@ -345,12 +386,15 @@ def save_manifest(data: Dict[str, Any], seed_output_workspace: bool = False) -> 
 
     manifest = {
         "project_name": data.get("project_name", "ATF Localization Project"),
+        "engine": data.get("engine", "rpgm"),
         "timestamp": datetime.now().isoformat(),
         
         # 1. แหล่งข้อมูลตัวเกมและการสกัด
         "game_directory": data.get("game_dir", ""),
         "game_data_directory": data.get("game_data_dir", ""),
         "game_plugins_js": data.get("game_plugins_js", ""),
+        "renpy_game_dir": data.get("renpy_game_dir", ""),
+        "renpy_tl_dir": data.get("renpy_tl_dir", ""),
         "raw_pre_csv": data.get("pre_csv", ""),
         "raw_pre_csv_rows": data.get("pre_csv_rows", 0),
         "legacy_plugin_csv": data.get("legacy_plugin_csv", ""),
@@ -793,7 +837,8 @@ def run_gui():
             messagebox.showerror("ข้อผิดพลาด", "กรุณาระบุโฟลเดอร์ตัวเกมที่ถูกต้อง (ต้องมี www/data หรือ data)")
             return
 
-        if not ok_csv:
+        is_renpy = (sub_game.get("engine") == "renpy")
+        if not ok_csv and not (is_renpy and not var_pre_csv.get().strip()):
             messagebox.showerror("ข้อผิดพลาด", "กรุณาระบุไฟล์ Pre-CSV บทสนทนาดิบที่ถูกต้อง (ต้องมีคอลัมน์ Original, Filename, Row)")
             return
 
@@ -802,9 +847,12 @@ def run_gui():
             return
 
         data = {
+            "engine": sub_game.get("engine", "rpgm"),
             "game_dir": var_game_dir.get().strip(),
             "game_data_dir": sub_game.get("data_dir", ""),
             "game_plugins_js": sub_game.get("plugins_js", ""),
+            "renpy_game_dir": sub_game.get("renpy_game_dir", ""),
+            "renpy_tl_dir": sub_game.get("renpy_tl_dir", ""),
             "pre_csv": var_pre_csv.get().strip(),
             "pre_csv_rows": row_count,
             "legacy_plugin_csv": var_plugin_csv.get().strip(),

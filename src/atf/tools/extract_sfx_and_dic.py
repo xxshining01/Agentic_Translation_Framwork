@@ -323,18 +323,23 @@ def harvest_grounded_sfx_candidates(
     2. สกัดเสียง/แอ็กชันในเครื่องหมายดอกจัน (*...*) พร้อมจัดกลุ่ม Elongation Folding + Variants
     3. สกัดเสียงอุทาน/คราง/หัวเราะที่มีการลากเสียงหรือซ้ำพยางค์
     """
-    # 1. Template Matches (Strict freq > 0)
+    # 1. Template Matches (Strict freq > 0, Case-Insensitive + Elongation-Folded)
     template_matched: Dict[str, Any] = {}
     tmpl_counts: Counter = Counter()
-    for line in dialogue_lines:
-        for sfx_key in template_sfx:
-            if sfx_key and sfx_key in line:
+    dialogue_lines_low = [ln.lower() for ln in dialogue_lines]
+    sfx_keys_low = [(sfx_key, sfx_key.lower()) for sfx_key in template_sfx if sfx_key]
+    for line_low in dialogue_lines_low:
+        for sfx_key, sfx_low in sfx_keys_low:
+            if sfx_low in line_low:
                 tmpl_counts[sfx_key] += 1
     for sfx_key, cnt in tmpl_counts.items():
         if cnt > 0:
             entry = dict(template_sfx[sfx_key])
             entry["frequency"] = cnt
+            entry["source_origin"] = "template"
             template_matched[sfx_key] = entry
+    template_matched_low = {k.lower() for k in template_matched}
+    template_sfx_folded = {fold_elongation(k): k for k in template_sfx if k}
 
     # 2. Asterisk *...* SFX & Action Tags (Elongation-Folded Clustering)
     star_clusters: Dict[str, Counter] = defaultdict(Counter)
@@ -402,7 +407,21 @@ def harvest_grounded_sfx_candidates(
             for v, _ in variant_counter.most_common(12)
             if v.lower() != canonical_inner.lower()
         ]
-        if canonical_tag in template_matched:
+        if canonical_tag in template_matched or canonical_tag.lower() in template_matched_low:
+            continue
+        if fold_k in template_sfx_folded:
+            t_orig_k = template_sfx_folded[fold_k]
+            if t_orig_k not in template_matched:
+                entry = dict(template_sfx[t_orig_k])
+                entry["frequency"] = total_cnt
+                entry["source_origin"] = "template"
+                if canonical_tag.lower() != t_orig_k.lower():
+                    vlist = list(entry.get("variants") or [])
+                    if canonical_tag not in vlist:
+                        vlist.append(canonical_tag)
+                    entry["variants"] = vlist
+                template_matched[t_orig_k] = entry
+                template_matched_low.add(t_orig_k.lower())
             continue
         candidates.append({
             "term": canonical_tag,
@@ -426,7 +445,22 @@ def harvest_grounded_sfx_candidates(
             v for v, _ in variant_counter.most_common(10)
             if v.lower() != canonical_tok.lower()
         ]
-        if canonical_tok in template_matched:
+        if canonical_tok in template_matched or canonical_tok.lower() in template_matched_low:
+            continue
+        tok_fold = fold_elongation(canonical_tok)
+        if tok_fold in template_sfx_folded:
+            t_orig_k = template_sfx_folded[tok_fold]
+            if t_orig_k not in template_matched:
+                entry = dict(template_sfx[t_orig_k])
+                entry["frequency"] = total_cnt
+                entry["source_origin"] = "template"
+                if canonical_tok.lower() != t_orig_k.lower():
+                    vlist = list(entry.get("variants") or [])
+                    if canonical_tok not in vlist:
+                        vlist.append(canonical_tok)
+                    entry["variants"] = vlist
+                template_matched[t_orig_k] = entry
+                template_matched_low.add(t_orig_k.lower())
             continue
         candidates.append({
             "term": canonical_tok,
@@ -456,17 +490,20 @@ def harvest_grounded_dic_candidates(
     3. สกัดคำเนื้อหาความถี่สูง (Latin / CJK) ที่ปรากฏจริงในบทสนทนา (>= 8 ครั้ง) พร้อมประโยคตัวอย่างจริง
        เพื่อให้ Stage 2 LLM คัดเฉพาะ Adult Lexicon, Slang, Profanity, Lore และ Idiomatic Traps
     """
-    # 1. Template Matches (Strict freq > 0 — ห้ามก๊อปคำจากเกมภาษาอื่นที่ freq == 0 เด็ดขาด!)
+    # 1. Template Matches (Strict freq > 0, Case-Insensitive — ห้ามก๊อปคำจากเกมภาษาอื่นที่ freq == 0 เด็ดขาด!)
     template_matched: Dict[str, Any] = {}
     tmpl_counts: Counter = Counter()
-    for line in dialogue_lines:
-        for t_key in template_dic:
-            if t_key and t_key in line:
+    dialogue_lines_low = [ln.lower() for ln in dialogue_lines]
+    dic_keys_low = [(t_key, t_key.lower()) for t_key in template_dic if t_key]
+    for line_low in dialogue_lines_low:
+        for t_key, t_low in dic_keys_low:
+            if t_low in line_low:
                 tmpl_counts[t_key] += 1
     for t_key, cnt in tmpl_counts.items():
         if cnt > 0:
             entry = dict(template_dic[t_key])
             entry["frequency"] = cnt
+            entry["source_origin"] = "template"
             template_matched[t_key] = entry
 
     word_counts: Counter = Counter()
@@ -701,43 +738,80 @@ def process_llm_batch_no_skip(
 def promote_universal_entries_to_templates(
     sfx_lexicon: Dict[str, Any],
     dic_lexicon: Dict[str, Any],
-) -> Tuple[int, int]:
+) -> Tuple[int, int, int, int]:
     """
     ส่งเสริมคำ SFX และศัพท์สากล (ยกเว้น Lore/Game-Specific Mechanics) ที่คัดกรองแล้ว
     เข้าสู่ templates/sfx_glossary.template.json และ templates/dic_glossary.template.json
-    เพื่อให้เกมใหม่ในอนาคตดึงเป็นฐานจาก Template ได้ทันทีเมื่อพบคำตรงกัน (freq > 0)
+    - หากตรงกับคำเดิม (ตรงตัว / case-insensitive / กลุ่มเสียงยืดเดียวกัน เช่น *Slurp* กับ *Slurrp*) -> อัปเดตทับของเดิม (Upsert ไม่เพิ่มซ้ำ)
+    - หากเป็นคำใหม่ -> เพิ่มเข้าคลัง Template
     """
-    added_sfx = 0
+    added_sfx, updated_sfx = 0, 0
     tsfx = load_json_safe(TEMPLATE_SFX_PATH) or {"_metadata": {"version": "2.1"}, "sfx_lexicon": {}}
     t_sfx_map = tsfx.setdefault("sfx_lexicon", {})
+    sfx_low_idx = {tk.lower(): tk for tk in t_sfx_map}
+    sfx_fold_idx = {fold_elongation(tk): tk for tk in t_sfx_map}
+
     for k, v in (sfx_lexicon or {}).items():
-        if not isinstance(v, dict) or k in t_sfx_map:
+        if not isinstance(v, dict):
             continue
-        clean_v = {ck: cv for ck, cv in v.items() if ck not in ("frequency", "samples")}
-        t_sfx_map[k] = clean_v
-        added_sfx += 1
-    if added_sfx > 0:
+        clean_v = {ck: cv for ck, cv in v.items() if ck not in ("frequency", "samples", "source_origin")}
+        matched_k = None
+        if k in t_sfx_map:
+            matched_k = k
+        elif k.lower() in sfx_low_idx:
+            matched_k = sfx_low_idx[k.lower()]
+        elif fold_elongation(k) in sfx_fold_idx:
+            matched_k = sfx_fold_idx[fold_elongation(k)]
+
+        if matched_k is not None:
+            old_v = t_sfx_map[matched_k] if isinstance(t_sfx_map[matched_k], dict) else {}
+            merged_variants = list(old_v.get("variants") or [])
+            for var in list(clean_v.get("variants") or []) + ([k] if k.lower() != matched_k.lower() else []):
+                if var and var not in merged_variants and var.lower() != matched_k.lower():
+                    merged_variants.append(var)
+            if merged_variants:
+                clean_v["variants"] = merged_variants
+            if clean_v != old_v:
+                t_sfx_map[matched_k] = clean_v
+                updated_sfx += 1
+        else:
+            t_sfx_map[k] = clean_v
+            sfx_low_idx[k.lower()] = k
+            sfx_fold_idx[fold_elongation(k)] = k
+            added_sfx += 1
+
+    if added_sfx > 0 or updated_sfx > 0:
         tsfx.setdefault("_metadata", {})["total_active_patterns"] = len(t_sfx_map)
         atomic_write_json(TEMPLATE_SFX_PATH, tsfx)
 
-    added_dic = 0
+    added_dic, updated_dic = 0, 0
     tdic = load_json_safe(TEMPLATE_DIC_PATH) or {"_metadata": {"version": "7.1"}, "dictionary": {}}
     t_dic_map = tdic.setdefault("dictionary", {})
+    dic_low_idx = {tk.lower(): tk for tk in t_dic_map}
+
     for k, v in (dic_lexicon or {}).items():
-        if not isinstance(v, dict) or k in t_dic_map:
+        if not isinstance(v, dict):
             continue
         cat = str(v.get("category", "")).lower()
         # ไม่ promote ชื่อเกม / Lore เฉพาะเรื่องเข้า Template สากล
         if any(x in cat for x in ("lore", "game mechanic", "title", "proper noun")):
             continue
-        clean_v = {ck: cv for ck, cv in v.items() if ck not in ("frequency", "samples")}
-        t_dic_map[k] = clean_v
-        added_dic += 1
-    if added_dic > 0:
+        clean_v = {ck: cv for ck, cv in v.items() if ck not in ("frequency", "samples", "source_origin")}
+        matched_k = k if k in t_dic_map else dic_low_idx.get(k.lower())
+        if matched_k is not None:
+            if clean_v != t_dic_map.get(matched_k):
+                t_dic_map[matched_k] = clean_v
+                updated_dic += 1
+        else:
+            t_dic_map[k] = clean_v
+            dic_low_idx[k.lower()] = k
+            added_dic += 1
+
+    if added_dic > 0 or updated_dic > 0:
         tdic.setdefault("_metadata", {})["total_terms"] = len(t_dic_map)
         atomic_write_json(TEMPLATE_DIC_PATH, tdic)
 
-    return added_sfx, added_dic
+    return added_sfx, updated_sfx, added_dic, updated_dic
 
 
 def extract_sfx_and_dic(
@@ -763,8 +837,11 @@ def extract_sfx_and_dic(
     if promote_to_template:
         cur_sfx = (load_json_safe(output_sfx_path) or {}).get("sfx_lexicon", {})
         cur_dic = (load_json_safe(output_dic_path) or {}).get("dictionary", {})
-        a_sfx, a_dic = promote_universal_entries_to_templates(cur_sfx, cur_dic)
-        print(f"📦 [Promote to Universal Templates] เพิ่มเข้า Template สากลสำเร็จ: +{a_sfx} SFX patterns, +{a_dic} Universal Dic terms (ข้าม Lore/Game-Specific อัตโนมัติ)")
+        a_sfx, u_sfx, a_dic, u_dic = promote_universal_entries_to_templates(cur_sfx, cur_dic)
+        print(
+            f"📦 [Promote to Universal Templates] SFX: +{a_sfx} ใหม่, ~{u_sfx} อัปเดตทับเดิม | "
+            f"Dic: +{a_dic} ใหม่, ~{u_dic} อัปเดตทับเดิม (ข้าม Lore/Game-Specific อัตโนมัติ)"
+        )
         return
 
     print("=" * 80)
@@ -885,25 +962,36 @@ def extract_sfx_and_dic(
             if completed_batches:
                 print(f"📂 [Checkpoint Resumed] ผ่านแล้ว {len(completed_batches)} batch(es)")
 
+    review_md_path = os.path.join(tlas_dir, "sfx_dic_new_for_review.md")
+
     def save_outputs_and_checkpoint() -> None:
+        sfx_tmpl_cnt = sum(1 for v in final_sfx.values() if isinstance(v, dict) and v.get("source_origin") == "template")
+        sfx_new_cnt = sum(1 for v in final_sfx.values() if isinstance(v, dict) and v.get("source_origin") == "llm_new")
+        dic_tmpl_cnt = sum(1 for v in final_dic.values() if isinstance(v, dict) and v.get("source_origin") == "template")
+        dic_new_cnt = sum(1 for v in final_dic.values() if isinstance(v, dict) and v.get("source_origin") == "llm_new")
+
         if not dic_only:
             atomic_write_json(output_sfx_path, {
                 "_metadata": {
-                    "version": "7.0",
+                    "version": "7.1",
                     "mode": "hybrid_llm_verified",
                     "description": "Active Contextual Onomatopoeia & Sound Effect Glossary (Script-Grounded)",
                     "total_active_patterns": len(final_sfx),
+                    "from_template_count": sfx_tmpl_cnt,
+                    "llm_new_count": sfx_new_cnt,
                 },
                 "sfx_lexicon": final_sfx,
             })
         if not sfx_only:
             atomic_write_json(output_dic_path, {
                 "_metadata": {
-                    "version": "7.0",
+                    "version": "7.1",
                     "mode": "hybrid_llm_verified",
                     "description": "ATF Game-Specific Jargon, Adult Lexicon & Contextual Custom Dictionary (Script-Grounded)",
                     "total_terms": len(final_dic),
                     "active_terms_in_script": len(final_dic),
+                    "from_template_count": dic_tmpl_cnt,
+                    "llm_new_count": dic_new_cnt,
                 },
                 "dictionary": final_dic,
             })
@@ -915,9 +1003,46 @@ def extract_sfx_and_dic(
             "dictionary": final_dic,
         })
 
-    # เตรียม Stage 2 Batches
-    sfx_pending_items = [c for c in sfx_candidates if c["term"] not in final_sfx] if not dic_only else []
-    dic_pending_items = [c for c in dic_candidates if c["term"] not in final_dic] if not sfx_only else []
+        # สร้างไฟล์สรุปเฉพาะคำที่ LLM เพิ่งถอดออกมาใหม่ (llm_new) เพื่อประหยัดเวลาตรวจเช็ค
+        rev_lines = [
+            "# New SFX & Custom Dictionary Items for Human Review",
+            "",
+            f"- **SFX from Template (Verified):** {sfx_tmpl_cnt} | **LLM New:** {sfx_new_cnt}",
+            f"- **Dic from Template (Verified):** {dic_tmpl_cnt} | **LLM New:** {dic_new_cnt}",
+            "",
+            "## 🔊 New SFX (`source_origin = llm_new`)",
+        ]
+        new_sfx_items = [(k, v) for k, v in final_sfx.items() if isinstance(v, dict) and v.get("source_origin") == "llm_new"]
+        if new_sfx_items:
+            for k, v in new_sfx_items:
+                rev_lines.append(f"- **`{k}`** (`{v.get('kind', '')}` | `{v.get('type', '')}`, freq={v.get('frequency', 0)})")
+                for ck, cv in (v.get("contexts") or {}).items():
+                    rev_lines.append(f"  - [{ck}] -> `{cv}`")
+                if v.get("prohibited"):
+                    rev_lines.append(f"  - ❌ Prohibited: {', '.join(v['prohibited'])}")
+        else:
+            rev_lines.append("_(ไม่มี SFX ใหม่ — ใช้จากคลัง Template ทั้งหมด)_")
+
+        rev_lines.extend(["", "## 📚 New Custom Dictionary (`source_origin = llm_new`)"])
+        new_dic_items = [(k, v) for k, v in final_dic.items() if isinstance(v, dict) and v.get("source_origin") == "llm_new"]
+        if new_dic_items:
+            for k, v in new_dic_items:
+                rev_lines.append(f"- **`{k}`** -> **{v.get('th', '')}** (`{v.get('category', '')}`, freq={v.get('frequency', 0)})")
+                for ck, cv in (v.get("contexts") or {}).items():
+                    rev_lines.append(f"  - [{ck}] -> `{cv}`")
+                if v.get("notes"):
+                    rev_lines.append(f"  - 📝 {v['notes']}")
+        else:
+            rev_lines.append("_(ไม่มีศัพท์ Dic ใหม่ — ใช้จากคลัง Template ทั้งหมด)_")
+
+        with open(review_md_path, "w", encoding="utf-8") as rf:
+            rf.write("\n".join(rev_lines))
+
+    # เตรียม Stage 2 Batches (เช็กแบบ Case-Insensitive เพื่อไม่ส่งคำที่มีใน Template/คลังเดิมไปให้ LLM ซ้ำ)
+    final_sfx_low = {k.lower() for k in final_sfx}
+    final_dic_low = {k.lower() for k in final_dic}
+    sfx_pending_items = [c for c in sfx_candidates if c["term"].lower() not in final_sfx_low] if not dic_only else []
+    dic_pending_items = [c for c in dic_candidates if c["term"].lower() not in final_dic_low] if not sfx_only else []
 
     sfx_chunks = [sfx_pending_items[i : i + sfx_batch_size] for i in range(0, len(sfx_pending_items), sfx_batch_size)]
     dic_chunks = [dic_pending_items[i : i + dic_batch_size] for i in range(0, len(dic_pending_items), dic_batch_size)]
@@ -979,6 +1104,7 @@ def extract_sfx_and_dic(
                     kind_val = "onomatopoeia"
 
                 entry = {
+                    "source_origin": "llm_new",
                     "kind": kind_val,
                     "type": str(v.get("type", "SFX")).strip(),
                     "contexts": norm_ctx,
@@ -1015,6 +1141,7 @@ def extract_sfx_and_dic(
                     continue
                 canon_k = orig["term"]
                 final_dic[canon_k] = {
+                    "source_origin": "llm_new",
                     "source": canon_k,
                     "th": str(v.get("th", "")).strip(),
                     "category": str(v.get("category", "Slang / Special Term")).strip(),

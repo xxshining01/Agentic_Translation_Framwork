@@ -62,14 +62,16 @@ def count_speaker_dialogues(csv_path: str, actor_id_map: Dict[str, str] = None) 
 
         header_lower = [c.strip().lower() for c in reader[0]]
         speaker_idx = header_lower.index("speaker") if "speaker" in header_lower else -1
-        allowed_styles = detect_speaker_tag_style(row[0].strip() for row in reader[1:] if row and row[0].strip())
-        print(f"[*] Auto-Detected Speaker Tag Format(s): {sorted(list(allowed_styles))}")
+        manifest = load_manifest()
+        is_renpy = (manifest.get("engine") == "renpy")
+        allowed_styles = set() if is_renpy else detect_speaker_tag_style(row[0].strip() for row in reader[1:] if row and row[0].strip())
+        print(f"[*] Auto-Detected Speaker Tag Format(s): {'[RenPy Speaker Column]' if is_renpy else sorted(list(allowed_styles))}")
 
         for row in reader[1:]:
             if not row or not row[0].strip():
                 continue
             text = row[0].strip()
-            has_tag, _, spk, _ = parse_speaker_tag(text, actor_id_map, allowed_styles=allowed_styles)
+            has_tag, _, spk, _ = (False, "", "", text) if is_renpy else parse_speaker_tag(text, actor_id_map, allowed_styles=allowed_styles)
             if has_tag:
                 if spk and spk.strip():
                     counts[spk.strip()] += 1

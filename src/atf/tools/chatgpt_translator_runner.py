@@ -33,6 +33,15 @@ from atf.core.control_code_masker import MessageCodeMasker
 from atf.core.lqa_translation_auditor import LQATranslationAuditor
 from atf.core.smart_line_splitter import SmartLineSplitter
 from atf.core.scene_context_manager import SceneContextManager
+from atf.tools.watchdog_telemetry import (
+    EXIT_CODE_API_BRIDGE_ERROR,
+    EXIT_CODE_SYSTEM_CRASH,
+    classify_exception,
+    format_exception_detail,
+    report_bridge_response,
+    report_command_finish,
+    report_progress,
+)
 from atf.core.game_displayable_engine import GameDisplayableEngine
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
@@ -143,7 +152,7 @@ MINI_SYSTEM_INVARIANT = """[CRITICAL TRANSLATION INVARIANTS - ZERO TOLERANCE]
    - UI & Plugin texts: If original source text has NO newline, translation MUST be a single line with ZERO newlines (\n). NEVER add newlines to UI labels, button names, or system menus.
    - Dialogue lines: Strictly follow the newline structure of original source text. If original dialogue (excluding speaker tag) is 1 line, keep translation as 1 line without \n unless length genuinely exceeds ~45-48 Thai characters. If original has N lines separated by \n, mirror the N-line structure cleanly. NEVER arbitrarily insert extra \n, blank lines (\n\n), or split short sentences.
    - Speaker tags: ONLY include the speaker tag format matching the original item if the original item explicitly had one. NEVER output speaker tags for narration, thoughts, sound effects, or unattributed dialogues!
-3. TAG INTEGRITY: Preserve ALL XML tags (<italic><Name:></italic>, <color id="n">, <pause_quarter/>, etc.) exactly in place without extra newlines.
+3. TAG INTEGRITY: Preserve ALL XML tags (<italic><Name:></italic>, <color id="n">, <pause_quarter/>, etc.) and Ren'Py tags ({a=...}...{/a}, {i}...{/i}, [var]) exactly in place without extra newlines. NEVER convert Ren'Py {a=...}...{/a} tags into HTML <a href="...">...</a>!
 4. ZERO CJK LEAKAGE: Absolutely NO Japanese or Chinese characters (Hanzi/Kanji/Kana) in the Thai translation.
 4.1. MANDATORY CHARACTER & GLOSSARY NAMES (1:1 THAI LOCK): Always translate EVERY character name, nickname, and location using the exact Thai spelling specified in [RELEVANT GLOSSARY] (e.g. if Glossary specifies `Name->ชื่อไทย`, you MUST write `ชื่อไทย` in Thai—NEVER leave it in English!). Keep English ONLY when Glossary explicitly marks `(keep EN)`.
 5. CONTEXTUAL SFX & STAGE-ACTION CUES (STRICT 1:1 `*...*` WRAPPER SYMMETRY): Localize true onomatopoeia into authentic Thai literary sounds (NEVER "เสียงถอนหายใจ", "เสียงคราง", "สะดุ้งเฮือก", or breathing as "ฮะ"), and localize descriptive stage actions inside `*...*` (e.g. `*Getting down*`, `*Panic*`) as concise Thai action/emotion cues (`*ก้มตัวลง*`, `*ตื่นตระหนก*`). STRICTLY mirror `*...*` 1:1: if source has `*...*`, translation MUST keep `*...*`; if source has NO `*...*`, NEVER add `*...*`!
@@ -154,7 +163,10 @@ MINI_SYSTEM_INVARIANT = """[CRITICAL TRANSLATION INVARIANTS - ZERO TOLERANCE]
    - Always format stuttering with a hyphen `-` using the EXACT FIRST CONSONANT CHARACTER of the Thai word (skipping leading vowels เ/แ/โ/ไ/ใ): `<พยัญชนะตัวแรกสุด>-<คำเต็ม>`.
    - Examples: อ-เอ่อ, ค-ครับ, บ-แบบนี้, ข-เข้าใจแล้ว, ห-หรือ, อ-อย่า, ม-ไม่, ฉ-ฉัน.
    - NEVER write "อะ... เอ่อ", "ค... ครับ", "ฉะ... ฉัน", "ยะ... หรือ", or "คะ... เข้าใจแล้ว"!
-6. PRONOUN FIDELITY: Strictly adhere to the [RELEVANT GLOSSARY] speaker-listener pairs and pronouns. For characters without specific profiles, use natural neutral dialogue.
+6. PRONOUN & PARTICLE FIDELITY (CRITICAL): Strictly lock `ตัว=` and `เรียก=` per [RELEVANT GLOSSARY] pair rules (NEVER replace `นาย`/`เธอ`/`แก` with `"คุณ"`). Strictly obey `ท้าย=` rules (NEVER switch across registers like `"จ้ะ"` vs `"ค่ะ"`, and for `Listener=Self`/1st-person thoughts NEVER add polite ending particles unless it is an explicit apology/thanks directed at a 3rd party). For characters without specific profiles, use natural neutral dialogue.
+6.1. STRICT PERSPECTIVE & ANTI-REDUNDANT-PRONOUN INVARIANT (CRITICAL):
+   - NEVER invert 1st person (I/me/my/mine = speaker) with 2nd person (you/your/yours = listener) or 3rd person (he/she/they). Example: "[k] is mine" MUST translate to "[k] เป็นของฉัน/ผม", NEVER "[k] ฉันเป็นของเขา".
+   - NEVER insert a redundant pronoun right after an explicit character name or [var] subject (e.g., "[k]'s doing..." -> "[k] กำลังทำ...", NEVER "[k] เธอกำลังทำ...").
 7. JSON OUTPUT & CONVERSATIONAL TRIAD: Return strictly a valid JSON array: [{"id": "<id>", "speaker": "<speaker_name>", "listener": "<listener_name>", "third_person": "<referenced_or_None>", "th": "<translation>"}] without conversational markdown.
 """
 
@@ -353,6 +365,10 @@ class ChatGPTTranslatorRunner:
         with open(temp_path, "w", encoding="utf-8") as f:
             json.dump(self.checkpoint_data, f, ensure_ascii=False, indent=2)
         os.replace(temp_path, self.checkpoint_path)
+        report_progress(
+            batches_done=self.checkpoint_data.get("total_batches_done", 0),
+            command="translate",
+        )
 
     def wait_for_bridge_ready(self, timeout=None):
         """
@@ -672,12 +688,20 @@ class ChatGPTTranslatorRunner:
         if not text:
             return text
 
+        if self.manifest.get("engine", "").lower() == "renpy" and "<a " in text.lower() and "</a>" in text.lower():
+            text = re.sub(
+                r'<a\s+href=["\']([^"\']+)["\']\s*>(.*?)</a>',
+                r'{a=\1}\2{/a}',
+                text,
+                flags=re.IGNORECASE | re.DOTALL,
+            )
+
         chars = matched_glossary.get("Characters", {})
         if not chars:
             return text
 
-        # แยกข้อความเป็นส่วนแท็กควบคุม (ห้ามแตะต้อง) กับส่วนข้อความปกติ
-        tag_splitter = re.compile(r'(\\N[rc]?<[^>]+>|<[^>]+>|\\[A-Za-z]+(?:\[[^\]]*\])?)')
+        # แยกข้อความเป็นส่วนแท็กควบคุม (ห้ามแตะต้อง) กับส่วนข้อความปกติ (รองรับทั้ง RPGM และ Ren'Py [...]/{...})
+        tag_splitter = re.compile(r'(\\N[rc]?<[^>]+>|<[^>]+>|\[[^\]]+\]|\{[^}]+\}|\\[A-Za-z]+(?:\[[^\]]*\])?)')
         segments = tag_splitter.split(text)
 
         # เรียงชื่อจากยาวไปสั้น เพื่อป้องกันชื่อสั้นไปทับชื่อยาว (เช่น Emi vs Emilie)
@@ -716,17 +740,29 @@ class ChatGPTTranslatorRunner:
                     # โหมด 2: ชื่อกำหนดคำแปลไทยไว้ใน Glossary -> ซ่อมชื่อ EN ที่ LLM เผลอปล่อยค้างให้เป็นชื่อไทย
                     # - หากประโยคมีภาษาไทยอยู่แล้ว -> แทนที่ชื่อ Proper Name แบบ word-boundary (ข้ามแท็กเกมทั้งหมด)
                     # - หากประโยคยังไม่มีภาษาไทย (เช่น "Freddie?", "Emilie...") -> แทนที่เฉพาะเมื่อทั้งข้อความคือชื่อตัวละครนั้น + เครื่องหมายวรรคตอน
-                    if re.match(r'^[A-Z][A-Za-z]+(?:\s+[A-Z][A-Za-z]+)*$', char_name) and len(char_name) >= 2:
+                    if re.match(r'^[A-Z][A-Za-z.]*(?:\s+[A-Za-z0-9.]+)*$', char_name) and len(char_name) >= 2:
                         pat = rf'(?<![A-Za-z0-9_]){re.escape(char_name)}(?![A-Za-z0-9_])'
                         if has_thai_body:
                             if re.search(pat, out_seg):
                                 out_seg = re.sub(pat, th_target, out_seg)
                                 logger.info(f"🛡️ Dynamic Auto-Repaired EN character name -> Thai: '{char_name}' -> '{th_target}'")
                         else:
-                            stripped_seg = re.sub(r'[\s\.\?!\u2026,\-\'\"\(\)\*]+', '', out_seg)
-                            if stripped_seg == char_name:
-                                out_seg = re.sub(pat, th_target, out_seg)
-                                logger.info(f"🛡️ Dynamic Auto-Repaired standalone EN character name -> Thai: '{char_name}' -> '{th_target}'")
+                            # รองรับชื่อเดี่ยว, ชื่อพร้อมเครื่องหมาย (~, ♡, ?, !, ...) และชื่อตะกุกตะกัก (เช่น H-Haruto~, T-Tanaka. . .)
+                            stutter_m = re.match(
+                                rf'^([^\w]*)([A-Za-z]-)?({re.escape(char_name)})([^A-Za-z0-9]*)$',
+                                out_seg.strip(),
+                            )
+                            if stutter_m:
+                                lead_p, stutter_p, _, tail_p = stutter_m.groups()
+                                if stutter_p:
+                                    c_first = next(
+                                        (ch for ch in th_target if ch not in ("เ", "แ", "โ", "ไ", "ใ") and "\u0e01" <= ch <= "\u0e2e"),
+                                        th_target[0],
+                                    )
+                                    out_seg = f"{lead_p}{c_first}-{th_target}{tail_p}"
+                                else:
+                                    out_seg = f"{lead_p}{th_target}{tail_p}"
+                                logger.info(f"🛡️ Dynamic Auto-Repaired standalone/stuttered EN character name -> Thai: '{char_name}' -> '{out_seg}'")
 
             repaired_segments.append(out_seg)
 
@@ -979,6 +1015,7 @@ Return ONLY the JSON array. No conversational text."""
                     continue
 
         content = resp_data["choices"][0]["message"]["content"]
+        report_bridge_response(content, command="translate")
         chat_limit_detected = resp_data.get("chat_limit_reached", False)
         logger.info(f"Received answer in {elapsed:.1f}s ({len(content)} chars). Limit detected: {chat_limit_detected}")
         logger.info(f"Raw Response Preview: {repr(content[:100])}...")
@@ -1114,7 +1151,11 @@ Return ONLY the JSON array. No conversational text."""
             exp_tags = mask_res.original_tags if mask_res else None
 
             # Stage 4.2 Unmasking
-            unmask_res = self.masker.unmask(raw_th, expected_tags=exp_tags)
+            unmask_res = self.masker.unmask(
+                raw_th,
+                expected_tags=exp_tags,
+                engine=self.manifest.get("engine", "rpgm"),
+            )
             unmasked_th = unmask_res.unmasked_text            # Stage 4.3 5D Universal LQA Quality & Integrity Audit (Active Guardrails)
             try:
                 listener = it.get("listener")
@@ -1257,8 +1298,8 @@ Return ONLY the JSON array. No conversational text."""
         if not stripped:
             return True
 
-        # 6. Single English letter fragment without word
-        if len(stripped) == 1 and re.match(r"^[A-Za-z]$", stripped):
+        # 6. Single English letter fragment without word (ยกเว้นคำสรรพนาม "I")
+        if len(stripped) == 1 and re.match(r"^[A-Za-z]$", stripped) and stripped != "I":
             return True
 
         # 7. English Stuttering prefix (S-Shion, D-Dan)
@@ -1266,18 +1307,14 @@ Return ONLY the JSON array. No conversational text."""
         candidate_name = stutter_match.group(1).strip() if stutter_match else stripped
         candidate_name = re.sub(punct_pattern, "", candidate_name).strip()
 
-        # 8. Single name check in locked_terms
+        # 8. Single name check in explicitly English-locked terms ONLY
         cand_lower = candidate_name.lower()
         if cand_lower in locked_terms:
-            return True
-        if current_speaker and cand_lower == current_speaker.strip().lower():
             return True
 
         # 9. Interpolated dots in English name (Ma...saru -> Masaru)
         no_punct_word = re.sub(r"[^A-Za-z0-9]", "", candidate_name).lower()
         if no_punct_word in locked_terms:
-            return True
-        if current_speaker and no_punct_word == current_speaker.strip().lower():
             return True
 
         # 10. Repeated names separated by punctuation
@@ -1288,10 +1325,26 @@ Return ONLY the JSON array. No conversational text."""
             for t in tokens:
                 st = re.match(r"^[a-z]\s*[-\u2013\u2014]\s*(.+)$", t)
                 clean_tokens.append(st.group(1) if st else t)
-            if all(t in locked_terms or (current_speaker and t == current_speaker.strip().lower()) for t in clean_tokens):
+            if all(t in locked_terms for t in clean_tokens):
                 return True
 
         return False
+
+    def _build_english_locked_terms(self) -> set:
+        """
+        รวบรวมเฉพาะคำศัพท์ที่ตั้งใจล็อกเป็นภาษาอังกฤษ 1:1 (th == eng) เท่านั้น
+        ห้ามใส่ตัวละครที่มีคำแปลภาษาไทย (เช่น th='คุณคาโซ') เพื่อไม่ให้ระบบข้ามการแปลชื่อตัวละคร
+        """
+        locked_terms = set()
+        if hasattr(self, "glossary_scanner"):
+            for cat, items in getattr(self.glossary_scanner, "glossary_data", {}).items():
+                if isinstance(items, dict):
+                    for en_name, val in items.items():
+                        if isinstance(val, dict):
+                            th_val = (val.get("th") or "").strip()
+                            if th_val and th_val.lower() == en_name.strip().lower():
+                                locked_terms.add(en_name.strip().lower())
+        return locked_terms
 
     def extract_speaker_tag(self, orig_text: str, actor_id_map: dict = None, allowed_styles: set = None):
         """
@@ -2255,17 +2308,16 @@ Return ONLY the JSON array. No conversational text."""
                 all_cached.update(v)
 
         # 喙傕斧喔ム笖 locked terms 喙佮弗喔班笂喔粪箞喔�笗喔编抚喔ム赴喔勦福喔椸副喙夃竾喔�浮喔斷釜喔赤斧喔｀副喔� auto-resolve 喔堗覆喔� GlossaryScanner 喙佮笟喔� Dynamic 100% (Universal)
-        locked_terms = set()
+        locked_terms = self._build_english_locked_terms()
+        thai_mapped_terms = set()
         if hasattr(self, "glossary_scanner"):
-            for c_name in getattr(self.glossary_scanner, "characters", {}).keys():
-                locked_terms.add(c_name.strip().lower())
-            for p_name in getattr(self.glossary_scanner, "curated_profiles", {}).keys():
-                locked_terms.add(p_name.strip().lower())
             for cat, items in getattr(self.glossary_scanner, "glossary_data", {}).items():
                 if isinstance(items, dict):
                     for en_name, val in items.items():
-                        if isinstance(val, dict) and val.get("th", "").strip().lower() == en_name.strip().lower():
-                            locked_terms.add(en_name.strip().lower())
+                        if isinstance(val, dict):
+                            th_val = (val.get("th") or "").strip()
+                            if th_val and th_val.lower() != en_name.strip().lower():
+                                thai_mapped_terms.add(en_name.strip().lower())
 
         # 喙佮笡喔ム竾 queue_items 喙€喔涏箛喔� pending_dialogues
         pending_dialogues = []
@@ -2597,17 +2649,16 @@ Return ONLY the JSON array. No conversational text."""
             return target_csv_path
 
         # 喙傕斧喔ム笖 locked terms 喙佮弗喔班笂喔粪箞喔�笗喔编抚喔ム赴喔勦福喔椸副喙夃竾喔�浮喔斷釜喔赤斧喔｀副喔� auto-resolve 喔堗覆喔� GlossaryScanner 喙佮笟喔� Dynamic 100%
-        locked_terms = set()
+        locked_terms = self._build_english_locked_terms()
+        thai_mapped_terms = set()
         if hasattr(self, "glossary_scanner"):
-            for c_name in getattr(self.glossary_scanner, "characters", {}).keys():
-                locked_terms.add(c_name.strip().lower())
-            for p_name in getattr(self.glossary_scanner, "curated_profiles", {}).keys():
-                locked_terms.add(p_name.strip().lower())
             for cat, items in getattr(self.glossary_scanner, "glossary_data", {}).items():
                 if isinstance(items, dict):
                     for en_name, val in items.items():
-                        if isinstance(val, dict) and val.get("th", "").strip().lower() == en_name.strip().lower():
-                            locked_terms.add(en_name.strip().lower())
+                        if isinstance(val, dict):
+                            th_val = (val.get("th") or "").strip()
+                            if th_val and th_val.lower() != en_name.strip().lower():
+                                thai_mapped_terms.add(en_name.strip().lower())
 
         pending_empty_items = []
         skipped_non_displayable = 0
@@ -2673,7 +2724,7 @@ Return ONLY the JSON array. No conversational text."""
                 has_cjk_orig = bool(re.search(r'[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]', orig_text))
                 if has_cjk_init:
                     is_untranslated = True
-                elif init_text.strip() == orig_text.strip() and has_cjk_orig:
+                elif init_text.strip() == orig_text.strip() and (has_cjk_orig or orig_text.strip().lower() in thai_mapped_terms):
                     is_untranslated = True
                 elif not re.search(r'[\u0e00-\u0e7f]', init_text) and has_cjk_orig:
                     is_untranslated = True
@@ -3298,6 +3349,17 @@ if __name__ == "__main__":
         print("🎉 DRY-RUN BENCHMARK COMPLETE: All Universal Parsers and 5D LQA Matrices are 100% Operational!")
         sys.exit(0)
 
+    def _watchdog_excepthook(exc_type, exc_val, exc_tb):
+        import traceback as _tb
+        cat = classify_exception(exc_val)
+        detail = "".join(_tb.format_exception(exc_type, exc_val, exc_tb))
+        logger.error(f"🛑 [Translator Runner Crash - {cat}]: {exc_val}")
+        report_command_finish(status=cat, error_category=cat, error_detail=detail, command="translate")
+        sys.__excepthook__(exc_type, exc_val, exc_tb)
+        sys.exit(EXIT_CODE_API_BRIDGE_ERROR if cat == "api_bridge_error" else EXIT_CODE_SYSTEM_CRASH)
+
+    sys.excepthook = _watchdog_excepthook
+
     if args.plugins:
         plugins_target = args.plugins_file or runner.manifest.get("output_plugins_csv") or "data/plugins_texts.csv"
         print(f"馃殌 Running Plugin UI Text Translation on: {plugins_target}")
@@ -3374,5 +3436,6 @@ if __name__ == "__main__":
             batch_limit=batch_limit,
             reset_checkpoint=args.fresh
         )
+    report_command_finish(status="completed", command="translate")
 
 

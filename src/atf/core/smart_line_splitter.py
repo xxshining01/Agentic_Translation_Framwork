@@ -92,11 +92,22 @@ class SmartLineSplitter:
 
     @classmethod
     def get_forbidden_cut_ranges(cls, text: str) -> List[Tuple[int, int]]:
-        """คำนวณช่วงดัชนีตัวอักษรที่ห้ามตัดตรงกลางคำเด็ดขาด"""
+        """คำนวณช่วงดัชนีตัวอักษรที่ห้ามตัดตรงกลางคำหรือกลางแท็กเกมเด็ดขาด"""
         ranges = []
         for pat in cls.INSEPARABLE_PATTERNS:
             for m in re.finditer(pat, text):
                 ranges.append((m.start() + 1, m.end()))
+        # ห้ามตัดกลางแท็กควบคุมเกมทุกชนิด (Ren'Py [...], {...}, RPGM \C[n], XML <...>)
+        tag_patterns = (
+            r"\[[^\]]+\]",
+            r"\{[^}]+\}",
+            r"\\[A-Za-z]+\[[^\]]*\]",
+            r"<[^>]+>",
+        )
+        for tpat in tag_patterns:
+            for m in re.finditer(tpat, text):
+                if m.end() - m.start() > 1:
+                    ranges.append((m.start() + 1, m.end()))
         return ranges
 
     @classmethod

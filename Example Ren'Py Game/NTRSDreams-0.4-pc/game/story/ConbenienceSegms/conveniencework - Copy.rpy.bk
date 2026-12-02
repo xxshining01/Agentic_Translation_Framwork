@@ -1,0 +1,58 @@
+label convenwork:
+    $ inventory.earn(120)
+    $ current_money = inventory.money
+    "Worked today. Got 120$. I now have %(current_money)d dollars."
+    $ CityConvenience = False
+    stop music fadeout (5)
+    hide screen journal
+    jump HomeEvening
+
+
+"Another day, another shift done."
+
+k "I'm gonna go change first, okay? Wait for me [m]!"
+
+m "Got it, got it, I'll wait."
+
+"As I was waiting. . ."
+
+"Tenka" "Boy."
+
+"I jumped a little bit as the manager called out to me. The way he was looking at me had a little frightened, so I straightened up."
+
+m "Yes sir?"
+
+"The manager looked me up and down, just as he had when he hired me. Then he scoffed."
+
+"Tenka" "That girl. She yours?"
+
+m "Hm? You mean [k]?"
+
+"He nods."
+
+m "Well she's my girlfriend, yeah. But she's not /'mine/' technically"
+
+"Tenka" "That so? Hmph. . ."
+
+"He never said another word, then walked away."
+
+k "Heeey~ Thanks for waiting-! Hm? What's up?"
+
+"I gulp."
+
+m "S-Sounds like the manager's interested in you."
+
+k "H-Huh? Did I screw up today?"
+
+m "No. . . It was more the. . . other kind of interested."
+
+k "Hm? Hmm. . . O-Oh. Right."
+
+"[k] blushes and smiles at me."
+
+k "And? What do you want me to do?"
+
+menu:
+    "Egg him on":
+        "Feel free to play with him. "
+
