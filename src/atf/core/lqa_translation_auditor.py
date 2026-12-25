@@ -17,7 +17,7 @@ import sys
 import json
 import argparse
 from dataclasses import dataclass, field
-from typing import List, Dict, Tuple, Optional, Any
+from typing import List, Dict, Tuple, Optional, Any, Set
 
 # Ensure UTF-8 output across Windows CMD / PowerShell
 if sys.stdout and hasattr(sys.stdout, "reconfigure"):
@@ -57,7 +57,8 @@ class LQATranslationAuditor:
         sfx_glossary_path: Optional[str] = None
     ):
         base_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
-        manifest_path = os.path.join(base_dir, "data", "project_manifest.json")
+        from atf.core.manifest_loader import get_manifest_path
+        manifest_path = get_manifest_path(base_dir)
         manifest = {}
         if os.path.exists(manifest_path):
             try:
@@ -65,6 +66,8 @@ class LQATranslationAuditor:
                     manifest = json.load(mf)
             except Exception:
                 pass
+
+        self.engine = str(manifest.get("engine") or "rpgm").strip().lower().replace("'", "").replace("-", "")
 
         # 1. Load Master Glossary
         if glossary_path is None:
@@ -98,6 +101,11 @@ class LQATranslationAuditor:
                 sfx_glossary_path = os.path.join(base_dir, "data", "tlas", "sfx_glossary.json")
         self.sfx_data: Dict[str, Any] = self._load_json(sfx_glossary_path)
 
+        # 4. dic_glossary.json: คำศัพท์เฉพาะ/คำผู้ใหญ่ที่กำหนดคำแปลไว้ (ต้นฉบับมีคำนี้ -> คำแปลต้องใช้คำที่กำหนด)
+        out_tlas_dic = manifest.get("output_tlas_dir")
+        dic_path = os.path.join(out_tlas_dic, "dic_glossary.json") if out_tlas_dic else None
+        self.dic_terms = self._build_dic_terms(self._load_json(dic_path) if dic_path and os.path.exists(dic_path) else {})
+
         # Build Quick Lookups
         self.character_genders = self._extract_character_genders()
         self.pairwise_lookup = self._build_pairwise_lookup()
@@ -111,6 +119,66 @@ class LQATranslationAuditor:
             except Exception:
                 pass
         return {}
+
+    # หมวดคำเฉพาะที่ต้องแปลตาม dic เสมอ (คำทั่วไปอย่าง 中/間/子 แปลตามบริบท ไม่บังคับ)
+    DIC_ENFORCED_CATEGORY = re.compile(r"adult|anatom|sexual|slang|insult|profan|game|item|stat|\bui\b|currency|skill", re.I)
+    CODE_RE = re.compile(r"\\[A-Za-z]+\d*(?:\[[^\]]*\]|<[^>]*>)?")
+
+    @classmethod
+    def dic_term_enforced(cls, ja: str, e: Dict[str, Any]) -> bool:
+        """คำ dic ที่ต้องแปลตามเสมอ: กำหนดเอง (manual) หรือหมวดคำเฉพาะและยาว >= 2 ตัวอักษร"""
+        return bool(e.get("manual")) or (len(ja) >= 2 and bool(cls.DIC_ENFORCED_CATEGORY.search(str(e.get("category") or ""))))
+
+    @classmethod
+    def _build_dic_terms(cls, dic: Any) -> List[Tuple[Any, str, Set[str], List[str]]]:
+        """[(pattern ต้นฉบับ, คำแปลหลัก, คำที่ยอมรับ, คำต้องห้าม)] เฉพาะคำที่ตั้งใจกำหนด: manual หรือหมวดคำเฉพาะ (>=2 ตัวอักษร)
+        คาตาคานะต้องไม่อยู่ติดคาตาคานะอื่น (クリ ไม่ตรงกับ クリア) ละตินต้องเป็นคำเต็ม และคำใน contexts ที่คั่นด้วย '/' ใช้ได้ทั้งหมด"""
+        kata = "\u30a0-\u30ff"
+        out, seen = [], set()
+        entries = (dic.get("dictionary") or {}).items() if isinstance(dic, dict) else []
+        for key, e in entries:
+            ja = str((e.get("ja") or key) if isinstance(e, dict) else "").strip()  # รายการส่วนใหญ่ใช้คีย์เป็นต้นฉบับ
+            th = str(e.get("th") or "").strip() if isinstance(e, dict) else ""
+            if not ja or not th or ja in seen:
+                continue
+            if not cls.dic_term_enforced(ja, e):
+                continue
+            seen.add(ja)
+            vals = [th] + [str(v) for v in (e.get("contexts") or {}).values()]
+            accepted = {a.strip() for v in vals for a in v.split("/") if a.strip()}
+            if re.fullmatch(f"[{kata}]+", ja):
+                pat = re.compile(f"(?<![{kata}]){re.escape(ja)}(?![{kata}])")
+            elif re.fullmatch(r"[A-Za-z][A-Za-z0-9 ]*", ja):
+                pat = re.compile(rf"\b{re.escape(ja)}\b")
+            else:
+                pat = re.compile(re.escape(ja))
+            out.append((pat, th, accepted, [str(p) for p in (e.get("prohibited") or []) if str(p).strip()], ja))
+        return out
+
+    @staticmethod
+    def _ja_word_bounds(text: str) -> Set[int]:
+        """ตำแหน่งรอยต่อคำภาษาญี่ปุ่น (sudachipy) — set ว่าง = ไม่มีตัวตัดคำ"""
+        try:
+            from atf.tools.extract_sfx_and_dic import _sudachi
+            tok = _sudachi()
+        except Exception:
+            tok = None
+        if not tok:
+            return set()
+        bounds, pos = {0}, 0
+        for m in tok.tokenize(text):
+            pos += len(m.surface())
+            bounds.add(pos)
+        return bounds
+
+    def _glossary_pairs(self) -> List[Tuple[str, str]]:
+        pairs = getattr(self, "_glossary_pairs_cache", None)
+        if pairs is None:
+            pairs = [(k, str(e.get("th"))) for sec, items in (self.glossary or {}).items()
+                     if not str(sec).startswith("_") and isinstance(items, dict)
+                     for k, e in items.items() if isinstance(e, dict) and e.get("th")]
+            self._glossary_pairs_cache = pairs
+        return pairs
 
     def _extract_character_genders(self) -> Dict[str, str]:
         genders = {}
@@ -174,7 +242,8 @@ class LQATranslationAuditor:
         trans: str,
         row_id: Any = 0,
         speaker: Optional[str] = None,
-        listener: Optional[str] = None
+        listener: Optional[str] = None,
+        extras: Optional[Dict[str, Any]] = None,
     ) -> AuditRowResult:
         """
         Runs comprehensive 5-Dimensional LQA Audit on a single dialogue line.
@@ -264,6 +333,45 @@ class LQATranslationAuditor:
                     actual="Missing Lenticular tag"
                 ))
 
+        # 1.4b Ren'Py Invariant Placeholder & Format Specifier Parity (1:1 Multiset Check) + Spreadsheet Error Guard
+        from atf.core.csv_formula_guard import is_spreadsheet_error
+        if is_spreadsheet_error(trans):
+            violations.append(AuditViolation(
+                dimension="CODE",
+                severity="FATAL",
+                message=f"ตรวจพบ Spreadsheet Formula Error Token ตกค้างในคำแปล: '{trans.strip()}'",
+                expected="Valid localized text (no spreadsheet formula error)",
+                actual=trans.strip(),
+            ))
+
+        if self.engine == "renpy":
+            from atf.core.control_code_masker import (
+                ATF_LITERAL_MARKER_PATTERN,
+                compare_renpy_literal_parity,
+            )
+
+            missing_lits, extra_lits = compare_renpy_literal_parity(orig, trans)
+            if missing_lits or extra_lits:
+                violations.append(AuditViolation(
+                    dimension="CODE",
+                    severity="FATAL",
+                    message=(
+                        f"Ren'Py placeholder/format literal mismatch (1:1 multiset parity failed): "
+                        f"missing={missing_lits}, extra={extra_lits}"
+                    ),
+                    expected=str(missing_lits) if missing_lits else "Exact 1:1 literal parity",
+                    actual=str(extra_lits) if extra_lits else "Missing required literal(s)",
+                ))
+            leaked_markers = ATF_LITERAL_MARKER_PATTERN.findall(trans)
+            if leaked_markers:
+                violations.append(AuditViolation(
+                    dimension="CODE",
+                    severity="FATAL",
+                    message=f"ตรวจพบ Mask Token ตกค้างในคำแปล: {leaked_markers}",
+                    expected="No leftover ⟦ATF_KEEP_...⟧ tokens",
+                    actual=str(leaked_markers),
+                ))
+
         # 1.5 Dropped Dialogue Body Integrity: Original has dialogue, but translation has ONLY the tag
         orig_tag_m = re.match(r'^(?:【[^】]+】|<italic><Name:[^>]+></italic>)\s*\n?', orig)
         pure_orig = orig[orig_tag_m.end():].strip() if orig_tag_m else orig.strip()
@@ -300,18 +408,54 @@ class LQATranslationAuditor:
                                 actual="Missing in translation"
                             ))
 
+        # 2.2 dic_glossary: ต้นฉบับมีคำที่กำหนดไว้ แต่คำแปลไม่มีคำที่กำหนด (หรือใช้คำต้องห้าม)
+        #     มักเกิดจาก AI ใช้คำอื่นหรือเซ็นเซอร์เนื้อหาเอง — WARNING ให้รายงาน/แปลใหม่ ไม่วนแปลซ้ำอัตโนมัติ
+        orig_text_only = self.CODE_RE.sub(" ", orig)  # ไม่จับคำในโค้ด เช่น OK ใน \\F1[MIYUKI_ODOROKI]
+        dic_terms = getattr(self, "dic_terms", [])
+        bounds = None
+        for pat, th_term, accepted, prohibited, ja_term in dic_terms:
+            hits = list(pat.finditer(orig_text_only))
+            if not hits:
+                continue
+            if re.search(r"[\u3040-\u309f\u4e00-\u9fff]", ja_term):
+                if bounds is None:
+                    bounds = self._ja_word_bounds(orig_text_only)
+                # ต้องเป็นคำเต็ม: 長い ใน 社長いる / 立つ ใน 目立つ ไม่นับ (ไม่มี sudachipy = ไม่กรอง)
+                if bounds and not any(m.start() in bounds and m.end() in bounds for m in hits):
+                    continue
+            # คำยาวกว่าที่ครอบคำนี้ (淫乱ポイント ครอบ ポイント) แปลตาม dic แล้ว: คำยาวชนะ
+            if any(ja_term in ja2 and ja2 != ja_term and ja2 in orig_text_only and any(x in trans for x in acc2)
+                   for _, _, acc2, _, ja2 in dic_terms):
+                continue
+            # คำนี้เป็นส่วนของชื่อใน glossary (お得チケット, エッチな本) ที่แปลตาม glossary แล้ว: glossary ชนะ
+            if any(pat.search(gk) and gk in orig_text_only and gth in trans for gk, gth in self._glossary_pairs()):
+                continue
+            if not any(a in trans for a in accepted):
+                violations.append(AuditViolation(
+                    dimension="DIC", severity="WARNING",
+                    message=f"ไม่ได้ใช้คำตาม dic: '{pat.pattern}' -> '{th_term}'",
+                    expected=" / ".join(sorted(accepted)), actual="Missing in translation"))
+            bad = [p for p in prohibited if p in trans]
+            if bad:
+                violations.append(AuditViolation(
+                    dimension="DIC", severity="WARNING",
+                    message=f"ใช้คำต้องห้ามตาม dic: {bad} (ควรเป็น '{th_term}')",
+                    expected=th_term, actual=", ".join(bad)))
+
         # -------------------------------------------------------------
         # DIMENSION 3: TLAS Pronoun & Character Persona Consistency
         # -------------------------------------------------------------
         # 3.1 Gender-Based Pronoun & Particle Validation
         clean_trans = re.sub(r"<[^>]+>", "", trans)
         clean_trans = re.sub(r"\\[A-Za-z]+(?:\[\d+\])?|\\[\.\|\!\^\>\<\{\}\\\_]", "", clean_trans)
+        # ลบข้อความในเครื่องหมายคำพูดที่ยกคำพูดคนอื่นมาก่อนตรวจเพศ/สรรพนาม (เช่น ตัวละครหญิงเล่าคำพูดผู้ชายว่า "ขอบคุณครับ")
+        unquoted_trans = re.sub(r'["“][^"”]*["”]', ' ', clean_trans)
 
         if speaker:
             spk_gender = self.character_genders.get(speaker, "")
             if spk_gender == "FEMALE":
                 # Female characters MUST NOT use male self-pronouns or male ending particles
-                if re.search(r"\b(ผม|กระผม)\b", clean_trans):
+                if re.search(r"\b(ผม|กระผม)\b", unquoted_trans):
                     violations.append(AuditViolation(
                         dimension="PRONOUN",
                         severity="FATAL",
@@ -319,7 +463,7 @@ class LQATranslationAuditor:
                         expected="สรรพนามบุรุษที่ 1 เพศหญิงตาม Character Profile / taxonomy.json",
                         actual=clean_trans
                     ))
-                if re.search(r"(ครับ|นะครับ|คับ|ขอรับ)", clean_trans):
+                if re.search(r"(?:ครับ|นะครับ|(?<!บัง)(?<!ประ)(?<!อึดอัด)คับ(?![\u0E00-\u0E7F])|ขอรับ(?![\u0E00-\u0E7F]))", unquoted_trans):
                     violations.append(AuditViolation(
                         dimension="PRONOUN",
                         severity="FATAL",
@@ -330,7 +474,7 @@ class LQATranslationAuditor:
 
             elif spk_gender == "MALE":
                 # Male characters MUST NOT use female ending particles
-                if re.search(r"(ค่ะ|นะคะ|เจ้าค่ะ)", clean_trans):
+                if re.search(r"(ค่ะ|นะคะ|เจ้าค่ะ)", unquoted_trans):
                     violations.append(AuditViolation(
                         dimension="PRONOUN",
                         severity="FATAL",
@@ -339,25 +483,139 @@ class LQATranslationAuditor:
                         actual=clean_trans
                     ))
 
-        # 3.2 Pairwise Matrix Adherence (Speaker -> Listener)
+        # 3.2 Pairwise Matrix Adherence (Speaker -> Listener) — ตรวจทุก Formality Level ตาม Matrix จริง
         if speaker and listener:
-            pair_style = self.pairwise_lookup.get((speaker, listener))
+            from atf.core.triad_extras import resolve_line_style
+            # ใช้ตัวตัดสินเดียวกับขั้นแปล: กลุ่ม/หลายผู้ฟัง/คำพูดที่ยกมา (ADR-040 C) จะไม่ถูกตัดสินผิดว่าใช้สรรพนามผิดคู่
+            pair_style = resolve_line_style(self.pairwise_lookup, speaker, listener, extras,
+                                            self.character_genders.get(speaker, ""), getattr(self, "taxonomy", None))
             if pair_style:
-                expected_self = pair_style.get("self_pronoun")
-                expected_target = pair_style.get("target_pronoun")
+                expected_self = (pair_style.get("self_pronoun") or "").strip()
+                expected_target = (pair_style.get("target_pronoun") or "").strip()
+                expected_ending = (pair_style.get("ending_particle") or "").strip()
+                formality = int(pair_style.get("formality_level", 3) or 3)
+                # ชุดคำที่อนุญาตของคู่ (คำหลัก + ตัวเลือก): ใช้คำใดในชุดก็ไม่ถือว่าผิด
+                from atf.core.taxonomy_pronoun_engine import format_pronoun_options
+                allowed_self = set(filter(None, format_pronoun_options(expected_self, pair_style.get("self_options")).split("/")))
+                allowed_target = set(filter(None, format_pronoun_options(expected_target, pair_style.get("target_options")).split("/")))
 
-                # If rough dynamic (e.g. Hostile / Aggressive Thugs / Enemies)
-                formality = pair_style.get("formality_level", 3)
-                if formality <= 1:  # Rough / Vulgar / Hostile (Level 1 only; Level 2 casual can legitimately use ผม/คุณ)
-                    if re.search(r"(ครับ|ค่ะ|คุณ|ผม)", clean_trans):
-                        pair_hint = f"self='{expected_self}', target='{expected_target}'" if (expected_self or expected_target) else "ระดับภาษา Formality 1 ตาม taxonomy.json"
+                # แยกคำภาษาไทยจริง (ภาษาไทยไม่เว้นวรรคระหว่างคำ ห้ามใช้ (?<![\u0E00-\u0E7F]) ครอบคำไทยเดี่ยวๆ)
+                thai_tokens: Optional[Set[str]] = None
+                try:
+                    from pythainlp.tokenize import word_tokenize as _thai_wt
+                    thai_tokens = set(_thai_wt(unquoted_trans, engine="newmm"))
+                except Exception:
+                    thai_tokens = None
+
+                # 3.2a ตรวจการใช้สรรพนามแทนตัวเองผิดระดับทั้งสองทิศทาง:
+                # ทิศทาง 1: Matrix กำหนด 'ฉัน' แต่ AI หลุดใช้ 'ผม'/'กระผม' (ข้ามคำประสมอย่าง เส้นผม/ผมบลอนด์/ทำผม/ทรงผม)
+                if allowed_self and not (allowed_self & {"ผม", "กระผม"}):
+                    orig_mentions_hair = bool(re.search(r"\b(?:hair|ponytail|braid|bangs|blonde|brunette|haircut|hairstyle)\b", orig, re.IGNORECASE))
+                    no_hair_trans = re.sub(
+                        r"(?:เส้น|ทรง|ทำ|ตัด|สี|หวี|สระ|เป่า|รวบ|มัด|ปอย|หน้าม้า|จับ|ดึง|ลูบ|ออกจาก)ผม|ผม(?:ฉัน|เธอ|เขา|หางม้า|บลอนด์|ยาว|สั้น|ดำ|แดง|ทอง|น้ำตาล|หงอก|ร่วง|เปีย|ม้า|ยุ่ง|ดัด|ตรง|หนา|บาง|สวย|นุ่ม|หอม|เปียก|แห้ง|สี)",
+                        " ",
+                        unquoted_trans,
+                    )
+                    has_bad_phom = False if orig_mentions_hair else (
+                        (("ผม" in set(_thai_wt(no_hair_trans, engine="newmm"))) or ("กระผม" in no_hair_trans))
+                        if thai_tokens is not None
+                        else bool(re.search(r"กระผม|ผม", no_hair_trans))
+                    )
+                    if has_bad_phom:
                         violations.append(AuditViolation(
                             dimension="PRONOUN",
                             severity="FATAL",
-                            message=f"บทสนทนาขัดแย้ง/เป็นศัตรู ({speaker} -> {listener}) หลุดคำสุภาพ 'คุณ/ผม/ครับ/ค่ะ'",
-                            expected=f"สรรพนามตาม Pairwise Matrix ({pair_hint})",
+                            message=f"ใช้สรรพนามแทนตัวผิดคู่ ({speaker} -> {listener}): หลุดคำว่า 'ผม' ทั้งที่กำหนด '{expected_self}'",
+                            expected=f"self='{expected_self}', target='{expected_target}'",
                             actual=clean_trans
                         ))
+                # ทิศทาง 2: Matrix กำหนด 'ผม'/'กระผม' (เช่น Benny) แต่ AI หลุดใช้ 'ฉัน' (นอกคำพูดที่โควต)
+                elif allowed_self & {"ผม", "กระผม"} and "ฉัน" not in allowed_self:
+                    no_chan_compound = re.sub(r"ฉันท[า-๛]*|ฉันท์|ฉันทะ|ฉันตา", " ", unquoted_trans)
+                    has_bad_chan = (
+                        ("ฉัน" in set(_thai_wt(no_chan_compound, engine="newmm")))
+                        if thai_tokens is not None
+                        else bool(re.search(r"(?<!ดิ)ฉัน(?!ท|ท์|ทะ|ตา)", no_chan_compound))
+                    )
+                    if has_bad_chan:
+                        violations.append(AuditViolation(
+                            dimension="PRONOUN",
+                            severity="FATAL",
+                            message=f"ใช้สรรพนามแทนตัวผิดคู่ ({speaker} -> {listener}): หลุดคำว่า 'ฉัน' ทั้งที่กำหนด '{expected_self}'",
+                            expected=f"self='{expected_self}', target='{expected_target}'",
+                            actual=clean_trans
+                        ))
+
+                # 3.2b ตรวจการใช้คำว่า 'คุณ' โดดๆ แทนสรรพนามคู่สนทนา (ยกเว้นคำประสมเช่น ขอบคุณ/คุณแม่/คุณค่า/คุณภาพ และชื่อใน Glossary ที่ขึ้นต้นด้วย 'คุณ')
+                if allowed_target and not (allowed_target & {"คุณ", "ท่าน"}) and listener != "Self":
+                    no_khun_compound = unquoted_trans
+                    for ch_info in (self.glossary.get("Characters") or {}).values():
+                        if isinstance(ch_info, dict):
+                            th_n = str(ch_info.get("th") or "").strip()
+                            if th_n.startswith("คุณ") and len(th_n) > 3:
+                                no_khun_compound = no_khun_compound.replace(th_n, " ")
+                            elif th_n and len(th_n) >= 2:
+                                no_khun_compound = no_khun_compound.replace("คุณ" + th_n, " ")
+                    no_khun_compound = re.sub(
+                        r"ขอบคุณ|คุณ(?:ค่า|ภาพ|สมบัติ|ธรรม|ประโยชน์|วุฒิ|แม่|พ่อ|ครู|หมอ|หนู|ชาย|นาย|หญิง|ปู่|ย่า|ตา|ยาย|ลุง|ป้า|น้า|อา|พี่|น้อง|ลัก|ไสย|ช่าง|คนขับ|ผู้จัดการ|ตำรวจ|พยาบาล|นัก|เจ้า|เชฟ|พนักงาน|อาจารย์|ทนาย|ผู้กำกับ|กัปตัน|สารวัตร|ศิลปิน)",
+                        " ",
+                        no_khun_compound,
+                    )
+                    # ข้าม "คุณ<ชื่อตัวละครใน Glossary>" ด้วย
+                    has_bad_khun = (
+                        ("คุณ" in set(_thai_wt(no_khun_compound, engine="newmm")))
+                        if thai_tokens is not None
+                        else bool(re.search(r"คุณ(?![ก-ฮ]{3,})", no_khun_compound))
+                    )
+                    if has_bad_khun:
+                        violations.append(AuditViolation(
+                            dimension="PRONOUN",
+                            severity="FATAL",
+                            message=f"ใช้สรรพนามเรียกคู่สนทนาผิดคู่ ({speaker} -> {listener}): หลุดคำว่า 'คุณ' ทั้งที่กำหนด '{expected_target}'",
+                            expected=f"self='{expected_self}', target='{expected_target}'",
+                            actual=clean_trans
+                        ))
+
+                # 3.2b2 สรรพนามคำอื่นที่ไม่ใช่คำที่ล็อกไว้ของบรรทัดนี้ (คำที่เป็นบุคคลที่สามได้ ตรวจเฉพาะบรรทัดที่ Triad ยืนยันว่าไม่พูดถึงใคร)
+                from atf.core.taxonomy_pronoun_engine import space_setting
+                tax = getattr(self, "taxonomy", None)
+                may_be_third = set(space_setting(tax, "audit_words_third") or [])
+                if thai_tokens is not None and allowed_self and not (extras or {}).get("parts"):
+                    allowed_words = allowed_self | allowed_target
+                    if not allowed_target:
+                        allowed_words |= may_be_third | {"มึง"}  # คิดในใจ หรือไม่รู้คำเรียกของคู่นี้: ตรวจแค่คำแทนตัว
+                    stray = [w for w in space_setting(tax, "audit_words") or [] if w in thai_tokens and w not in allowed_words
+                             and (w not in may_be_third or (extras or {}).get("no_third"))]
+                    if stray and not any(v.dimension == "PRONOUN" and "ผิดคู่" in v.message for v in violations):
+                        violations.append(AuditViolation(
+                            dimension="PRONOUN",
+                            severity="FATAL",
+                            message=f"ใช้สรรพนามนอกคำที่ล็อกไว้ ({speaker} -> {listener}): {', '.join(stray)}",
+                            expected=f"self='{'/'.join(sorted(allowed_self))}', target='{'/'.join(sorted(allowed_target))}'",
+                            actual=clean_trans
+                        ))
+
+                # 3.2c ตรวจหางเสียงสุภาพเมื่อ Matrix กำหนด formality <= 2 และไม่ใส่หางเสียง
+                if formality <= 2 and not expected_ending:
+                    if re.search(r"(?:ครับ|นะครับ|คับ|ค่ะ|นะคะ)(?![\u0E00-\u0E7F])", unquoted_trans):
+                        violations.append(AuditViolation(
+                            dimension="PRONOUN",
+                            severity="FATAL",
+                            message=f"หลุดหางเสียงสุภาพ ({speaker} -> {listener}) ทั้งที่ระดับภาษา={formality} และไม่ใช้คำลงท้าย",
+                            expected=f"self='{expected_self}', target='{expected_target}', ending='(none)'",
+                            actual=clean_trans
+                        ))
+
+        # 3.3 Universal Thai Orthography Guard: จับสระไทยผิดหลักไวยากรณ์ (เช่น ิ/ี/ึ/ื ตามด้วย า ตรงๆ อย่าง 'มีา')
+        bad_thai_vowel = re.search(r"[\u0E01-\u0E2E][\u0E34\u0E35\u0E36\u0E37]\u0E32", clean_trans)
+        if bad_thai_vowel:
+            violations.append(AuditViolation(
+                dimension="ORTHOGRAPHY",
+                severity="FATAL",
+                message=f"พบคำสะกดภาษาไทยผิดหลักสระ (พยัญชนะคั่นตกหล่น): '{bad_thai_vowel.group(0)}'",
+                expected="ตรวจสอบตัวสะกดภาษาไทยให้ถูกต้องตาม Glossary",
+                actual=bad_thai_vowel.group(0)
+            ))
 
         # -------------------------------------------------------------
         # DIMENSION 4: Contextual SFX & Prohibited Expressions (FATAL)

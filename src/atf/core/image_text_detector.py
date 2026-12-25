@@ -71,6 +71,8 @@ class ImageTextDetector:
         """ตรวจสอบว่า RapidOCR พร้อมใช้งานหรือไม่"""
         return HAS_RAPIDOCR
 
+    _CJK_CHAR = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uff66-\uff9f]")
+
     VALID_2LETTER_WORDS = {
         "OK", "NO", "GO", "UP", "HP", "MP", "LV", "EX", "UI", "VS", "ON", "TV",
         "PC", "MY", "IN", "TO", "AT", "BY", "HE", "WE", "IS", "AM", "IT", "IF",
@@ -78,7 +80,7 @@ class ImageTextDetector:
     }
 
     @classmethod
-    def is_valid_game_text(cls, text: str, confidence: float = 1.0, min_score: float = 0.65) -> bool:
+    def is_valid_game_text(cls, text: str, confidence: float = 1.0, min_score: float = 0.65, cjk_source: bool = False) -> bool:
         """
         Human-Vision Lexical Validator (Zero-Hallucination & Zero-Noise Invariant):
         ตรวจพิสูจน์ว่าข้อความที่สกัดได้เป็น 'ตัวหนังสือของเกมจริง' ไม่ใช่สิ่งรบกวนทางสายตา (Visual Noise):
@@ -95,6 +97,8 @@ class ImageTextDetector:
         txt = text.strip()
         if not txt or confidence < min_score:
             return False
+        if cjk_source:  # เกมต้นฉบับญี่ปุ่น/จีน: อักษร CJK คือข้อความจริง — ตัดแค่ตัวเดี่ยวที่มักหลอนจากลายเส้น
+            return len(cls._CJK_CHAR.findall(txt)) >= 2
 
         # 1. ปฏิเสธ CJK/ตัวอักษรจีนแปลกปลอมที่หลอนมาจากลายเส้นกราฟิก
         # สำหรับเกมภาษาอังกฤษ หากมีตัวอักษรจีน/ญี่ปุ่นปนเปื้อนโดยไม่มีคำภาษาอังกฤษยาว >= 3 ตัวอักษร ถือเป็น Noise 100%
@@ -453,7 +457,7 @@ class ImageTextDetector:
         return res
 
     @classmethod
-    def detect_text_rapidocr(cls, image_input: Union[str, bytes, Any], min_score: float = 0.65) -> Dict[str, Any]:
+    def detect_text_rapidocr(cls, image_input: Union[str, bytes, Any], min_score: float = 0.65, cjk_source: bool = False) -> Dict[str, Any]:
         """
         สกัดข้อความและ Bounding Box ด้วย RapidOCR (PP-OCRv4 ONNX):
         - ผสานระบบ Human-Vision Lexical Validator ตัดข้อความหลอน (米, 十, e, X) ออกเด็ดขาด 100%
@@ -511,7 +515,7 @@ class ImageTextDetector:
             text = str(text).strip()
 
             # ตรวจสอบผ่านตัวกรอง Human-Vision Lexical Validator
-            if not cls.is_valid_game_text(text, confidence=score, min_score=min_score):
+            if not cls.is_valid_game_text(text, confidence=score, min_score=min_score, cjk_source=cjk_source):
                 continue
 
             # คำนวณพิกัด Bounding Box มาตรฐาน (X, Y, Width, Height)

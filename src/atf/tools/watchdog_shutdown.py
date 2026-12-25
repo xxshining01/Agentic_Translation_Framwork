@@ -15,8 +15,12 @@ import json
 import subprocess
 from datetime import datetime
 
-CHECKPOINT_PATH = r"E:\GameTranslator\5 Days of Separation After Story+ (output)\tlas\checkpoints\triad_resolution_checkpoint.json"
-FINAL_MAP_PATH = r"E:\GameTranslator\5 Days of Separation After Story+ (output)\tlas\triad_resolution_map.json"
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "../..")))
+from atf.core.manifest_loader import load_manifest  # noqa: E402
+
+_TLAS_DIR = load_manifest().get("output_tlas_dir") or ""
+CHECKPOINT_PATH = os.path.join(_TLAS_DIR, "checkpoints", "triad_resolution_checkpoint.json")
+FINAL_MAP_PATH = os.path.join(_TLAS_DIR, "triad_resolution_map.json")
 TARGET_CMD_KEYWORD = "prepare-triad"
 
 

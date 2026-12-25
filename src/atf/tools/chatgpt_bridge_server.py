@@ -5,6 +5,7 @@ ChatGPT Web Bridge Server for ATF (Agentic Translation Framework)
 """
 
 import json
+import os
 import time
 import uuid
 import queue
@@ -18,6 +19,19 @@ logger = logging.getLogger("ChatGPTBridge")
 
 # คิวงานและที่เก็บผลลัพธ์
 TASK_QUEUE = queue.Queue()
+# ChatGPT ล็อกบัญชีเมื่อส่งถี่: ส่งพร็อมพ์ห่างกันอย่างน้อยเท่านี้ (วินาที นับจากเริ่มส่งครั้งก่อน) ปรับได้ด้วย ATF_BRIDGE_MIN_INTERVAL, 0 = ไม่หน่วง
+MIN_PROMPT_INTERVAL = float(os.environ.get("ATF_BRIDGE_MIN_INTERVAL", "55"))
+_PACE = {"lock": threading.Lock(), "last": 0.0}
+
+
+def wait_for_send_slot(now=time.monotonic, sleep=time.sleep) -> float:
+    """รอให้ถึงคิวส่งพร็อมพ์ถัดไป; คืนจำนวนวินาทีที่รอ"""
+    with _PACE["lock"]:
+        waited = max(0.0, _PACE["last"] + MIN_PROMPT_INTERVAL - now()) if _PACE["last"] else 0.0
+        if waited:
+            sleep(waited)
+        _PACE["last"] = now()
+        return waited
 ACTIVE_TASKS = {}
 CLIENT_CONNECTED = {"last_seen": 0, "active": False}
 
@@ -119,7 +133,9 @@ class BridgeHTTPRequestHandler(BaseHTTPRequestHandler):
                     "status": status,
                     "content": content,
                     "error": error_msg,
-                    "chat_limit_reached": chat_limit_reached
+                    "chat_limit_reached": chat_limit_reached,
+                    "is_rate_limited": payload.get("is_rate_limited", False),
+                    "wait_minutes": payload.get("wait_minutes"),
                 }
                 task_obj["event"].set()
                 if status == "error":
@@ -321,6 +337,9 @@ class BridgeHTTPRequestHandler(BaseHTTPRequestHandler):
                 "response": None
             }
 
+            paced = wait_for_send_slot()
+            if paced >= 1:
+                logger.info(f"Pacing: waited {paced:.0f}s (min interval {MIN_PROMPT_INTERVAL:.0f}s) to avoid ChatGPT account lock")
             logger.info(f"Enqueuing task {task_id} (Prompt size: {len(full_prompt)} chars). Waiting for Userscript...")
             TASK_QUEUE.put(task_item)
 

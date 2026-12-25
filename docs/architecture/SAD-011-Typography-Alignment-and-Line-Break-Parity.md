@@ -1,5 +1,7 @@
 # Software Architecture Document (SAD)
 
+> **สถานะการใช้งานจริง (ตรวจ 2026-12-16):** `core/smart_line_splitter.py` (ทำงานอัตโนมัติใน `atf.py translate`); สคริปต์ `inspect_line_breaks.py` / `repair_line_breaks.py` / `sync_checkpoint_to_csv.py` ไม่มีแล้ว — ดู [Doc–Code Drift Register](../ARCHITECTURE_INDEX.md)
+
 **หมายเลขเอกสาร:** SAD-011  
 **ชื่อระบบ:** Typography Alignment and Line-Break Parity Architecture  
 **สถานะ:** Approved Architecture  

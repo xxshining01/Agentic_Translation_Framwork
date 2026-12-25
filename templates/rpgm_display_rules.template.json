@@ -1,0 +1,20 @@
+{
+  "_doc": "กฎ Displayable เฉพาะเกมสำหรับ atf.py rpgm (ADR-038). คัดลอกไปไว้ที่ <output_tlas_dir>/rpgm_display_rules.json หรือระบุ path ใน manifest คีย์ rpgm_display_rules. ช่องฐานข้อมูลมาตรฐานของ RPG Maker (Actors/Items/System ฯลฯ) และคำสั่ง 101/401/405/102/320/324/325 รวมไว้ในโค้ดแล้ว",
+  "shown_fields": [
+    [
+      "<ชื่อไฟล์ JSON ไม่มี .json (regex)>",
+      "<JSON path คั่นด้วย / ตัวเลขคือ index (regex)>"
+    ]
+  ],
+  "shown_plugin_commands": [
+    "<คำขึ้นต้นของ plugin command ที่วาดข้อความขึ้นจอ>"
+  ],
+  "lang_table": {
+    "format": "mveelang",
+    "lang": "th",
+    "output": "www/data/lang/th.json",
+    "font": "",
+    "fontFirst": false,
+    "label": "ไทย"
+  }
+}

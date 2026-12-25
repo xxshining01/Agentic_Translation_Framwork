@@ -18,8 +18,12 @@ from typing import Dict, Any, Tuple, Optional, List
 
 # หา Root Directory ของ Workspace
 WORKSPACE_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../.."))
+SRC_DIR = os.path.join(WORKSPACE_ROOT, "src")
+if SRC_DIR not in sys.path:
+    sys.path.insert(0, SRC_DIR)
+from atf.core.manifest_loader import get_manifest_path
 DATA_DIR = os.path.join(WORKSPACE_ROOT, "data")
-MANIFEST_PATH = os.path.join(DATA_DIR, "project_manifest.json")
+MANIFEST_PATH = get_manifest_path(WORKSPACE_ROOT)
 
 
 def detect_defaults() -> Dict[str, str]:
@@ -224,7 +228,7 @@ def validate_baseline_profiles(profiles_dir: str) -> Tuple[bool, str, int]:
     if not os.path.exists(profiles_dir) or not os.path.isdir(profiles_dir):
         return False, "ไม่พบโฟลเดอร์ Character Profiles บนดิสก์", 0
 
-    json_files = glob.glob(os.path.join(profiles_dir, "*.json"))
+    json_files = glob.glob(os.path.join(glob.escape(profiles_dir), "*.json"))
     count = len(json_files)
     if count == 0:
         return False, "โฟลเดอร์มีอยู่จริงแต่ไม่มีไฟล์ Character Profile (.json)", 0
@@ -422,7 +426,8 @@ def save_manifest(data: Dict[str, Any], seed_output_workspace: bool = False) -> 
         "output_plugins_csv": out_plugins_csv,
     }
 
-    # บันทึกไฟล์ Manifest หลัก
+    # บันทึกไฟล์ Manifest หลัก (สร้างโฟลเดอร์แม่ให้อัตโนมัติกรณีใช้ --manifest data/manifests/...)
+    os.makedirs(os.path.dirname(MANIFEST_PATH), exist_ok=True)
     with open(MANIFEST_PATH, "w", encoding="utf-8") as f:
         json.dump(manifest, f, ensure_ascii=False, indent=2)
 
@@ -454,7 +459,7 @@ def save_manifest(data: Dict[str, Any], seed_output_workspace: bool = False) -> 
         # 1. คัดลอก Baseline Profiles
         src_profiles = data.get("baseline_profiles_dir")
         if src_profiles and os.path.exists(src_profiles):
-            for pf in glob.glob(os.path.join(src_profiles, "*.json")):
+            for pf in glob.glob(os.path.join(glob.escape(src_profiles), "*.json")):
                 dst_pf = os.path.join(out_profiles_dir, os.path.basename(pf))
                 if _safe_seed_copy(pf, dst_pf):
                     seed_report["profiles_copied"] += 1
@@ -475,6 +480,55 @@ def save_manifest(data: Dict[str, Any], seed_output_workspace: bool = False) -> 
         seed_report["checkpoint_copied"] = _safe_seed_copy(data.get("baseline_checkpoint_json"), out_checkpoint_json)
 
     return MANIFEST_PATH, seed_report
+
+
+def create_project(game_dir: str, output_dir: str) -> Dict[str, Any]:
+    """สร้างโปรเจกต์ใหม่จากโฟลเดอร์เกมอย่างเดียว: ตรวจเอนจิน, ถอดบทเป็น CSV เอง (RPG Maker), เขียน manifest ที่ ATF_MANIFEST_PATH"""
+    if os.path.exists(MANIFEST_PATH):
+        raise FileExistsError(f"มีโปรเจกต์นี้อยู่แล้ว: {MANIFEST_PATH}")
+    ok, msg, sub = validate_game_dir(game_dir)
+    if not ok:
+        raise ValueError(msg)
+    print(f"🎮 {msg}")
+    ok, out_msg = validate_output_workspace(output_dir)
+    if not ok:
+        raise ValueError(out_msg)
+    data = {
+        "project_name": os.path.splitext(os.path.basename(MANIFEST_PATH))[0],
+        "engine": sub["engine"], "game_dir": game_dir, "game_data_dir": sub["data_dir"], "game_plugins_js": sub["plugins_js"],
+        "renpy_game_dir": sub.get("renpy_game_dir", ""), "renpy_tl_dir": sub.get("renpy_tl_dir", ""), "output_dir": output_dir,
+    }
+    if sub["engine"] == "rpgm":
+        from atf.rpgm import data_layer
+        data["pre_csv"] = os.path.join(output_dir, "rpgm_raw.csv")
+        if os.path.exists(data["pre_csv"]):  # สร้างซ้ำหลังหยุดกลางทาง: ใช้ไฟล์ที่ถอดไว้แล้ว
+            data["pre_csv_rows"] = validate_pre_csv(data["pre_csv"])[2]
+        else:
+            data["pre_csv_rows"] = data_layer.extract(sub["data_dir"], data["pre_csv"], data_layer.DisplayRules(None))
+        print(f"📄 ถอดบทจากเกม {data['pre_csv_rows']:,} แถว -> {data['pre_csv']}")
+    path, _ = save_manifest(data)
+    print(f"✅ สร้างโปรเจกต์แล้ว -> {path}")
+    return data
+
+
+def carry_previous_work(old_out: str, new_out: str) -> None:
+    """เกมอัปเวอร์ชัน: คัดลอกตารางแปลและ tlas จากผลงานเวอร์ชันก่อน prepare/translate จะใช้คำแปลเดิมต่อ"""
+    # shortcut: RPG Maker enriched CSV is named after its raw CSV, so only processed_dialogues_v3.csv carries over; extend if RPGM upgrades need it.
+    for name in ("processed_dialogues_v3.csv",):
+        src = os.path.join(old_out, name)
+        if os.path.exists(src) and not os.path.exists(os.path.join(new_out, name)):
+            shutil.copy2(src, os.path.join(new_out, name))
+            print(f"📋 ใช้ตารางแปลเดิม: {src}")
+    old_tlas = os.path.join(old_out, "tlas")
+    if os.path.isdir(old_tlas):
+        # ไม่ทับไฟล์ที่โปรเจกต์ใหม่มีแล้ว; checkpoint ของ triad ตรวจ fingerprint เอง ฉากที่เปลี่ยนจะถูกทำใหม่
+        shutil.copytree(old_tlas, os.path.join(new_out, "tlas"), dirs_exist_ok=True, ignore=shutil.ignore_patterns("logs"),
+                        copy_function=lambda s, d: os.path.exists(d) or shutil.copy2(s, d))
+        print(f"📚 ใช้ข้อมูลตัวละคร/อภิธานศัพท์เดิม: {old_tlas}")
+        from atf.core import pronoun_locks
+        n = pronoun_locks.write_from_previous(old_tlas, os.path.join(new_out, "tlas"))
+        if n > 0:
+            print(f"🔒 ล็อกสรรพนามตามแพตช์ก่อน {n} คู่ -> {os.path.join(new_out, 'tlas', pronoun_locks.LOCK_FILE)}")
 
 
 def print_summary(data: Dict[str, Any], seed_report: Dict[str, Any] = None):
@@ -1023,7 +1077,19 @@ def run_cli():
 
 
 if __name__ == "__main__":
-    if "--cli" in sys.argv:
+    if "--carry" in sys.argv:  # --carry <ผลงานเวอร์ชันก่อน>: ใช้คำแปลเดิมกับโปรเจกต์นี้ (ใช้โดย UI)
+        try:
+            with open(MANIFEST_PATH, encoding="utf-8-sig") as f:
+                carry_previous_work(os.path.abspath(sys.argv[sys.argv.index("--carry") + 1]), json.load(f)["output_dir"])
+        except (IndexError, KeyError, ValueError, OSError) as e:
+            sys.exit(f"❌ {e}")
+    elif "--auto" in sys.argv:  # --auto <โฟลเดอร์เกม> <โฟลเดอร์ผลงาน>: ไม่ถามอะไร (ใช้โดย UI)
+        game, out = sys.argv[sys.argv.index("--auto") + 1:][:2]
+        try:
+            create_project(os.path.abspath(game), os.path.abspath(out))
+        except (ValueError, OSError) as e:
+            sys.exit(f"❌ {e}")
+    elif "--cli" in sys.argv:
         run_cli()
     else:
         try:

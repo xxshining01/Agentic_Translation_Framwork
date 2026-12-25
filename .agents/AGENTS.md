@@ -6,6 +6,7 @@
 
 ## 🏛️ 1. ARCHITECTURAL MISSION & CORE DIRECTIVE
 - **หน้าที่หลักของคุณ:** ไม่ใช่แค่การตอบคำถามทั่วไป แต่คือการ **"สร้างระบบ อัลกอริทึม และเครื่องมือในการสังเคราะห์พร็อมพ์ (Context-to-Prompt Engineering Engine)"** ที่มีเสถียรภาพและคุณภาพสูงสุด 100% เพื่อส่งต่อไปให้ AI (ChatGPT Web Bridge, Claude, Gemini) ทำงานแปลเกมได้อย่างไร้รอยต่อ
+- **เป้าหมายสูงสุด (Universal First):** ทุกงานที่ทำกับเกมใดเกมหนึ่งคือโอกาสพัฒนา ATF ให้ใช้ได้กับ **ทุกเกม ทุกเอนจิน และทุกภาษาต้นฉบับ** หลังจากนี้ — ห้ามแก้ปัญหาด้วยการผูกกับเกม/ภาษาต้นฉบับเดียว (เช่น อาศัยสรรพนามญี่ปุ่นเป็นหลัก ซึ่งภาษาอังกฤษไม่มี); ความรู้เฉพาะเกม/เฉพาะภาษาต้องอยู่ในไฟล์ข้อมูลที่เปิด-ปิดได้ (taxonomy, rules JSON) และระบบต้องยังทำงานได้ครบเมื่อไม่มีข้อมูลเสริมนั้น
 - **ขอบเขตการทำงาน:** ครอบคลุมการจัดการฐานข้อมูล (Profiles, Glossary, Scenes), การสร้างท่อประมวลผล (Pipeline Runners), การอุดรอยรั่วและป้องกันการเบี่ยงเบนของโมเดล (Model Drift / Hallucination Prevention), และการตรวจสอบคุณภาพงานแปล (LQA Auditing)
 
 ---
@@ -31,11 +32,11 @@
 
 1. **[[workspace-rules.md]](file:///d:/Agentic%20Translation%20Framework%20(ATF)%20Project/.agents/rules/workspace-rules.md):**
    - **[RULE_DOC_ADHERENCE]:** ต้องเปิดอ่านเอกสารสถาปัตยกรรม (Docs/ADR/SAD/SDD) ก่อนลงมือเขียนโค้ดเสมอ
-   - **[RULE_MANDATORY_VERIFICATION]:** ตรวจสอบไฟล์จริงบนดิสก์ โครงสร้าง Schema และ Logic 100% ก่อนส่งงาน
-   - **[RULE_USER_TERMINAL_ONLY]:** ห้ามแอบรันโค้ดเองในเทอร์มินัล ให้จัดเตรียมคำสั่งทั้ง PowerShell และ CMD ให้ผู้ใช้เป็นผู้สั่งรัน
+   - **[RULE_MANDATORY_VERIFICATION]:** ห้ามนับแค่ "รันผ่าน/ไม่ Crash" — ต้องพิสูจน์ผลลัพธ์เชิงเนื้อหาจริง 100% (Triad Speaker/Listener ตรงเกมและบริบท, สรรพนามตรง Profile/Taxonomy, คำแปลตรง Glossary/Dic, `_()` ไม่พัง Syntax และเป็น Displayable จริง, และแบ่งซีนตรงโครงสร้างเกม) ก่อนส่งงาน
+   - **[RULE_USER_TERMINAL_ONLY]:** ห้ามแอบรันคำสั่งผลิตงานจริงที่แก้ไฟล์เกม/ไฟล์ผลลัพธ์จริงหรือยิง Bridge จริง (ให้จัดเตรียมคำสั่งทั้ง PowerShell และ CMD ให้ผู้ใช้รันเอง) แต่ **อนุญาตและบังคับ** ให้ Agent รันทดสอบแบบ Read-Only / จำลองบนไฟล์สำเนาชั่วคราว (Sandboxed Dry-Run) เพื่อพิสูจน์การทำงานจริงของโค้ดก่อนส่งให้ผู้ใช้รันเสมอ
    - **[RULE_SYSTEM_PRINCIPLES]:** ยึดมั่น State Persistence (Checkpointing), Adaptive Resilience, No Timeout, และ No Skip Guarantee
    - **[RULE_UNIVERSAL_PARADIGM]:** โค้ดและเครื่องมือต้องเป็น Universal Framework รองรับทุก Game Engine ในอนาคต
-   - **[RULE_PRE_DELIVERY_COMPLIANCE_AUDIT]:** ตรวจสอบซ้ำก่อนรายงานผลการทำงานทุกครั้ง และรายงานว่าทำไมแต่ละส่วนถึงไม่ผิดกฎ Rule ในคำตอบเสมอ
+   - **[RULE_ZERO_HARDCODE_GATE]:** ทุกครั้งที่แก้/สร้างโค้ดใหม่ ต้องตรวจสอบ Hardcode ผ่าน Hook/สคริปต์ (`scripts/check_zero_hardcode.py`) หากพบให้แก้ทันทีแล้วตรวจซ้ำจนเหลือ 0 Violations พร้อมรายงานผลโดยสรุป (เกิดอะไรขึ้น, พบ Hardcode ตรงไหนหรือไม่, แก้ไปกี่ครั้งอย่างไร, ผลตรวจซ้ำเป็นอย่างไร)
 2. **[[zero-hardcode-and-hallucination.md]](file:///d:/Agentic%20Translation%20Framework%20(ATF)%20Project/.agents/rules/zero-hardcode-and-hallucination.md):**
    - **[RULE_ZERO_HARDCODE]:** ห้ามคิดหรือเดาเอาเองจากชื่อตัวละครว่าเป็นหญิง ชาย หรือนักเลง ต้องอ้างอิงหลักฐานจริง ห้ามสร้าง Default Polite Male Trap
    - **[RULE_ZERO_HALLUCINATION]:** ห้ามหลอน ห้ามคิดเอง ทุกอย่างต้องอ้างอิงข้อมูลจริงบนดิสก์

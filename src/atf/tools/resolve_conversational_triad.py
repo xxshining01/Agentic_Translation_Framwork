@@ -88,7 +88,7 @@ def build_dynamic_entity_map(workspace_root=WORKSPACE_ROOT, tlas_dir=None):
         profiles_dir = os.path.join(workspace_root, "data", "tlas", "profiles")
 
     if os.path.exists(profiles_dir):
-        for pf in glob.glob(os.path.join(profiles_dir, "*.json")):
+        for pf in glob.glob(os.path.join(glob.escape(profiles_dir), "*.json")):
             try:
                 with open(pf, "r", encoding="utf-8") as f:
                     pdata = json.load(f)
@@ -247,15 +247,9 @@ def detect_third_person_exclusion(text, speaker, candidates, entity_map):
     return excluded
 
 
-def load_manifest(workspace_root: str = WORKSPACE_ROOT):
-    manifest_path = os.path.join(workspace_root, "data", "project_manifest.json")
-    if os.path.exists(manifest_path):
-        try:
-            with open(manifest_path, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except Exception:
-            pass
-    return {}
+if os.path.join(WORKSPACE_ROOT, "src") not in sys.path:
+    sys.path.insert(0, os.path.join(WORKSPACE_ROOT, "src"))
+from atf.core.manifest_loader import load_manifest  # honours --manifest (ATF_MANIFEST_PATH)
 
 
 def resolve_triads(csv_path=None):

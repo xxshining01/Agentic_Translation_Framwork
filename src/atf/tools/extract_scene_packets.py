@@ -29,18 +29,15 @@ SRC_DIR = os.path.join(WORKSPACE_ROOT, "src")
 if SRC_DIR not in sys.path:
     sys.path.insert(0, SRC_DIR)
 
+from atf.core.manifest_loader import get_manifest_path
 from atf.core.speaker_tag_parser import detect_speaker_tag_style, load_actor_id_map, parse_speaker_tag
 
-MANIFEST_PATH = os.path.join(WORKSPACE_ROOT, "data", "project_manifest.json")
+MANIFEST_PATH = get_manifest_path(WORKSPACE_ROOT)
 
 SYNTACTIC_SPEAKER_REGEX = re.compile(r'^[【\[]([^】\]\r\n]+)[】\]]|^\\[Nn][a-zA-Z]{0,2}<([^>\r\n]+)>|^<([^:>]+):?>')
 
 
-def load_manifest():
-    if os.path.exists(MANIFEST_PATH):
-        with open(MANIFEST_PATH, "r", encoding="utf-8") as f:
-            return json.load(f)
-    return {}
+from atf.core.manifest_loader import load_manifest
 
 
 def get_output_packets_path(manifest=None):
@@ -201,6 +198,7 @@ def extract_page_ast_items(cmd_list: list):
             joined = "\n".join(curr_108).strip()
             if joined:
                 technical_norms.add(normalize_text(joined))
+                items.append(("note", joined))  # โน้ตผู้พัฒนา: บริบทให้ Triad (ไม่ใช่บทพูด)
             curr_108.clear()
 
     for c in cmd_list or []:
@@ -251,6 +249,8 @@ def extract_page_ast_items(cmd_list: list):
                 raw_tech = str(params[0]).strip()
                 if raw_tech:
                     technical_norms.add(normalize_text(raw_tech))
+                    if code == 356:
+                        items.append(("command", raw_tech))  # คำสั่งจัดฉาก (เช่นวางตัวละคร): Triad ใช้หาว่าใครอยู่ในฉาก
 
     flush_401()
     flush_405()
@@ -560,7 +560,11 @@ def extract_packets(csv_path: str, data_dir: str = None):
                 page_choices = []
                 spks = set()
 
+                pending_notes = []
                 for item_kind, item_text in p["items"]:
+                    if item_kind in ("note", "command"):
+                        pending_notes.append(("[cmd] " if item_kind == "command" else "") + item_text.strip())
+                        continue
                     nb = normalize_text(item_text)
                     if not nb or not norm_to_positions.get(nb):
                         continue
@@ -595,8 +599,13 @@ def extract_packets(csv_path: str, data_dir: str = None):
                         dlg_item["choice_metadata"] = c_info
                         page_choices.append(c_info)
 
+                    if pending_notes:
+                        dlg_item["notes_before"] = pending_notes
+                        pending_notes = []
                     page_dlgs.append(dlg_item)
 
+                if page_dlgs and pending_notes:
+                    page_dlgs[-1]["notes_after"] = pending_notes
                 if page_dlgs:
                     has_chars = len(spks) > 0
                     pkt_type = "CUTSCENE" if (has_chars or len(page_dlgs) > 1) else "INSPECTION_AMBIENT"
@@ -613,6 +622,7 @@ def extract_packets(csv_path: str, data_dir: str = None):
                         "location": f"CommonEvent: {ev_name}" if is_common_events else location_label,
                         "event_id": ev_id,
                         "event_name": ev_name,
+                        "x": ev.get("x"), "y": ev.get("y"),
                         "page_num": p["page_num"],
                         "story_switch": p["story_switch"],
                         "sprite": p["sprite"],
@@ -686,7 +696,7 @@ def extract_packets(csv_path: str, data_dir: str = None):
                         new_items = []
                         for kind, txt in raw_items:
                             nb = normalize_text(txt)
-                            if nb and nb not in seen_in_ce:
+                            if kind in ("note", "command") or (nb and nb not in seen_in_ce):
                                 new_items.append((kind, txt))
                                 seen_in_ce.add(nb)
                         if new_items:
@@ -789,7 +799,7 @@ def extract_packets(csv_path: str, data_dir: str = None):
                 new_items = []
                 for kind, txt in raw_items:
                     nb = normalize_text(txt)
-                    if nb and nb not in seen_in_map:
+                    if kind in ("note", "command") or (nb and nb not in seen_in_map):
                         new_items.append((kind, txt))
                         seen_in_map.add(nb)
 
@@ -805,6 +815,7 @@ def extract_packets(csv_path: str, data_dir: str = None):
                 ast_events_structured.append({
                     "event_id": e_id,
                     "event_name": e_name,
+                    "x": e.get("x"), "y": e.get("y"),  # ตำแหน่งบนแมพ: Triad ใช้หา NPC ที่ยืน/นั่งอยู่ด้วยกัน
                     "pages": pages_struct
                 })
 

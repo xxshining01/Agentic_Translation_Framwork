@@ -48,22 +48,23 @@ graph LR
 ```text
 Agentic Translation Framework (ATF)/
 ├── .agents/                 # AI Agent Skills, Rules & Project Memories
-├── archive/                 # โฟลเดอร์เก็บโค้ดยุคเก่าและสคริปต์เฉพาะกิจ (Safely Archived)
-│   ├── legacy_agents/       # โค้ดยุคแรก (Early Multi-Agent / Gemma Prototype)
-│   ├── legacy_tools/        # สคริปต์ซ่อมและสคริปต์วิเคราะห์ย่อยในอดีต 65+ รายการ
-│   └── root_scripts/        # สคริปต์เทสต์ชั่วคราวและตัวรันเก่าใน Root
-├── data/                    # โฟลเดอร์ฐานข้อมูลและเทมเพลต
-│   ├── project_manifest.json# ไฟล์กำหนดตำแหน่งโฟลเดอร์เกมและเส้นทางไฟล์ของโปรเจกต์
-│   ├── plugins_texts.csv    # ตารางแปลข้อความ UI เมนูจาก plugins.js
-│   └── tlas/                # ฐานข้อมูล Master Glossary, Profiles และ Pronoun Matrix
-├── docs/                    # สถาปัตยกรรมและคู่มือการใช้งาน (ADR / SAD / SDD / USER_MANUAL.md)
-├── src/
-│   └── atf/
-│       ├── core/            # โมดูลระบบหลัก (DisplayableEngine, Masker, Splitter, LQA, Scanner)
-│       └── tools/           # เครื่องมือปฏิบัติการหลัก (Bridge Server, Translation Runner, Triad Engine)
-├── requirements.txt         # รายการแพ็กเกจ Python ที่จำเป็น
-├── atf.py                   # Master Unified CLI สั่งการทำงานครบวงจรในคำสั่งเดียว
-└── translate.py             # ทางลัดสำหรับสั่งรันการแปล (Shortcut to `python atf.py translate`)
+├── data/
+│   ├── project_manifest.json# Manifest ที่ใช้งานอยู่ (สร้างโดย `atf.py setup`; ใช้ไฟล์อื่นได้ด้วย `--manifest`)
+│   └── tlas/                # ฐานข้อมูล TLAS ค่าเริ่มต้น (โปรเจกต์จริงเขียนลง output_dir ตาม manifest — ADR-024)
+├── docs/                    # ADR / SAD / SDD / USER_MANUAL.md
+├── prompts/                 # แม่แบบ Prompt
+├── templates/               # แม่แบบ taxonomy / sfx / dic glossary
+├── src/atf/
+│   ├── core/                # DisplayableEngine, ControlCodeMasker, SmartLineSplitter, LQA Auditor, GlossaryScanner, SceneContextManager
+│   ├── renpy/               # ไปป์ไลน์เฉพาะ Ren'Py (prepare/export/mod packager/display auditor/image localizer)
+│   └── tools/               # สคริปต์แต่ละ Stage ที่ atf.py เรียกใช้ (Bridge, Runner, Triad, Profiles, Glossary, Plugins, Images)
+├── scripts/                 # check_zero_hardcode.py, audit_full_proof.py
+├── qa/                      # QA harness และรายงาน baseline
+├── tests/                   # ชุดทดสอบ
+├── atf.py                   # Master Unified CLI
+├── extract_game_plugins.py  # [RPGM] สกัดข้อความ UI จาก plugins.js + js/plugins/*.js ก่อน setup
+├── renpy_prep.py            # [Ren'Py] เครื่องมือเตรียมเกมก่อน setup
+└── translate.py             # ทางลัด = `python atf.py translate`
 ```
 
 ---
@@ -144,6 +145,7 @@ flowchart LR
 
 #### ขั้นตอนที่ 1: ตั้งค่า Workspace และตำแหน่งไฟล์เกม:
 ```bash
+python atf.py ui                    # หน้าต่างโปรแกรม (หรือดับเบิลคลิก ATF.bat) ไม่ต้องพิมพ์คำสั่ง
 python atf.py setup
 ```
 
@@ -174,151 +176,106 @@ python atf.py verify
 
 #### ขั้นตอนที่ 6: ฉีดคำแปล UI เมนู และส่งออกไฟล์แพตช์เกม:
 ```bash
+# แปลข้อความ UI ของปลั๊กอิน (plugins_texts.csv) — ทำก่อนหรือหลังบทสนทนาก็ได้
+python atf.py translate --plugins
+
 # ฉีดคำแปลเมนูเข้า www/js/plugins.js
 python atf.py plugins --inject
 
-# ส่งออกไฟล์ CSV สำหรับนำไปแพตช์เกม
+# RPG Maker: เขียนคำแปลกลับลง raw_pre_csv (5 คอลัมน์) เพื่อนำไป Inject ผ่าน Translator++
 python atf.py export
 ```
-# แปลข้อความ UI เมนูก่อน
-python translate.py --plugins
 
-# แปลบทสนทนาทั้งหมดอย่างต่อเนื่อง
-python translate.py --all
-```
+> **RPG Maker:** ATF ไม่ได้อ่าน/เขียน `www/data/*.json` เอง — ต้นทางคือ CSV 5 คอลัมน์ (`raw_pre_csv`) จาก Translator++ และ `export` เขียนคำแปลกลับลงไฟล์เดียวกัน การสร้างไฟล์เกมขั้นสุดท้ายทำใน Translator++
 
 ---
 
 ### 🟡 CASE B: อัปเดตแพตช์เวอร์ชันใหม่ (Patch Version Update)
 
-เมื่อผู้พัฒนาเกมปล่อยแพตช์เวอร์ชันใหม่ (มีข้อความเพิ่มขึ้น เช่น 14,000+ บรรทัดใหม่):
+ATF ไม่มีคำสั่งเฉพาะสำหรับ Delta — ใช้ขั้นตอนปกติซ้ำบน CSV เวอร์ชันใหม่ (แถวที่แปลแล้วถูกเก็บไว้ แถวว่างคือคิวแปล):
 
-#### Stage B1: ประกบไฟล์และแยก Delta Queue
-ระบบจะนำไฟล์แพตช์ใหม่มาประกบกับบทแปลเดิม บรรทัดที่เคยแปลแล้วจะถูกเก็บรักษาไว้ 100% และคัดแยกเฉพาะบรรทัดใหม่ที่ว่างเปล่าเป็นคิวแปล
-
-#### Stage B2: สกัดศัพท์ใหม่ประจำแพตช์
 ```bash
-# สกัดไอเทม/อุปกรณ์ใหม่
-python extract_glossary.py
-
-# สกัดสถานที่ใหม่จากบทสนทนา
-python harvest_places.py
-
-# นำเข้าคำศัพท์ที่แปลแล้วสู่ Glossary
-python import_glossary.py
-```
-
-#### Stage B3: Re-trace ฉากบนแผนที่ใหม่
-```bash
-python trace_scenes.py
-```
-
-#### Stage B4: ซิงค์และวิเคราะห์ตัวละครใหม่
-```bash
-python sync_profiles.py
-```
-
-#### Stage B5: แปลเฉพาะแถวว่างใหม่ (Empty-only Mode)
-```bash
-# แปลเฉพาะข้อความใหม่โดยข้ามข้อความเดิมทั้งหมด
-python translate.py --empty-only
+python atf.py setup                 # ชี้ raw_pre_csv / game_data_directory ไปที่เวอร์ชันใหม่
+python atf.py prepare-scenes        # สกัดฉากใหม่ (scene packets)
+python atf.py prepare-glossary      # สกัดชื่อ/ไอเทม/สถานที่ใหม่จากตัวเกม
+python atf.py translate-glossary    # แปลศัพท์ใหม่ใน Glossary
+python atf.py prepare-whitelist     # คัดตัวละครใหม่
+python atf.py prepare-triad         # วิเคราะห์ Speaker/Listener ของฉากใหม่
+python atf.py prepare-profiles      # อัปเดตโปรไฟล์ตัวละคร
+python atf.py prepare-matrix        # อัปเดตตารางสรรพนาม
+python atf.py prepare-table         # ประกอบตาราง 10 คอลัมน์ใหม่
+python atf.py translate --empty-only  # แปลเฉพาะแถวที่ยังว่าง
 ```
 
 ---
 
 ### 🏁 การตรวจสอบคุณภาพและนำเข้าเกม (Convergence Phases)
 
-#### Phase 6: ตรวจสอบความถูกต้องของระบบและฐานข้อมูล
-```bash
-python verify_integrity.py
-```
-
-#### Phase 7 & 8: ซิงค์ Checkpoint และจัดระเบียบบรรทัดภาษาไทย
-ดึงคำแปลทั้งหมดจาก Checkpoint บันทึกลงในไฟล์ CSV พร้อมจัดบรรทัดภาษาไทยให้ตรงกับต้นฉบับ:
-```bash
-python sync_checkpoint.py
-```
-
-#### Phase 9: ฉีดคำแปลกลับเข้าสู่ตัวเกม
-```bash
-# 1. ฉีดคำแปล UI เมนูกลับเข้า plugins.js ของเกม
-python inject_plugins.py
-```
-2. นำไฟล์ CSV บทสนทนาที่แปลเสร็จแล้ว วางลงในโฟลเดอร์เกม หรือ Recompile ผ่าน Translator++
-3. เปิดเล่นเกมเพื่อตรวจสอบความเรียบร้อย
+| งาน | คำสั่ง |
+| :--- | :--- |
+| ตรวจ LQA ทั้งตาราง | `python atf.py verify` |
+| แปลซ่อมแถวที่สรรพนาม/Triad ผิด | `python atf.py translate --repair-pronouns` |
+| ตัดบรรทัดภาษาไทย + คืนรหัสควบคุม | ทำอัตโนมัติใน `translate` (SmartLineSplitter + Unmasker); ซ่อมย้อนหลัง: `python src/atf/core/smart_line_splitter.py --file <csv> --checkpoint <checkpoint.json> --dry-run` |
+| ฉีดคำแปล UI ปลั๊กอิน | `python atf.py plugins --inject` |
+| ส่งออก CSV แพตช์ (RPGM) | `python atf.py export` แล้ว Inject ผ่าน Translator++ |
 
 ---
 
 ### 🖼️ การแปลภาพกราฟิกในเกม (Image Localization: Photoshop Hybrid Workflow)
 
-ATF รองรับท่อส่งข้อมูลการแปลภาพแบบ Hybrid ร่วมกับ Adobe Photoshop (ADR-026 ถึง ADR-034):
+- **Ren'Py:** `python atf.py images --scan` แล้ว `python atf.py images --push`
+- **RPG Maker:** ใช้ `src/atf/tools/image_chat_localizer.py` (ADR-026 ถึง ADR-034)
 
-1. **สแกนและคัดกรองเฉพาะภาพที่มี Text (ตัด CG/Sprite ออกอัตโนมัติ):**
-   ```bash
-   python localize_images.py scan --decrypt
-   ```
-2. **สกัด Text ลงตารางและยุบรวมคำซ้ำ (Catalog, Repair & Dedupe):**
-   ```bash
-   python localize_images.py catalog --rebuild
-   python localize_images.py repair
-   python localize_images.py dedupe
-   ```
-3. **แปลใน `unique_dialogues.csv` แล้วกระจายคำแปลกลับสู่ทุกภาพ:**
-   ```bash
-   python localize_images.py propagate
-   ```
-4. **เปิดไฟล์ใน `raw/` แต่งใน Photoshop แล้วเซฟภาพภาษาไทย (.png) ลงโฟลเดอร์ `translated/`**
-5. **เข้ารหัสและอัดภาพภาษาไทยกลับเข้าตัวเกม (.png -> .rpgmvp):**
-   ```bash
-   python localize_images.py encrypt --folder pictures
-   ```
+```bash
+python src/atf/tools/image_chat_localizer.py scan --decrypt          # คัดเฉพาะภาพที่มีตัวอักษร
+python src/atf/tools/image_chat_localizer.py catalog --rebuild       # OCR ลงตาราง
+python src/atf/tools/image_chat_localizer.py repair                  # ซ่อมคำผิดจาก OCR
+python src/atf/tools/image_chat_localizer.py dedupe                  # ยุบข้อความซ้ำเป็น unique_dialogues.csv
+python src/atf/tools/image_chat_localizer.py propagate               # กระจายคำแปลกลับทุกภาพ
+python src/atf/tools/image_chat_localizer.py render                  # (ทางเลือก) วาดข้อความไทยลงภาพอัตโนมัติ
+python src/atf/tools/image_chat_localizer.py encrypt --folder pictures  # .png -> .rpgmvp เข้าเกม
+```
+คำสั่งย่อยอื่น: `decrypt`, `clean`, `sync` (ดู `--help`)
 
 ---
 
 ## 📋 สรุปคำสั่งที่ใช้งานบ่อย (Cheat Sheet)
 
-| การทำงาน | คำสั่ง PowerShell / CMD |
+ตารางคำสั่งครบทุกตัว (PowerShell และ CMD) อยู่ที่ [USER_MANUAL.md หมวด 9](docs/USER_MANUAL.md)
+
+| การทำงาน | คำสั่ง |
 | :--- | :--- |
-| **เปิด Bridge Server** | `python src/atf/tools/chatgpt_bridge_server.py` |
-| **ตั้งค่า Path โปรเจกต์** | `python setup_paths.py` |
-| **ตรวจความสมบูรณ์ของระบบ** | `python verify_integrity.py` |
-| **สกัด UI ปลั๊กอิน** | `python extract_plugins.py` |
-| **สกัดฉากเนื้อเรื่อง** | `python trace_scenes.py` |
-| **สกัดคำศัพท์ใหม่** | `python extract_glossary.py` |
-| **สกัดสถานที่จากบทสนทนา** | `python harvest_places.py` |
-| **นำเข้าคำศัพท์** | `python import_glossary.py` |
-| **เริ่มแปล (ทั้งหมด)** | `python translate.py --all` |
-| **เริ่มแปล (เฉพาะแถวใหม่)** | `python translate.py --empty-only` |
-| **ซิงค์ Checkpoint สู่ CSV** | `python sync_checkpoint.py` |
-| **ฉีดคำแปลเข้า plugins.js** | `python inject_plugins.py` |
-| **สแกนคัดแยกภาพที่มี Text** | `python localize_images.py scan --decrypt` |
-| **สกัด Text ภาพลงตาราง** | `python localize_images.py catalog --rebuild` |
-| **ยุบรวมข้อความภาพซ้ำ (Dedupe)** | `python localize_images.py dedupe` |
-| **กระจายคำแปลภาพที่ซ้ำกัน** | `python localize_images.py propagate` |
-| **อัดภาพภาษาไทยกลับเข้าเกม** | `python localize_images.py encrypt --folder pictures` |
+| ตั้งค่า Manifest | `python atf.py setup` |
+| เปิด Bridge Server | `python atf.py bridge` |
+| สกัด UI ปลั๊กอิน (RPGM) | `python extract_game_plugins.py` หรือ `python atf.py plugins --extract` |
+| เตรียมข้อมูลครบทุก Stage | `python atf.py prepare-all` |
+| เริ่มแปล (ทั้งหมด / เฉพาะแถวว่าง / UI ปลั๊กอิน) | `python atf.py translate` / `--empty-only` / `--plugins` |
+| ตรวจ LQA | `python atf.py verify` |
+| ฉีดคำแปลเข้า plugins.js | `python atf.py plugins --inject` |
+| ส่งออกแพตช์ | `python atf.py export` |
+| เฝ้าโพรเซสที่กำลังรัน | `python atf.py watchdog` |
+| ใช้ Manifest อื่น | `python atf.py --manifest <path> <command>` |
 
 ---
 
 ## 🛠️ การแก้ไขปัญหาที่พบบ่อย (Troubleshooting)
 
 - **Userscript ไม่เชื่อมต่อกับ Bridge Server:**
-  - ตรวจสอบว่าได้รัน `python src/atf/tools/chatgpt_bridge_server.py` อยู่หรือไม่
+  - ตรวจสอบว่าได้รัน `python atf.py bridge` อยู่หรือไม่
   - เปิดเบราว์เซอร์ไปที่ `http://127.0.0.1:8765/bridge/status` ต้องแสดงผล JSON สถานะปกติ
   - ตรวจสอบว่าเปิดแท็บ `https://chatgpt.com` อยู่และส่วนขยาย Tampermonkey เปิดทำงาน
-- **Control Codes ในเกมหลุดสีหรือเสียหาย:**
-  - ATF มีระบบ `MessageCodeMasker` ปกป้องโค้ดอัตโนมัติ หากพบความผิดปกติ ให้รัน `python sync_checkpoint.py` เพื่อจัดระเบียบบรรทัดใหม่
-- **ข้อความภาษาไทยล้นกล่อง:**
-  - รัน `python sync_checkpoint.py` เพื่อให้ `SmartLineSplitter` ทำการคำนวณจุดตัดคำภาษาไทยและแบ่งบรรทัดใหม่ตามต้นฉบับภาษาอังกฤษ
+- **Control Codes ในเกมหลุดสีหรือเสียหาย / ข้อความไทยล้นกล่อง:**
+  - `translate` ใช้ `MessageCodeMasker` และ `SmartLineSplitter` ให้อัตโนมัติ; ซ่อมไฟล์ที่แปลแล้วด้วย `python src/atf/core/smart_line_splitter.py --file <csv> --dry-run` ก่อน แล้วรันจริงเมื่อผลถูกต้อง
 
 ---
 
 ## 📚 เอกสารสถาปัตยกรรม (Architecture References)
 
 - [Architecture Index (ดัชนีสถาปัตยกรรม)](docs/ARCHITECTURE_INDEX.md)
-- [ADR-024: Target Workspace Isolation](docs/adr/ADR-024-Target-Workspace-Isolation-and-Baseline-Immutability.md)
+- [ADR-024: Target Workspace Isolation](docs/adr/ADR-024-Target-Workspace-Isolation-and-Patch-Asset-Separation.md)
 - [ADR-023: Dialogue-Corroborated Place Entity Extraction](docs/adr/ADR-023-Dialogue-Corroborated-Place-Entity-Extraction.md)
 - [SAD-013: RPG Maker MV Plugin Localization Pipeline](docs/architecture/SAD-013-RPG-Maker-MV-Plugin-Localization-Pipeline.md)
-- [SDD-014: Checkpoint Sync & Pure Queue Alignment](docs/design/SDD-014-Checkpoint-Consolidation-and-Strict-Parity-Sync.md)
+- [SDD-014: Untranslated Queue Filter & Checkpoint Sync](docs/design/SDD-014-Untranslated-Queue-Filter-and-Checkpoint-Sync-Specification.md)
 
 ---
 

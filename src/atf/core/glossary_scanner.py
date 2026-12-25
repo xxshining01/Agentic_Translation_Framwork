@@ -11,6 +11,7 @@ import json
 import logging
 from typing import Dict, List, Any, Optional, Set
 
+from atf.core.taxonomy_pronoun_engine import format_ending_register, format_pronoun_options
 from atf.core.speaker_tag_parser import (
     ALL_SPEAKER_STYLES,
     detect_speaker_tag_style,
@@ -19,6 +20,22 @@ from atf.core.speaker_tag_parser import (
 )
 
 logger = logging.getLogger("GlossaryScanner")
+
+
+def term_regex(term: str) -> re.Pattern:
+    """Regex จับคำแบบไม่ชนข้างในคำอื่น (ใช้ร่วมกันทั้งตอนสกัด dic และตอนแปล เพื่อให้นับ/จับคำตรงกัน)"""
+    escaped = re.escape(term)
+    # 1. คำภาษาอังกฤษ/ตัวเลข: word boundary
+    if re.match(r'^[A-Za-z0-9_]+$', term):
+        return re.compile(rf'\b{escaped}\b', re.IGNORECASE)
+    # 2. คาตาคานะล้วน (クリ, マンコ): กันชนข้างในคำอื่น เช่น クリア, ビックリ
+    if re.match(r'^[\u30a1-\u30fa]+$', term):
+        return re.compile(rf'(?<![\u30a1-\u30fa]){escaped}(?![\u30a1-\u30fa])', re.IGNORECASE)
+    # 3. คันจิตัวเดียว (生): กันชนท้ายคำประสม เช่น 学生
+    if len(term) == 1 and re.match(r'^[\u4e00-\u9fff]$', term):
+        return re.compile(rf'(?<![\u4e00-\u9fff]){escaped}', re.IGNORECASE)
+    # ฮิรางานะไม่กันขอบ: คำมักตามหลังคำช่วย (のせい, こんなもん) การกันขอบทำให้จับไม่เจอ ซึ่งแย่กว่าจับเกิน
+    return re.compile(escaped, re.IGNORECASE)
 
 class GlossaryScanner:
     def __init__(
@@ -31,7 +48,8 @@ class GlossaryScanner:
         game_data_dir: Optional[str] = None
     ):
         base_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
-        manifest_path = os.path.join(base_dir, "data", "project_manifest.json")
+        from atf.core.manifest_loader import get_manifest_path
+        manifest_path = get_manifest_path(base_dir)
         manifest = {}
         if os.path.exists(manifest_path):
             try:
@@ -376,24 +394,18 @@ class GlossaryScanner:
             self._compiled_regexes["SFX"] = sfx_patterns
 
     def _create_word_regex(self, term: str) -> re.Pattern:
-        """สร้าง Regex เพื่อจับคำแบบ Whole Word (รองรับเครื่องหมายพิเศษ เช่น 's หรือ + และขอบเขตคำ CJK)"""
-        escaped = re.escape(term)
-        # 1. ถ้าเป็นคำภาษาอังกฤษ/ตัวเลข ให้ใช้ word boundary \b
-        if re.match(r'^[A-Za-z0-9_]+$', term):
-            return re.compile(rf'\b{escaped}\b', re.IGNORECASE)
-        # 2. ถ้าเป็นคำคาตาคานะล้วน (เช่น クリ, マンコ) ป้องกันการจับชนข้างในคำอื่น เช่น ビックリ
-        if re.match(r'^[\u30a1-\u30fa]+$', term):
-            return re.compile(rf'(?<![\u30a1-\u30fa]){escaped}(?![\u30a1-\u30fa])', re.IGNORECASE)
-        # 3. ถ้าเป็นคันจิตัวเดียว (เช่น 生) ป้องกันการจับชนข้างในคำประสม เช่น 学生, 小学生
-        if len(term) == 1 and re.match(r'^[\u4e00-\u9fff]$', term):
-            return re.compile(rf'(?<![\u4e00-\u9fff]){escaped}', re.IGNORECASE)
-        return re.compile(escaped, re.IGNORECASE)
+        return term_regex(term)
 
     def scan_text(self, text: str) -> Dict[str, Dict[str, Any]]:
         """สแกนข้อความเดียวแล้วส่งคืนคำศัพท์ที่พบแยกตามหมวดหมู่"""
         return self.scan_dialogue_batch([text])
 
-    def scan_dialogue_batch(self, dialogue_texts: List[str], speakers: Optional[List[str]] = None) -> Dict[str, Dict[str, Any]]:
+    def scan_dialogue_batch(
+        self,
+        dialogue_texts: List[str],
+        speakers: Optional[List[str]] = None,
+        listeners: Optional[List[str]] = None,
+    ) -> Dict[str, Dict[str, Any]]:
         """
         สแกนรายการประโยคบทสนทนาทั้งหมดใน Batch
         ส่งคืน Dict ของคำศัพท์ที่ปรากฏจริงแยกหมวดหมู่:
@@ -442,12 +454,14 @@ class GlossaryScanner:
             if canon_term not in matched["SFX"] and regex.search(clean_text):
                 matched["SFX"][canon_term] = data
 
-        # 5. รวบรวมตัวละครทั้งหมดในฉาก (Speakers + Actor Variable Tags + ผู้ถูกเอ่ยถึง)
+        # 5. รวบรวมตัวละครทั้งหมดในฉาก (Speakers + Listeners + Actor Variable Tags + ผู้ถูกเอ่ยถึง)
         context_char_names = set()
-        if speakers:
-            for spk in speakers:
-                if spk:
-                    s_clean = spk.strip()
+        for role_list in (speakers or []), (listeners or []):
+            for ch_name in role_list:
+                if ch_name:
+                    s_clean = ch_name.strip()
+                    if s_clean in ("None", "Self", "Player", "Group", "Narrator", "System", "Untagged"):
+                        continue
                     m_var = re.fullmatch(r'\\[nN]\[(\d+)\]', s_clean)
                     if m_var and m_var.group(1) in self.actor_id_map:
                         context_char_names.add(self.actor_id_map[m_var.group(1)])
@@ -472,6 +486,15 @@ class GlossaryScanner:
             )
 
         return matched
+
+    def _glossary_identity(self, name: str) -> Optional[Dict[str, Any]]:
+        """Identity for a character without a profile, from the glossary entry (gender/age written by prepare-profiles)."""
+        entry = self.characters.get(name) if isinstance(self.characters, dict) else None
+        g = str((entry or {}).get("gender") or "").upper()
+        g = {"ชาย": "MALE", "หญิง": "FEMALE"}.get(str((entry or {}).get("gender") or ""), g)
+        if g not in ("MALE", "FEMALE"):
+            return None
+        return {"identity": {"gender": g, "age": str(entry.get("age") or "ADULT").upper(), "number": "SINGULAR"}}
 
     def get_profile(self, name: str) -> Optional[Dict[str, Any]]:
         """โหลดและ Cache ข้อมูล Character Profile จาก data/tlas/profiles/{name}.json"""
@@ -602,6 +625,9 @@ class GlossaryScanner:
 
         # 1. ดึงจาก data/tlas/profiles/{name}.json
         pdata = self.get_profile(name)
+        if not pdata and not info["gender"]:  # ไม่มี profile: บอกเพศที่ triad เห็นไว้ ให้เลือกคำแทนตัวได้ถูก
+            g = ((self._glossary_identity(name) or {}).get("identity") or {}).get("gender")
+            info["gender"] = {"MALE": "ชาย (Male)", "FEMALE": "หญิง (Female)"}.get(g, "")
 
         if pdata:
             ident = pdata.get("identity", {})
@@ -614,6 +640,7 @@ class GlossaryScanner:
 
             bss = pdata.get("base_speech_style", {})
             info["self_pronoun"] = bss.get("self_pronoun", "")
+            info["self_options"] = bss.get("self_options") or []
             # target_pronoun และ third_person_pronoun ใน base_speech_style จะถูกเว้นว่างไว้เพื่อป้องกัน Model Drift
             info["target_pronoun"] = bss.get("target_pronoun", "")
             info["third_person_pronoun"] = bss.get("third_person_pronoun", "")
@@ -621,6 +648,8 @@ class GlossaryScanner:
             info["formality_level"] = int(bss.get("formality_level", 2) or 2)
 
             speaker_persona = self._infer_persona(pdata)
+            profile_rels = pdata.get("relationships") or (pdata.get("base_state") or {}).get("relationships", [])
+            rel_terms = lambda tgt: next((r.get("address_terms") or [] for r in profile_rels if r.get("target_name") == tgt), [])
 
             # ตรวจสอบความสัมพันธ์เฉพาะคู่กับ context_characters จาก Specific Pairwise Rules
             if self.specific_pair_rules and context_characters:
@@ -636,9 +665,12 @@ class GlossaryScanner:
                             info["pair_rules"].append({
                                 "target": tgt_name,
                                 "self_pronoun": tgt_self,
+                                "self_options": sp.get("self_options") or [],
                                 "target_pronoun": tgt_target,
+                                "target_options": sp.get("target_options") or [],
                                 "ending_particle": tgt_end,
                                 "formality_level": tgt_f,
+                                "address_terms": sp.get("address_terms") or rel_terms(tgt_name),
                             })
 
             # ตรวจสอบเพิ่มเติมจาก relationships ภายในตัว Profile เอง
@@ -659,16 +691,19 @@ class GlossaryScanner:
                             info["pair_rules"].append({
                                 "target": tgt_name,
                                 "self_pronoun": tgt_self,
+                                "self_options": sp.get("self_options") or [],
                                 "target_pronoun": tgt_target,
+                                "target_options": sp.get("target_options") or [],
                                 "ending_particle": tgt_end,
                                 "formality_level": tgt_f,
+                                "address_terms": sp.get("address_terms") or rel_terms(tgt_name),
                             })
 
             # ตรวจสอบตัวละครคู่สนทนาที่ยังไม่มี Pair Rule: ทำ Dynamic Identity Demographic Resolution
             if context_characters and self.demographic_rules:
                 for tgt_name in context_characters:
                     if tgt_name != name and not any(r["target"] == tgt_name for r in info["pair_rules"]):
-                        tgt_pdata = self.get_profile(tgt_name)
+                        tgt_pdata = self.get_profile(tgt_name) or self._glossary_identity(tgt_name)
                         demo_style = self._match_demographic_rule(speaker_persona, tgt_pdata)
                         if demo_style:
                             tgt_target = demo_style.get("target_pronoun", "คุณ")
@@ -745,19 +780,8 @@ class GlossaryScanner:
 
     @staticmethod
     def _format_ending_particle_rule(ep: str, formality_level: int, gender_str: str, is_self: bool = False) -> str:
-        """สร้างกฎกำกับคำลงท้ายแบบสั้นกระชับตามระดับความสุภาพและเพศของตัวละคร"""
-        if is_self:
-            return "ท้าย=ไม่มี (ห้ามใส่หางเสียง เว้นแต่ขอโทษ/ขอบคุณบุคคลที่ 3)"
-        ep_clean = (ep or "").strip()
-        if ep_clean:
-            return f"ท้าย=**{ep_clean}** (ห้ามสลับใช้ จ้ะ/ครับ/ค่ะ นอกกรอบ)"
-        g_up = (gender_str or "").upper()
-        polite_word = "ค่ะ" if ("หญิง" in gender_str or "FEMALE" in g_up) else ("ครับ" if ("ชาย" in gender_str or "MALE" in g_up) else "ครับ/ค่ะ")
-        if formality_level <= 1:
-            return "ท้าย=ไม่มี (หลีกเลี่ยง ครับ/ค่ะ/จ้ะ)"
-        if formality_level == 2:
-            return f"ท้าย=ไม่มี (ห้ามใช้ จ้ะ; ใช้ {polite_word} ได้เฉพาะจุดที่จำเป็น)"
-        return f"ท้าย={polite_word} (ห้ามใช้ จ้ะ)"
+        """กฎคำลงท้ายแบบ 'ระดับ' (สุภาพ/ไม่สุภาพ) — ไม่ล็อกคำลงท้ายเชิงอารมณ์ ดู taxonomy.json['ending_registers']"""
+        return format_ending_register(ep, gender_str or "", formality_level, is_self=is_self)
 
     def format_glossary_for_prompt(self, matched: Dict[str, Dict[str, Any]]) -> str:
         """
@@ -837,7 +861,7 @@ class GlossaryScanner:
 
             pro_parts = []
             if cinfo.get("self_pronoun"):
-                pro_parts.append(f"ตัว=**{cinfo['self_pronoun']}**")
+                pro_parts.append(f"ตัว=**{format_pronoun_options(cinfo['self_pronoun'], cinfo.get('self_options'))}**")
             if cinfo.get("target_pronoun"):
                 pro_parts.append(f"เรียก=**{cinfo['target_pronoun']}**")
             if cinfo.get("third_person_pronoun"):
@@ -861,10 +885,15 @@ class GlossaryScanner:
                 for rule in cinfo["pair_rules"]:
                     tgt = rule["target"]
                     r_parts = []
-                    if rule.get("self_pronoun"):
-                        r_parts.append(f"ตัว=**{rule['self_pronoun']}**")
-                    if rule.get("target_pronoun") and tgt != "Self":
-                        r_parts.append(f"เรียก=**{rule['target_pronoun']}**")
+                    # คำหลักของคู่เท่านั้น: คำของแต่ละบรรทัดถูกเลือกไว้แล้วใน pronoun_rule
+                    self_set = format_pronoun_options(rule.get("self_pronoun"))
+                    target_set = format_pronoun_options(rule.get("target_pronoun"))
+                    if self_set:
+                        r_parts.append(f"ตัว=**{self_set}**")
+                    if target_set and tgt != "Self":
+                        r_parts.append(f"เรียก=**{target_set}**")
+                    if rule.get("address_terms") and tgt != "Self":
+                        r_parts.append(f"เรียกขานต้นฉบับ={'/'.join(rule['address_terms'])}")
                     r_f = int(rule.get("formality_level", base_f) or base_f)
                     r_parts.append(self._format_ending_particle_rule(
                         rule.get("ending_particle", ""), r_f, cinfo.get("gender", ""), is_self=(tgt == "Self")
@@ -875,7 +904,7 @@ class GlossaryScanner:
                     profile_lines.append("    - คู่สนทนา: " + "; ".join(pair_chunks))
 
         if profile_lines:
-            header_profiles = "- **Profiles & Pairwise Pronouns (STRICT PRONOUNS & TONE):**\n"
+            header_profiles = "- **Profiles & Pairwise Pronouns (pronoun set per pair: first = default; omit pronouns where natural Thai omits them):**\n"
             sections.append(header_profiles + "\n".join(profile_lines))
 
         # 5. Custom Dictionary & Adult Lexicon (MANDATORY 1:1 LOCK - ZERO EVASION / ZERO DODGING)
@@ -1046,7 +1075,7 @@ class GlossaryScanner:
             if m_nb:
                 lead, cmd, inner, trailing = m_nb.group(1), m_nb.group(2), m_nb.group(3), m_nb.group(4)
                 new_inner = self._translate_tag_inner(inner)
-                return f"{lead}{cmd}<{new_inner}>{trailing}"
+                return f"{lead}{cmd}<{new_inner}>{trailing}{prefix[m_nb.end():]}"
 
         # 2. Lenticular Brackets: 【...】
         if "lenticular" in styles:
@@ -1056,7 +1085,7 @@ class GlossaryScanner:
                 inner = m_len.group(2)
                 trailing = m_len.group(3) or ""
                 new_inner = self._translate_tag_inner(inner)
-                return f"{lead}【{new_inner}】{trailing}"
+                return f"{lead}【{new_inner}】{trailing}{prefix[m_len.end():]}"
 
         # 3. Angle Brackets with Colon: <Name:>
         if "angle_colon" in styles:
@@ -1066,7 +1095,7 @@ class GlossaryScanner:
                 inner = m_ac.group(2)
                 trailing = m_ac.group(3) or ""
                 new_inner = self._translate_tag_inner(inner)
-                return f"{lead}<{new_inner}:>{trailing}"
+                return f"{lead}<{new_inner}:>{trailing}{prefix[m_ac.end():]}"
 
         # 4. Plain Angle Brackets: <Name>
         if "angle_plain" in styles:
@@ -1076,7 +1105,7 @@ class GlossaryScanner:
                 inner = m_ang.group(2)
                 trailing = m_ang.group(3) or ""
                 new_inner = self._translate_tag_inner(inner)
-                return f"{lead}<{new_inner}>{trailing}"
+                return f"{lead}<{new_inner}>{trailing}{prefix[m_ang.end():]}"
 
         # 5. Square Brackets: [...] (เมื่อไม่ใช่ RPG Maker control tags เช่น \\C[0], \\V[1])
         if "square" in styles:
@@ -1086,7 +1115,7 @@ class GlossaryScanner:
                 inner = m_sq.group(2)
                 trailing = m_sq.group(3) or ""
                 new_inner = self._translate_tag_inner(inner)
-                return f"{lead}[{new_inner}]{trailing}"
+                return f"{lead}[{new_inner}]{trailing}{prefix[m_sq.end():]}"
 
         return prefix
 

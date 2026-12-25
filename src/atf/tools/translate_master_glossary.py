@@ -30,95 +30,27 @@ if sys.stdout and hasattr(sys.stdout, "reconfigure"):
         pass
 
 WORKSPACE_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../.."))
-MANIFEST_PATH = os.path.join(WORKSPACE_ROOT, "data", "project_manifest.json")
+_SRC_DIR = os.path.join(WORKSPACE_ROOT, "src")
+if _SRC_DIR not in sys.path:
+    sys.path.insert(0, _SRC_DIR)
+from atf.core.manifest_loader import get_manifest_path
+MANIFEST_PATH = get_manifest_path(WORKSPACE_ROOT)
 BRIDGE_URL = "http://127.0.0.1:8765"
 
 
-def load_manifest() -> Dict[str, Any]:
-    if os.path.exists(MANIFEST_PATH):
-        try:
-            with open(MANIFEST_PATH, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except Exception:
-            pass
-    return {}
+from atf.core.manifest_loader import load_manifest
 
 
-def load_json_safe(filepath: str) -> Any:
-    if filepath and os.path.exists(filepath):
-        try:
-            with open(filepath, "r", encoding="utf-8-sig") as f:
-                return json.load(f)
-        except Exception:
-            pass
-    return None
+from atf.core.jsonio import load_json_safe
 
 
-def check_bridge_status(bridge_url: str = BRIDGE_URL) -> Tuple[bool, bool]:
-    try:
-        req = urllib.request.Request(f"{bridge_url}/bridge/status")
-        with urllib.request.urlopen(req, timeout=3) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-            return data.get("status") == "online", bool(data.get("userscript_connected"))
-    except Exception:
-        return False, False
+from atf.core.bridge_client import call_chatgpt_api, check_bridge_status, wait_for_bridge_ready
 
 
-def wait_for_bridge_ready(bridge_url: str = BRIDGE_URL) -> bool:
-    first_notify = True
-    while True:
-        server_ok, script_ok = check_bridge_status(bridge_url)
-        if server_ok and script_ok:
-            print(f"🌐 [ChatGPT Bridge Online] พอร์ต 8765 ({bridge_url}) พร้อมแปล Glossary แล้ว!\n")
-            return True
-
-        if first_notify:
-            print("\n" + "=" * 80)
-            print("⏳ [Waiting for ChatGPT Bridge on Port 8765]")
-            print(f"   กำลังรอการเชื่อมต่อจาก Bridge Server และ Tampermonkey บนหน้าเว็บ ChatGPT...")
-            print("   👉 ตรวจสอบว่าเปิด: python atf.py bridge")
-            print("   👉 และเปิดแท็บ:   https://chatgpt.com (จุดสถานะเขียว)")
-            print("=" * 80 + "\n")
-            first_notify = False
-
-        time.sleep(2.0)
 
 
-def call_chatgpt_api(prompt: str, system_prompt: str = "", bridge_url: str = BRIDGE_URL) -> str:
-    messages = []
-    if system_prompt:
-        messages.append({"role": "system", "content": system_prompt})
-    messages.append({"role": "user", "content": prompt})
 
-    payload = json.dumps({
-        "model": "chatgpt-web",
-        "messages": messages
-    }).encode("utf-8")
 
-    while True:
-        req = urllib.request.Request(
-            f"{bridge_url}/v1/chat/completions",
-            data=payload,
-            headers={"Content-Type": "application/json"},
-            method="POST"
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=None) as resp:
-                res_data = json.loads(resp.read().decode("utf-8"))
-                choices = res_data.get("choices", [])
-                if choices and "message" in choices[0]:
-                    return choices[0]["message"].get("content", "")
-                raise RuntimeError(f"Unexpected response schema from Bridge: {res_data}")
-        except urllib.error.HTTPError as e:
-            err_body = e.read().decode("utf-8", errors="ignore")
-            if e.code == 429:
-                print(f"⚠️ [ChatGPT Rate Limit / Cooldown] กำลังรอ 60 วินาที...")
-                time.sleep(60)
-                continue
-            raise RuntimeError(f"Bridge HTTP Error ({e.code}): {err_body}")
-        except Exception as ex:
-            print(f"⚠️ [Bridge Communication Warning]: {ex}. กำลังลองใหม่ใน 5 วินาที...")
-            time.sleep(5)
 
 
 def extract_json_object(text: str) -> Dict[str, Any]:
@@ -129,6 +61,145 @@ def extract_json_object(text: str) -> Dict[str, Any]:
     if match:
         return json.loads(match.group(0))
     return json.loads(clean_text)
+
+
+GLOSSARY_SECTIONS: List[Tuple[str, str, str]] = [
+    ("Characters", "Character", "Characters"),
+    ("Places", "Location / Map", "Places"),
+    ("Items", "Item / Equipment", "Items"),
+    ("Skills", "Skill / Ability", "Skills"),
+    ("System_UI", "Game System UI", "System UI"),
+    ("Speaker_Actions", "Speaker Namebox Action/State Suffix", "Speaker Actions"),
+    ("Terms", "Game Term / Lore", "Terms"),
+]
+BATCH_SIZE = 50
+
+
+def save_json_atomic(filepath: str, data: Dict[str, Any]) -> None:
+    """Atomically write JSON data to disk."""
+    temp_path = filepath + ".tmp"
+    with open(temp_path, "w", encoding="utf-8") as fp:
+        json.dump(data, fp, ensure_ascii=False, indent=2)
+    os.replace(temp_path, filepath)
+
+
+def build_glossary_prompts(user_payload: Dict[str, Dict[str, str]]) -> Tuple[str, str]:
+    """Build system and user prompts for a glossary translation batch."""
+    system_prompt = """You are an elite video game localization linguist and narrative editor specializing in Thai localization.
+Your mission is to provide accurate, natural, and authentic Thai localization for video game entity names, items, skills, speaker action suffixes, and system terms from any source language.
+
+LOCALIZATION GUIDELINES:
+1. Characters:
+   - Proper names: Transliterate into natural, consistent Thai phonetics matching the character's linguistic origin.
+   - Relational/Descriptive role titles (kinship terms, occupations, numbered NPCs): Translate semantically into natural Thai according to their narrative role.
+2. Places:
+   - Localize naturally for maximum narrative immersion, balancing semantic translation for common place nouns and clean transliteration for proper location names.
+3. Items:
+   - Translate consumables, key items, equipment, and collectibles into natural, concise Thai RPG/game terminology.
+4. Skills:
+   - Translate combat/passive skills and abilities into impactful, concise Thai game terminology matching the tone.
+5. System_UI:
+   - Use standard, concise Thai gaming UI terminology suitable for menus, buttons, and HUD labels.
+6. Speaker_Actions:
+   - Brief action/state suffixes displayed next to a character's name inside a dialogue namebox (e.g., thinking, writing, reading, yelling, playing audio).
+   - Translate concisely into natural Thai namebox suffixes (keep any trailing '...' if present in the source). Fix obvious source typos semantically.
+7. Terms:
+   - Localize lore/worldbuilding terms consistently into natural Thai.
+8. Output Schema:
+   - Return STRICTLY a valid JSON object matching ONLY the sections and keys provided in the input:
+     {
+       "<Section>": {"<Original_Key>": "<Thai_Translation>", ...}
+     }
+   - Every input key MUST be present with a non-empty Thai translation.
+   - No conversational text, no markdown preamble."""
+
+    user_prompt = f"""Please localize all the following video game entities into authentic Thai:
+
+{json.dumps(user_payload, ensure_ascii=False, indent=2)}
+
+Return ONLY the raw JSON object."""
+    return system_prompt, user_prompt
+
+
+def collect_pending_terms(glossary_data: Dict[str, Any]) -> List[Tuple[str, str, str]]:
+    """Collect all (section, key, description) entries with empty 'th' across all glossary sections."""
+    pending: List[Tuple[str, str, str]] = []
+    for section, default_desc, _ in GLOSSARY_SECTIONS:
+        sec_dict = glossary_data.get(section)
+        if not isinstance(sec_dict, dict):
+            continue
+        for key, info in sec_dict.items():
+            if not isinstance(info, dict):
+                continue
+            if not (info.get("th") or "").strip():
+                desc = info.get("role") or info.get("category") or default_desc
+                pending.append((section, key, str(desc)))
+    return pending
+
+
+def translate_batch_with_retry(
+    batch_items: List[Tuple[str, str, str]],
+    glossary_data: Dict[str, Any],
+    output_glossary: str,
+    bridge_url: str = BRIDGE_URL,
+    max_retries: int = 2,
+) -> int:
+    """Translate a batch of glossary items, retrying omitted keys and checkpointing atomically."""
+    remaining = list(batch_items)
+    updated_count = 0
+
+    for attempt in range(max_retries + 1):
+        if not remaining:
+            break
+
+        payload: Dict[str, Dict[str, str]] = {}
+        for section, key, desc in remaining:
+            payload.setdefault(section, {})[key] = desc
+
+        system_prompt, user_prompt = build_glossary_prompts(payload)
+        raw_resp = call_chatgpt_api(user_prompt, system_prompt=system_prompt, bridge_url=bridge_url)
+
+        try:
+            translated_dict = extract_json_object(raw_resp)
+        except Exception as e:
+            if attempt < max_retries:
+                print(f"⚠️ [JSON Parse Warning] Attempt {attempt + 1} failed ({e}). Retrying batch...")
+                continue
+            print(f"[❌] Error parsing ChatGPT JSON response: {e}")
+            print("Raw response:\n", raw_resp)
+            sys.exit(1)
+
+        if not isinstance(translated_dict, dict):
+            if attempt < max_retries:
+                print(f"⚠️ [Schema Warning] Attempt {attempt + 1} returned non-dict. Retrying batch...")
+                continue
+            print("[❌] ChatGPT response is not a JSON object.")
+            sys.exit(1)
+
+        next_remaining: List[Tuple[str, str, str]] = []
+        for section, key, desc in remaining:
+            sec_trans = translated_dict.get(section)
+            th_val = sec_trans.get(key) if isinstance(sec_trans, dict) else None
+            th_clean = str(th_val).strip() if th_val is not None else ""
+            if th_clean and key in glossary_data.get(section, {}):
+                glossary_data[section][key]["th"] = th_clean
+                updated_count += 1
+                print(f"  [{section:15}] {key:20} -> {th_clean}")
+            else:
+                next_remaining.append((section, key, desc))
+
+        save_json_atomic(output_glossary, glossary_data)
+        remaining = next_remaining
+        if remaining and attempt < max_retries:
+            print(f"🔁 [Retry] {len(remaining)} term(s) omitted in response. Retrying...")
+
+    if remaining:
+        missing_preview = ", ".join(f"{sec}:{k}" for sec, k, _ in remaining[:10])
+        raise RuntimeError(
+            f"Failed to translate {len(remaining)} glossary term(s) after {max_retries + 1} attempts: {missing_preview}"
+        )
+
+    return updated_count
 
 
 def translate_master_glossary():
@@ -153,128 +224,32 @@ def translate_master_glossary():
         print("[❌] Invalid glossary JSON format.")
         sys.exit(1)
 
-    # รวบรวมคำศัพท์ที่ยังไม่มีคำแปล (th == "")
-    untranslated_chars = {}
-    for name, info in glossary_data.get("Characters", {}).items():
-        if not info.get("th") or info.get("th").strip() == "":
-            untranslated_chars[name] = info.get("role", "Character")
+    pending_items = collect_pending_terms(glossary_data)
+    counts_by_section: Dict[str, int] = {}
+    for sec, _, _ in pending_items:
+        counts_by_section[sec] = counts_by_section.get(sec, 0) + 1
 
-    untranslated_places = {}
-    for place, info in glossary_data.get("Places", {}).items():
-        if not info.get("th") or info.get("th").strip() == "":
-            untranslated_places[place] = "Location / Map"
+    print(f"[*] Total Terms to Localize: {len(pending_items)} terms")
+    for section, _, label in GLOSSARY_SECTIONS:
+        cnt = counts_by_section.get(section, 0)
+        if section in glossary_data or cnt > 0:
+            print(f"    - {label:16}: {cnt} terms")
+    print()
 
-    untranslated_system = {}
-    for term, info in glossary_data.get("System_UI", {}).items():
-        if not info.get("th") or info.get("th").strip() == "":
-            untranslated_system[term] = "Game System UI"
-
-    untranslated_actions = {}
-    for act, info in glossary_data.get("Speaker_Actions", {}).items():
-        if not info.get("th") or info.get("th").strip() == "":
-            untranslated_actions[act] = "Speaker Namebox Action/State Suffix"
-
-    total_pending = (
-        len(untranslated_chars)
-        + len(untranslated_places)
-        + len(untranslated_system)
-        + len(untranslated_actions)
-    )
-    print(f"[*] Total Terms to Localize: {total_pending} terms")
-    print(f"    - Characters      : {len(untranslated_chars)} names")
-    print(f"    - Places          : {len(untranslated_places)} locations")
-    print(f"    - System UI       : {len(untranslated_system)} terms")
-    print(f"    - Speaker Actions : {len(untranslated_actions)} action/state suffixes\n")
-
-    if total_pending == 0:
+    if not pending_items:
         print("🎉 [✔] All terms in tlas_glossary.json are already translated into Thai!")
         return
 
     # รอการเชื่อมต่อ Bridge
     wait_for_bridge_ready(BRIDGE_URL)
 
-    system_prompt = """You are an elite video game localization linguist and narrative editor specializing in Thai localization.
-Your mission is to provide accurate, natural, and authentic Thai localization for video game entity names, speaker action suffixes, and system terms from any source language.
-
-LOCALIZATION GUIDELINES:
-1. Character Names:
-   - Proper names: Transliterate into natural, consistent Thai phonetics matching the character's linguistic origin.
-   - Relational/Descriptive role titles (kinship terms, occupations, numbered NPCs): Translate semantically into natural Thai according to their narrative role.
-2. Places / Locations:
-   - Localize naturally for maximum narrative immersion, balancing semantic translation for common place nouns and clean transliteration for proper location names.
-3. System UI:
-   - Use standard, concise Thai gaming UI terminology suitable for menus, buttons, and HUD labels.
-4. Speaker_Actions:
-   - Brief action/state suffixes displayed next to a character's name inside a dialogue namebox (e.g., thinking, writing, reading, yelling, playing audio).
-   - Translate concisely into natural Thai namebox suffixes (keep any trailing '...' if present in the source). Fix obvious source typos semantically.
-5. Output Schema:
-   - Return STRICTLY a valid JSON object matching the input keys:
-     {
-       "Characters": {"<Original_Name>": "<Thai_Translation>", ...},
-       "Places": {"<Original_Place>": "<Thai_Translation>", ...},
-       "System_UI": {"<Original_Term>": "<Thai_Translation>", ...},
-       "Speaker_Actions": {"<Original_Action>": "<Thai_Translation>", ...}
-     }
-   - No conversational text, no markdown preamble."""
-
-    user_payload = {
-        "Characters": untranslated_chars,
-        "Places": untranslated_places,
-        "System_UI": untranslated_system,
-        "Speaker_Actions": untranslated_actions
-    }
-
-    user_prompt = f"""Please localize all the following video game entities into authentic Thai:
-
-{json.dumps(user_payload, ensure_ascii=False, indent=2)}
-
-Return ONLY the raw JSON object."""
-
-    print("🚀 Sending Master Glossary batch to ChatGPT Web Bridge...")
-    raw_resp = call_chatgpt_api(user_prompt, system_prompt=system_prompt, bridge_url=BRIDGE_URL)
-
-    try:
-        translated_dict = extract_json_object(raw_resp)
-    except Exception as e:
-        print(f"[❌] Error parsing ChatGPT JSON response: {e}")
-        print("Raw response:\n", raw_resp)
-        sys.exit(1)
-
-    # นำคำแปลกลับมาใส่ใน tlas_glossary.json
+    total_batches = (len(pending_items) + BATCH_SIZE - 1) // BATCH_SIZE
     updated_count = 0
-
-    trans_chars = translated_dict.get("Characters", {})
-    for jp, th_val in trans_chars.items():
-        if jp in glossary_data.get("Characters", {}):
-            glossary_data["Characters"][jp]["th"] = str(th_val).strip()
-            updated_count += 1
-            print(f"  [Character] {jp:15} -> {th_val}")
-
-    trans_places = translated_dict.get("Places", {})
-    for jp, th_val in trans_places.items():
-        if jp in glossary_data.get("Places", {}):
-            glossary_data["Places"][jp]["th"] = str(th_val).strip()
-            updated_count += 1
-            print(f"  [Place]     {jp:15} -> {th_val}")
-
-    trans_sys = translated_dict.get("System_UI", {})
-    for jp, th_val in trans_sys.items():
-        if jp in glossary_data.get("System_UI", {}):
-            glossary_data["System_UI"][jp]["th"] = str(th_val).strip()
-            updated_count += 1
-
-    trans_actions = translated_dict.get("Speaker_Actions", {})
-    for act, th_val in trans_actions.items():
-        if act in glossary_data.get("Speaker_Actions", {}):
-            glossary_data["Speaker_Actions"][act]["th"] = str(th_val).strip()
-            updated_count += 1
-            print(f"  [Action]    {act:20} -> {th_val}")
-
-    # Atomic write บันทึกลง tlas_glossary.json
-    temp_path = output_glossary + ".tmp"
-    with open(temp_path, "w", encoding="utf-8") as fp:
-        json.dump(glossary_data, fp, ensure_ascii=False, indent=2)
-    os.replace(temp_path, output_glossary)
+    for idx in range(0, len(pending_items), BATCH_SIZE):
+        batch = pending_items[idx : idx + BATCH_SIZE]
+        batch_num = (idx // BATCH_SIZE) + 1
+        print(f"🚀 Sending Master Glossary batch {batch_num}/{total_batches} ({len(batch)} terms) to ChatGPT Web Bridge...")
+        updated_count += translate_batch_with_retry(batch, glossary_data, output_glossary, bridge_url=BRIDGE_URL)
 
     print("\n" + "=" * 80)
     print(f"🎉 Successfully Translated & Locked {updated_count} Glossary Terms in:")

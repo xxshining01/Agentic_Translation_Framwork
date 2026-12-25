@@ -3,9 +3,8 @@
 """
 Export Final Game Patch CSV (Phase 9 Final Deployment Gate)
 ==========================================================
-Exports the fully verified & repaired translations from processed_dialogues_v3_repaired.csv
-back into the original pre-patch CSV (SummerStolenV035_PUBLIC - SummerStolenV035_PUBLIC.csv)
-in clean 5-column format: [Original, Initial, Filename, Row, Note]
+Exports the verified translations from the enriched CSV (manifest output_enriched_csv)
+back into the original pre-patch CSV (manifest raw_pre_csv) in clean 5-column format: [Original, Initial, Filename, Row, Note]
 ready for Translator++ / RPG Maker patch generation.
 """
 
@@ -47,8 +46,14 @@ def export_patch(source_processed_csv: str, target_raw_csv: str):
         tgt_rows = list(tgt_reader)
 
     print(f"📦 Source rows: {len(src_rows):,} | Target rows: {len(tgt_rows):,}")
+    # แถวถูกจับคู่ตามลำดับ: จำนวนแถวหรือ Original ไม่ตรง = คำแปลจะเลื่อนผิดแถวทั้งไฟล์ จึงหยุดก่อนเขียน
     if len(src_rows) != len(tgt_rows):
-        print(f"⚠️ Warning: Row count mismatch! (Source: {len(src_rows)}, Target: {len(tgt_rows)})")
+        raise ValueError(f"Row count mismatch (Source: {len(src_rows)}, Target: {len(tgt_rows)}) — ไม่ส่งออกเพื่อกันคำแปลเลื่อนแถว")
+    for i in range(1, len(tgt_rows)):
+        s_orig = unprotect_csv_cell(src_rows[i][0] if src_rows[i] else "").replace("\r\n", "\n")
+        t_orig = unprotect_csv_cell(tgt_rows[i][0] if tgt_rows[i] else "").replace("\r\n", "\n")
+        if s_orig != t_orig:
+            raise ValueError(f"Original ไม่ตรงกันที่แถว {i + 1} — Source/Target ไม่ใช่ตารางชุดเดียวกัน ไม่ส่งออก")
 
     # 3. Create Backup of Target CSV
     now_str = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -66,13 +71,15 @@ def export_patch(source_processed_csv: str, target_raw_csv: str):
         tgt_row = tgt_rows[i]
         src_row = src_rows[i] if i < len(src_rows) else None
 
-        orig = tgt_row[0] if len(tgt_row) > 0 else ""
+        orig = unprotect_csv_cell(tgt_row[0] if len(tgt_row) > 0 else "")
         filename = tgt_row[2] if len(tgt_row) > 2 else ""
         row_id = tgt_row[3] if len(tgt_row) > 3 else ""
         note = tgt_row[4] if len(tgt_row) > 4 else ""
 
         # Translated text from source Initial column (index 1)
-        translated_text = src_row[1] if (src_row and len(src_row) > 1) else (tgt_row[1] if len(tgt_row) > 1 else "")
+        translated_text = unprotect_csv_cell(
+            src_row[1] if (src_row and len(src_row) > 1) else (tgt_row[1] if len(tgt_row) > 1 else "")
+        )
 
         if translated_text.strip():
             updated_count += 1
@@ -93,17 +100,18 @@ def export_patch(source_processed_csv: str, target_raw_csv: str):
     print("\n🎉 PATCH DEPLOYMENT READY FOR TRANSLATOR++ / IN-GAME BUILD!")
 
 WORKSPACE_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../.."))
-MANIFEST_PATH = os.path.join(WORKSPACE_ROOT, "data", "project_manifest.json")
+SRC_DIR = os.path.join(WORKSPACE_ROOT, "src")
+if SRC_DIR not in sys.path:
+    sys.path.insert(0, SRC_DIR)
+from atf.core.csv_formula_guard import unprotect_csv_cell
+_SRC_DIR = os.path.join(WORKSPACE_ROOT, "src")
+if _SRC_DIR not in sys.path:
+    sys.path.insert(0, _SRC_DIR)
+from atf.core.manifest_loader import get_manifest_path
+MANIFEST_PATH = get_manifest_path(WORKSPACE_ROOT)
 
 
-def load_manifest():
-    if os.path.exists(MANIFEST_PATH):
-        try:
-            with open(MANIFEST_PATH, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except Exception as e:
-            print(f"[!] Warning reading manifest: {e}")
-    return {}
+from atf.core.manifest_loader import load_manifest
 
 
 def main():

@@ -27,29 +27,25 @@ SRC_DIR = os.path.join(BASE_DIR, "src")
 if SRC_DIR not in sys.path:
     sys.path.insert(0, SRC_DIR)
 
+from atf.core.manifest_loader import get_manifest_path
 from atf.core.taxonomy_pronoun_engine import (
     load_project_taxonomy,
     resolve_pronouns_from_taxonomy,
     sanitize_speech_style_with_taxonomy,
 )
 
-MANIFEST_PATH = os.path.join(BASE_DIR, "data", "project_manifest.json")
+MANIFEST_PATH = get_manifest_path(BASE_DIR)
 
 
-def load_manifest():
-    if os.path.exists(MANIFEST_PATH):
-        try:
-            with open(MANIFEST_PATH, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except Exception:
-            pass
-    return {}
+from atf.core.manifest_loader import load_manifest
 
 
 _manifest = load_manifest()
 tlas_dir = _manifest.get("output_tlas_dir") or os.path.join(BASE_DIR, "data", "tlas")
 PROFILES_DIR = _manifest.get("output_profiles_dir") or os.path.join(tlas_dir, "profiles")
 MATRIX_FILE = _manifest.get("output_pronoun_matrix_json") or os.path.join(tlas_dir, "global_pronoun_matrix.json")
+from atf.core import pronoun_locks  # noqa: E402
+PRONOUN_LOCKS = pronoun_locks.load(tlas_dir)
 TAXONOMY_DATA = load_project_taxonomy(_manifest)
 
 
@@ -140,6 +136,7 @@ def generate_taxonomy_demographic_rules(taxonomy_data):
                 "listener_match": l_match,
                 "speech_style": {
                     "target_pronoun": resolved["target_pronoun"],
+                    "target_options": resolved["target_options"],
                     "third_person_pronoun": resolved["third_person_pronoun"],
                     "ending_particle": resolved["ending_particle"],
                     "formality_level": resolved["formality_level"],
@@ -149,6 +146,14 @@ def generate_taxonomy_demographic_rules(taxonomy_data):
     return demographic_rules
 
 
+def align_mode_self(modes, style) -> None:
+    """A context mode may only use a self word the pair allows (a lock or the main voice pins it to one)."""
+    allowed = style.get("self_options") or [style.get("self_pronoun")]
+    for m in modes or []:
+        if isinstance(m, dict) and m.get("self") and m["self"] not in allowed:
+            m["self"] = style.get("self_pronoun")
+
+
 def clean_profiles_and_enrich():
     """
     1. นำ target_pronoun และ third_person_pronoun ออกจาก base_speech_style และกรองตาม taxonomy.json
@@ -156,13 +161,13 @@ def clean_profiles_and_enrich():
     """
     print(f"[*] Loaded Project Taxonomy: {TAXONOMY_DATA.get('_loaded_from', 'N/A')}")
     print("[*] Processing and sanitizing character profiles on disk...")
-    profile_files = glob.glob(os.path.join(PROFILES_DIR, "*.json"))
+    profile_files = glob.glob(os.path.join(glob.escape(PROFILES_DIR), "*.json"))
     if not profile_files:
         print("[*] No profiles found in profiles directory. Synthesizing clean profiles from whitelist...")
         try:
             from atf.tools.analyze_character_profiles import main as analyze_profiles_main
             analyze_profiles_main()
-            profile_files = glob.glob(os.path.join(PROFILES_DIR, "*.json"))
+            profile_files = glob.glob(os.path.join(glob.escape(PROFILES_DIR), "*.json"))
         except Exception as e:
             print(f"[!] Warning: Could not auto-synthesize profiles: {e}")
 
@@ -181,7 +186,8 @@ def clean_profiles_and_enrich():
                 del base_style["target_pronoun"]
             if "third_person_pronoun" in base_style:
                 del base_style["third_person_pronoun"]
-            data["base_speech_style"] = sanitize_speech_style_with_taxonomy(base_style, TAXONOMY_DATA)
+            data["base_speech_style"], _ = pronoun_locks.apply(
+                PRONOUN_LOCKS, char_name, "", sanitize_speech_style_with_taxonomy(base_style, TAXONOMY_DATA))
 
             bs_rels = data.get("base_state", {}).get("relationships", [])
             for rel in bs_rels:
@@ -190,6 +196,9 @@ def clean_profiles_and_enrich():
                     if rel.get("target_name") == "Self":
                         rel["speech_style"].pop("target_pronoun", None)
                         rel["speech_style"].pop("third_person_pronoun", None)
+                    rel["speech_style"], rel["pronoun_locked"] = pronoun_locks.apply(
+                        PRONOUN_LOCKS, char_name, str(rel.get("target_name") or ""), rel["speech_style"])
+                    align_mode_self(rel.get("evidence_modes"), rel["speech_style"])
 
             ident = data.setdefault("identity", {})
             if "2人" in char_name or "PAIR" in data.get("character_id", ""):
@@ -245,15 +254,26 @@ def build_unified_matrix(all_profiles):
                 rel.get("speech_style") or rel.get("specific_speech") or {},
                 TAXONOMY_DATA,
             )
+            speech_style, locked = pronoun_locks.apply(PRONOUN_LOCKS, speaker_name, target_name, speech_style)
             rule_speech = {
                 "self_pronoun": speech_style.get("self_pronoun", ""),
+                "self_options": speech_style.get("self_options", []),
                 "ending_particle": speech_style.get("ending_particle", ""),
                 "formality_level": speech_style.get("formality_level", 3),
                 "derivation_rule": speech_style.get("derivation_rule", "RULE_PAIRWISE_OVERRIDE"),
             }
             if target_name != "Self":
                 rule_speech["target_pronoun"] = speech_style.get("target_pronoun", "")
+                rule_speech["target_options"] = speech_style.get("target_options", [])
                 rule_speech["third_person_pronoun"] = speech_style.get("third_person_pronoun", "")
+                rule_speech["third_person_options"] = speech_style.get("third_person_options", [])
+                # คู่ที่ล็อกตามแพตช์ก่อน: ไม่ส่ง modes ไม่งั้นขั้นแปลสลับไปคำอื่นตามบริบทฉาก
+                modes = [] if locked else [{k: m.get(k) for k in ("context", "count", "vector", "self", "target", "polite")} for m in rel.get("evidence_modes") or []]
+                align_mode_self(modes, speech_style)
+                if modes:
+                    rule_speech["modes"] = modes  # ขั้นแปลใช้เลือกคำเดียวต่อฉากตามบริบท
+                if rel.get("address_terms"):
+                    rule_speech["address_terms"] = rel["address_terms"]
             specific_rules.append({
                 "type": "SPECIFIC_PAIR",
                 "speaker": speaker_name,
@@ -264,6 +284,23 @@ def build_unified_matrix(all_profiles):
                 "power_dynamic": rel.get("power_dynamic", "DYN_EQUAL"),
                 "speech_style": rule_speech,
             })
+
+    # คู่ที่แพตช์ก่อนมีแต่ profile รอบนี้ไม่มี: ใส่กฎจากล็อกให้ ไม่งั้นตกไปใช้กฎตามเพศ/อายุซึ่งอาจได้คำต่างจากเดิม
+    locked_only = 0
+    for speaker_name, targets in PRONOUN_LOCKS.items():
+        if speaker_name not in all_profiles:
+            continue
+        for target_name, _words in targets.items():
+            if (speaker_name, target_name) in seen_pairs:
+                continue
+            speech, _ = pronoun_locks.apply(PRONOUN_LOCKS, speaker_name, target_name, {"ending_particle": "", "formality_level": 3})
+            specific_rules.append({"type": "SPECIFIC_PAIR", "speaker": speaker_name, "listener": target_name, "roles": [],
+                                   "affinity": "AFF_NEUTRAL", "intimacy": "INT_DISTANT", "power_dynamic": "DYN_EQUAL", "speech_style": speech})
+            seen_pairs.add((speaker_name, target_name))
+            locked_only += 1
+    if PRONOUN_LOCKS:
+        n_locked = sum(1 for r in specific_rules if r["speech_style"].get("derivation_rule") == "PREVIOUS_PATCH_LOCK")
+        print(f"🔒 [Pronoun Lock] ใช้สรรพนามตามแพตช์ก่อน {n_locked} คู่ (เพิ่มคู่ที่ profile รอบนี้ไม่มี {locked_only} คู่)")
 
     demographic_rules = generate_taxonomy_demographic_rules(TAXONOMY_DATA)
 

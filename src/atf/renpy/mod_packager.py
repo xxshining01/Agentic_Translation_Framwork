@@ -18,10 +18,9 @@ import json
 import os
 import re
 import shutil
-import subprocess
-import sys
-import zipfile
 from typing import Any, Dict, List, Optional
+
+from atf.core.mod_zip import build_uninstaller, zip_folder
 
 WORKSPACE_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../.."))
 DONATE_MARKER_START = "# [ATF_DONATE_SPLASH_START]"
@@ -51,6 +50,8 @@ def main() -> None:
         exe_path = os.path.abspath(__file__)
 
     game_root = os.path.dirname(exe_path)
+    if os.path.basename(game_root).lower() == "game" and not os.path.isdir(os.path.join(game_root, "game")):
+        game_root = os.path.dirname(game_root)
     manifest_path = os.path.join(bundle_root, "restore_manifest.json")
     if not os.path.exists(manifest_path):
         msgbox("ATF Uninstaller Error", "ไม่พบข้อมูล restore_manifest.json สำหรับถอนการติดตั้ง Mod", 0x10)
@@ -69,11 +70,40 @@ def main() -> None:
     if ans != 6:  # IDYES
         return
 
+    def _force_writable(p: str) -> None:
+        try:
+            if os.path.exists(p):
+                os.chmod(p, 0o666)
+        except Exception:
+            pass
+
+    def _remove_empty_parents(path_item: str, stop_at: str) -> None:
+        cur = os.path.dirname(os.path.abspath(path_item))
+        stop_abs = os.path.abspath(stop_at)
+        while cur.startswith(stop_abs) and cur != stop_abs:
+            try:
+                if os.path.isdir(cur) and not os.listdir(cur):
+                    os.rmdir(cur)
+                    cur = os.path.dirname(cur)
+                else:
+                    break
+            except Exception:
+                break
+
+    deleted_count = 0
+    restored_count = 0
+    errors = []
+
     # 1. ลบโฟลเดอร์และไฟล์ที่ Mod เพิ่มเข้ามา (ไม่แตะไฟล์ .zip)
     for rel_dir in manifest.get("added_dirs", []):
         target_d = os.path.join(game_root, rel_dir.replace("/", os.sep))
         if os.path.isdir(target_d):
-            shutil.rmtree(target_d, ignore_errors=True)
+            try:
+                shutil.rmtree(target_d)
+                deleted_count += 1
+                _remove_empty_parents(target_d, game_root)
+            except Exception as exc:
+                errors.append(f"{rel_dir}: {exc}")
 
     for rel_file in manifest.get("added_files", []):
         if rel_file.lower().endswith(".zip"):
@@ -81,15 +111,20 @@ def main() -> None:
         target_f = os.path.join(game_root, rel_file.replace("/", os.sep))
         if os.path.exists(target_f):
             try:
+                _force_writable(target_f)
                 os.remove(target_f)
-            except Exception:
-                pass
+                deleted_count += 1
+                _remove_empty_parents(target_f, game_root)
+            except Exception as exc:
+                errors.append(f"{rel_file}: {exc}")
         # ลบ .rpyc ของไฟล์ Mod ถ้ามี
         if target_f.lower().endswith(".rpy"):
             rpyc_p = target_f + "c"
             if os.path.exists(rpyc_p):
                 try:
+                    _force_writable(rpyc_p)
                     os.remove(rpyc_p)
+                    deleted_count += 1
                 except Exception:
                     pass
 
@@ -101,42 +136,62 @@ def main() -> None:
         src_bak = os.path.join(backups_dir, bak_name)
         dst_file = os.path.join(game_root, rel_path.replace("/", os.sep))
         if os.path.exists(src_bak):
-            os.makedirs(os.path.dirname(dst_file), exist_ok=True)
-            shutil.copy2(src_bak, dst_file)
+            try:
+                os.makedirs(os.path.dirname(dst_file), exist_ok=True)
+                _force_writable(dst_file)
+                shutil.copy2(src_bak, dst_file)
+                restored_count += 1
+            except Exception as exc:
+                errors.append(f"restore {rel_path}: {exc}")
             if dst_file.lower().endswith(".rpy"):
                 rpyc_p = dst_file + "c"
                 if os.path.exists(rpyc_p):
                     try:
+                        _force_writable(rpyc_p)
                         os.remove(rpyc_p)
                     except Exception:
                         pass
+        else:
+            errors.append(f"missing backup: {bak_name}")
 
-    msgbox(
-        f"Uninstall Complete - {game_name}",
-        "ถอนการติดตั้ง Thai Mod และคืนค่าไฟล์ต้นฉบับเรียบร้อยแล้ว!\nโปรแกรมถอนการติดตั้งจะลบตัวเองออกจากโฟลเดอร์เกมทันที",
-        0x40,
-    )
+    # 2b. ล้าง Ren'Py bytecode/screen cache (*.rpyb) เพื่อให้เกมโหลดสคริปต์ต้นฉบับใหม่ทั้งหมด
+    cache_dir = os.path.join(game_root, "game", "cache")
+    if os.path.isdir(cache_dir):
+        for fn_c in os.listdir(cache_dir):
+            if fn_c.lower().endswith(".rpyb"):
+                cp = os.path.join(cache_dir, fn_c)
+                try:
+                    _force_writable(cp)
+                    os.remove(cp)
+                except Exception:
+                    pass
 
-    # 3. สั่งลบตัวเอง (Thai_mod_Uninstall.exe) ด้วย .bat ชั่วคราวใน %TEMP% (แก้ปัญหา list2cmdline quote escaping)
-    if getattr(sys, "frozen", False):
-        import tempfile
-        bat_path = os.path.join(tempfile.gettempdir(), f"atf_self_del_{os.getpid()}.bat")
-        bat_content = (
-            "@echo off\r\n"
-            ":loop\r\n"
-            f'del /f /q "{exe_path}" >nul 2>&1\r\n'
-            f'if exist "{exe_path}" (\r\n'
-            "    ping 127.0.0.1 -n 2 >nul\r\n"
-            "    goto loop\r\n"
-            ")\r\n"
-            'del /f /q "%~f0" >nul 2>&1\r\n'
+    if errors:
+        msgbox(
+            f"Uninstall Partial - {game_name}",
+            f"คืนค่าไฟล์ {restored_count} ไฟล์ และลบไฟล์ Mod {deleted_count} รายการแล้ว แต่พบข้อผิดพลาด:\n"
+            + "\n".join(errors[:10]),
+            0x30,
         )
-        with open(bat_path, "w", encoding="utf-8") as bf:
-            bf.write(bat_content)
+    else:
+        msgbox(
+            f"Uninstall Complete - {game_name}",
+            f"ถอนการติดตั้ง Thai Mod และคืนค่าไฟล์ต้นฉบับเรียบร้อยแล้ว!\n"
+            f"- ลบไฟล์/โฟลเดอร์ Mod: {deleted_count} รายการ\n"
+            f"- คืนค่าไฟล์ต้นฉบับ: {restored_count} ไฟล์\n"
+            f"โปรแกรมถอนการติดตั้งจะลบตัวเองออกจากโฟลเดอร์เกมทันที",
+            0x40,
+        )
+
+    # 3. ลบตัวเองหลังโปรแกรมปิด: ส่งพาธผ่าน environment (รองรับชื่อโฟลเดอร์ทุกภาษา) และเลิกเองใน 60 วินาที
+    if getattr(sys, "frozen", False):
+        cmd = 'for /l %i in (1,1,60) do @if exist "%ATF_SELF%" (del /f /q "%ATF_SELF%" >nul 2>&1 & ping 127.0.0.1 -n 2 >nul)'
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("_MEI", "_PYI"))}
         subprocess.Popen(
-            f'cmd.exe /c "{bat_path}"',
-            shell=True,
-            creationflags=0x08000000 | 0x00000008,  # CREATE_NO_WINDOW | DETACHED_PROCESS
+            "cmd.exe /d /c " + cmd,
+            env=dict(env, ATF_SELF=exe_path),
+            cwd=os.environ.get("TEMP") or None,
+            creationflags=0x08000000,  # CREATE_NO_WINDOW
             close_fds=True,
         )
 
@@ -318,13 +373,75 @@ def _embed_donate_splash_in_options(
         f.write(content.rstrip() + "\n" + splash_block)
 
 
+def snapshot_original_game(orig_dir: str, out_dir: str) -> str:
+    """
+    บันทึกโครงสร้างไฟล์เกมต้นฉบับก่อนถอดสคริปต์ด้วย unren (Pre-Unren Snapshot)
+    ลงใน `<out_dir>/backups/original_manifest.json` และสำรอง `.rpyc`/`.rpy` ต้นฉบับไว้ใน `<out_dir>/backups/orig_files/`
+    เพื่อให้ `Thai_mod_Uninstall.exe` คืนค่าเกมกลับสู่สภาพตั้งต้นได้ 100% โดยไม่ทิ้งซาก `.rpy`
+    """
+    if not orig_dir or not os.path.isdir(orig_dir):
+        raise FileNotFoundError(f"ไม่พบโฟลเดอร์เกมต้นฉบับ: {orig_dir}")
+
+    cand_game = os.path.join(orig_dir, "game")
+    orig_game_dir = cand_game if os.path.isdir(cand_game) else orig_dir
+
+    backups_root = os.path.join(out_dir, "backups")
+    orig_files_dir = os.path.join(backups_root, "orig_files")
+    if os.path.exists(orig_files_dir):
+        shutil.rmtree(orig_files_dir, ignore_errors=True)
+    os.makedirs(orig_files_dir, exist_ok=True)
+
+    skip_dirs = {"tl", "cache", "__pycache__", "saves", "python-packages"}
+    all_files: List[str] = []
+    rpy_files: List[str] = []
+    rpyc_files: List[str] = []
+
+    for root, dirs, files in os.walk(orig_game_dir):
+        dirs[:] = [d for d in dirs if d.lower() not in skip_dirs]
+        for fn in sorted(files):
+            full_p = os.path.join(root, fn)
+            rel_p = os.path.relpath(full_p, orig_game_dir).replace("\\", "/")
+            all_files.append(rel_p)
+            low = fn.lower()
+            if low.endswith(".rpy"):
+                rpy_files.append(rel_p)
+                dst_p = os.path.join(orig_files_dir, rel_p.replace("/", os.sep))
+                os.makedirs(os.path.dirname(dst_p), exist_ok=True)
+                shutil.copy2(full_p, dst_p)
+            elif low.endswith(".rpyc"):
+                rpyc_files.append(rel_p)
+                dst_p = os.path.join(orig_files_dir, rel_p.replace("/", os.sep))
+                os.makedirs(os.path.dirname(dst_p), exist_ok=True)
+                shutil.copy2(full_p, dst_p)
+
+    manifest_data = {
+        "source_game_dir": os.path.abspath(orig_game_dir),
+        "files": all_files,
+        "rpy_files": rpy_files,
+        "rpyc_files": rpyc_files,
+    }
+    manifest_path = os.path.join(backups_root, "original_manifest.json")
+    tmp_p = manifest_path + ".tmp"
+    with open(tmp_p, "w", encoding="utf-8") as f:
+        json.dump(manifest_data, f, ensure_ascii=False, indent=2)
+    os.replace(tmp_p, manifest_path)
+    print(
+        f"📸 [Original Snapshot] บันทึกสภาพเกมต้นฉบับสำเร็จ -> {manifest_path} "
+        f"(ทั้งหมด {len(all_files):,} ไฟล์ | .rpyc={len(rpyc_files):,} | .rpy={len(rpy_files):,})"
+    )
+    return manifest_path
+
+
 def build_renpy_mod_package(
     manifest: Dict[str, Any],
     dry_run: bool = False,
+    with_credits: bool = False,
+    orig_dir: Optional[str] = None,
 ) -> Optional[str]:
     """
     สร้างโฟลเดอร์ mod_package/, uninstaller.exe, และแพ็กเป็น
     `<output_dir>/<GameName>_thai_mod (by Kotoba Works).zip`
+    - ค่าเริ่มต้น `with_credits=False` จะยังไม่ฝังเครดิต/ภาพ Donate จนกว่าจะสั่ง `--with-credits`
     """
     game_dir = manifest.get("renpy_game_dir") or manifest.get("game_data_directory")
     tl_dir = manifest.get("renpy_tl_dir")
@@ -332,6 +449,22 @@ def build_renpy_mod_package(
 
     if not game_dir or not tl_dir or not out_dir or dry_run:
         return None
+
+    orig_manifest_path = os.path.join(out_dir, "backups", "original_manifest.json")
+    snap_src = orig_dir or manifest.get("original_game_dir")
+    if snap_src and (orig_dir or not os.path.exists(orig_manifest_path)):
+        snapshot_original_game(snap_src, out_dir)
+
+    orig_manifest: Dict[str, Any] = {}
+    if os.path.exists(orig_manifest_path):
+        try:
+            with open(orig_manifest_path, "r", encoding="utf-8") as omf:
+                orig_manifest = json.load(omf) or {}
+        except Exception:
+            orig_manifest = {}
+    orig_rpy_set = set(orig_manifest.get("rpy_files", []))
+    orig_rpyc_set = set(orig_manifest.get("rpyc_files", []))
+    orig_files_bak_dir = os.path.join(out_dir, "backups", "orig_files")
 
     game_name = detect_renpy_game_name(game_dir, manifest)
     lang_name = os.path.basename(os.path.normpath(tl_dir))
@@ -352,15 +485,18 @@ def build_renpy_mod_package(
     dst_tl_dir = os.path.join(mod_game_dir, "tl", lang_name)
     shutil.copytree(tl_dir, dst_tl_dir, ignore=shutil.ignore_patterns("*.rpyc", "*.tmp"))
 
-    # 2. คัดลอกภาพปก Donate (CoffeeMe_Donation.jpg) จาก root directory เข้า game/images/atf_donate_cover.jpg
-    donate_src = os.path.join(WORKSPACE_ROOT, "CoffeeMe_Donation.jpg")
-    if os.path.exists(donate_src):
-        donate_dst = os.path.join(mod_game_dir, "images", "atf_donate_cover.jpg")
-        os.makedirs(os.path.dirname(donate_dst), exist_ok=True)
-        shutil.copy2(donate_src, donate_dst)
-        added_files.append("game/images/atf_donate_cover.jpg")
+    # 2. คัดลอกภาพปก Donate (CoffeeMe_Donation.jpg) เฉพาะเมื่อสั่ง --with-credits เท่านั้น
+    if with_credits:
+        donate_src = os.path.join(WORKSPACE_ROOT, "CoffeeMe_Donation.jpg")
+        if os.path.exists(donate_src):
+            donate_dst = os.path.join(mod_game_dir, "images", "atf_donate_cover.jpg")
+            os.makedirs(os.path.dirname(donate_dst), exist_ok=True)
+            shutil.copy2(donate_src, donate_dst)
+            added_files.append("game/images/atf_donate_cover.jpg")
+        else:
+            print(f"⚠️ [Mod Packager] ไม่พบไฟล์ภาพ Donate ที่: {donate_src}")
     else:
-        print(f"⚠️ [Mod Packager] ไม่พบไฟล์ภาพ Donate ที่: {donate_src}")
+        print("ℹ️ [Mod Packager] โหมดทดสอบ (ไม่ฝังเครดิต/ภาพ Donate — ใส่ `--with-credits` เมื่อพร้อมเผยแพร่)")
 
     # 3. ฝังโค้ด Donate Splash ลงใน options.rpy (ภายใน mod_package) และเก็บต้นฉบับไว้คืนค่า
     tl_font_rel = f"tl/{lang_name}/fonts/LeelawUI.ttf"
@@ -381,26 +517,69 @@ def build_renpy_mod_package(
     scripts_bak_dir = os.path.join(out_dir, "backups", "scripts")
     os.makedirs(scripts_bak_dir, exist_ok=True)
 
-    # สำรอง options.rpy ต้นฉบับไว้ (หากยังไม่เคยสำรอง) แล้วฝัง Donate Splash ลง mod_package/game/options.rpy
+    # สำรอง options.rpy ต้นฉบับไว้ (หากยังไม่เคยสำรอง) และฝัง Donate Splash เฉพาะเมื่อ with_credits=True
     orig_options = os.path.join(game_dir, "options.rpy")
     if os.path.exists(orig_options):
         bak_opt = os.path.join(scripts_bak_dir, "options.rpy")
         if not os.path.exists(bak_opt):
-            # ตรวจว่าใน game_dir/options.rpy มี marker อยู่แล้วหรือไม่ ถ้าไม่มีจึงสำรอง
             with open(orig_options, "r", encoding="utf-8", errors="ignore") as f_opt:
                 if DONATE_MARKER_START not in f_opt.read():
                     shutil.copy2(orig_options, bak_opt)
-        _embed_donate_splash_in_options(
-            orig_options_path=orig_options,
-            dst_options_path=os.path.join(mod_game_dir, "options.rpy"),
-            tl_font_rel=tl_font_rel,
-        )
+        if with_credits:
+            _embed_donate_splash_in_options(
+                orig_options_path=orig_options,
+                dst_options_path=os.path.join(mod_game_dir, "options.rpy"),
+                tl_font_rel=tl_font_rel,
+            )
 
-    # 4. รวบรวมสคริปต์ .rpy ต้นฉบับทั้งหมดที่ถูกแก้ไข (ตั้งแต่ก่อน audit / language button จนถึงปัจจุบัน)
+    def _register_mod_script(rel_in_game: str, mod_target_p: str, bak_fn: str, src_bak_p: str) -> None:
+        # ตรวจสอบว่าต้นฉบับก่อน unren มีไฟล์ .rpy นี้จริงหรือไม่ หรือมี .rpyc ต้นฉบับให้คืนค่าหรือไม่
+        rpyc_rel = rel_in_game + "c"
+        orig_rpyc_src = os.path.join(orig_files_bak_dir, rpyc_rel.replace("/", os.sep))
+        is_native_rpy = bool(orig_manifest and rel_in_game in orig_rpy_set)
+
+        if not is_native_rpy and os.path.exists(orig_rpyc_src):
+            # ต้นฉบับไม่มี .rpy (มีแต่ .rpyc): ให้ลบ .rpy ของ Mod ทิ้งทั้งหมด และคืนค่า .rpyc ต้นฉบับแทน!
+            added_files.append(f"game/{rel_in_game}")
+            rpyc_bak_fn = bak_fn + "c"
+            shutil.copy2(orig_rpyc_src, os.path.join(originals_dir, rpyc_bak_fn))
+            modified_files.append({
+                "rel_path": f"game/{rpyc_rel}",
+                "backup_name": rpyc_bak_fn,
+            })
+        elif orig_manifest and not is_native_rpy and rpyc_rel not in orig_rpyc_set:
+            # ต้นฉบับอยู่ใน .rpa (ไม่มีทั้ง .rpy และ .rpyc หลวมๆ): ให้ลบ .rpy ของ Mod และ .rpyc ทิ้งทั้งหมด
+            added_files.append(f"game/{rel_in_game}")
+        else:
+            # ต้นฉบับมี .rpy จริง หรือยังไม่มี snapshot .rpyc ต้นฉบับ: คืนค่าไฟล์ .rpy เดิมที่สะอาด
+            shutil.copy2(src_bak_p, os.path.join(originals_dir, bak_fn))
+            modified_files.append({
+                "rel_path": f"game/{rel_in_game}",
+                "backup_name": bak_fn,
+            })
+
+    # 4. รวบรวมสคริปต์ .rpy ต้นฉบับทั้งหมดที่ถูกแก้ไข (อ้างอิงพาธ 1:1 จาก _backup_index.json ป้องกันปัญหาไฟล์ที่มี '__')
     seen_rel = set()
+    missing_rpyc_warn = False
     if os.path.isdir(scripts_bak_dir):
+        idx_map: Dict[str, str] = {}
+        idx_file = os.path.join(scripts_bak_dir, "_backup_index.json")
+        if os.path.exists(idx_file):
+            try:
+                with open(idx_file, "r", encoding="utf-8") as ix_f:
+                    idx_map = json.load(ix_f)
+            except Exception:
+                idx_map = {}
         for bak_fn in sorted(os.listdir(scripts_bak_dir)):
-            rel_in_game = bak_fn.replace("__", "/")
+            if bak_fn == "_backup_index.json" or bak_fn.endswith(".tmp"):
+                continue
+            rel_in_game = idx_map.get(bak_fn) or bak_fn.replace("__", "/")
+            if rel_in_game == "options.rpy" and not with_credits:
+                # หากไม่ฝังเครดิต และ options.rpy ใน game/ เหมือนต้นฉบับ 100% ไม่ต้องแพ็ก options.rpy ลง mod
+                cur_opt = os.path.join(game_dir, "options.rpy")
+                src_opt = os.path.join(scripts_bak_dir, bak_fn)
+                if os.path.exists(cur_opt) and open(cur_opt, "rb").read() == open(src_opt, "rb").read():
+                    continue
             cur_game_file = os.path.join(game_dir, rel_in_game.replace("/", os.sep))
             mod_target = os.path.join(mod_game_dir, rel_in_game.replace("/", os.sep))
             src_bak = os.path.join(scripts_bak_dir, bak_fn)
@@ -408,53 +587,83 @@ def build_renpy_mod_package(
             if not os.path.exists(mod_target) and os.path.exists(cur_game_file):
                 os.makedirs(os.path.dirname(mod_target), exist_ok=True)
                 shutil.copy2(cur_game_file, mod_target)
+                if rel_in_game == "options.rpy" and not with_credits:
+                    with open(mod_target, "r", encoding="utf-8", errors="ignore") as mf_opt:
+                        opt_txt = mf_opt.read()
+                    if DONATE_MARKER_START in opt_txt:
+                        opt_clean = re.sub(
+                            rf"\n?{re.escape(DONATE_MARKER_START)}.*?{re.escape(DONATE_MARKER_END)}\n?",
+                            "\n",
+                            opt_txt,
+                            flags=re.DOTALL,
+                        )
+                        with open(mod_target, "w", encoding="utf-8", newline="\n") as mf_opt:
+                            mf_opt.write(opt_clean)
 
             if os.path.exists(mod_target):
-                shutil.copy2(src_bak, os.path.join(originals_dir, bak_fn))
-                modified_files.append({
-                    "rel_path": f"game/{rel_in_game}",
-                    "backup_name": bak_fn,
-                })
+                if not orig_manifest:
+                    missing_rpyc_warn = True
+                _register_mod_script(rel_in_game, mod_target, bak_fn, src_bak)
                 seen_rel.add(rel_in_game)
 
-    # 4b. ตรวจสอบไฟล์สคริปต์ที่อาจถูกแก้ก่อนระบบ backup จะเริ่มทำงาน (เช่น screens.rpy ที่มีปุ่ม Language, phone.rpy, replay.rpy, gallery.rpy)
-    extra_mod_candidates = [
-        ("screens.rpy", lambda t: f'Language("{lang_name}")' in t),
-        ("phone.rpy", lambda t: "message_text = __(message_text)" in t or 'layout "greedy"' in t),
-        ("script/replay.rpy", lambda t: "__(Replay_items" in t or '_("{color=#' in t),
-        ("script/gallery.rpy", lambda t: '_("{color=#' in t),
-    ]
-    for rel_in_game, pred in extra_mod_candidates:
-        if rel_in_game in seen_rel:
-            continue
-        cur_game_file = os.path.join(game_dir, rel_in_game.replace("/", os.sep))
-        if not os.path.exists(cur_game_file):
-            continue
-        try:
-            with open(cur_game_file, "r", encoding="utf-8", errors="ignore") as cf:
-                txt = cf.read()
-        except Exception:
-            continue
-        if pred(txt):
-            mod_target = os.path.join(mod_game_dir, rel_in_game.replace("/", os.sep))
-            os.makedirs(os.path.dirname(mod_target), exist_ok=True)
-            shutil.copy2(cur_game_file, mod_target)
-            seen_rel.add(rel_in_game)
-            # หากเป็น screens.rpy และยังไม่มี backup ให้สร้างต้นฉบับก่อนใส่ปุ่มภาษาไว้คืนค่า
-            bak_fn = rel_in_game.replace("/", "__")
-            if rel_in_game == "screens.rpy":
-                orig_txt = re.sub(
-                    rf'^\s*textbutton\s+_\("{re.escape(lang_name)}"\)\s+action\s+Language\("{re.escape(lang_name)}"\)\s*\r?\n',
-                    "",
-                    txt,
-                    flags=re.MULTILINE,
-                )
-                with open(os.path.join(originals_dir, bak_fn), "w", encoding="utf-8", newline="\n") as bf:
+    # รวม game/atf_i18n_helper.rpy (ถ้ามี) เข้า Mod Package และ Uninstaller added_files
+    i18n_helper_src = os.path.join(game_dir, "atf_i18n_helper.rpy")
+    if os.path.exists(i18n_helper_src):
+        shutil.copy2(i18n_helper_src, os.path.join(mod_game_dir, "atf_i18n_helper.rpy"))
+        added_files.append("game/atf_i18n_helper.rpy")
+        added_files.append("game/atf_i18n_helper.rpyc")
+
+    if missing_rpyc_warn:
+        print("⚠️ [Mod Packager] ยังไม่มี Snapshot ต้นฉบับก่อน unren -> แนะนำให้รัน `python atf.py snapshot --orig-dir <โฟลเดอร์เกมต้นฉบับ>` 1 ครั้ง เพื่อให้ Uninstaller ลบ .rpy ที่เกิดจาก unren และคืน .rpyc ต้นฉบับได้เกลี้ยง 100%")
+
+    # 4b. สแกนแบบ Universal หาไฟล์ .rpy ใน game/ ที่มีปุ่มสลับภาษา Language("<lang>") (เผื่อถูกแทรกก่อนมีระบบ backup)
+    lang_action_re = re.compile(rf'\bLanguage\s*\(\s*(["\']){re.escape(lang_name)}\1\s*\)')
+    atf_switcher_block_re = re.compile(
+        r'\n?[ \t]*## \[ATF\] Language Switcher\n[ \t]*vbox:\n(?:[ \t]+.*\n)+',
+    )
+    single_lang_btn_re = re.compile(
+        rf'^[ \t]*textbutton\s+_\(\s*(["\']){re.escape(lang_name)}\1\s*\)\s+action\s+Language\s*\(\s*(["\']){re.escape(lang_name)}\2\s*\)\s*\r?\n',
+        re.MULTILINE,
+    )
+    for root_g, dirs_g, files_g in os.walk(game_dir):
+        dirs_g[:] = [d for d in dirs_g if d.lower() not in ("tl", "cache", "__pycache__", "saves")]
+        for fn_g in sorted(files_g):
+            if not fn_g.lower().endswith(".rpy"):
+                continue
+            cur_game_file = os.path.join(root_g, fn_g)
+            rel_in_game = os.path.relpath(cur_game_file, game_dir).replace("\\", "/")
+            if rel_in_game in seen_rel:
+                continue
+            try:
+                with open(cur_game_file, "r", encoding="utf-8", errors="ignore") as cf:
+                    txt = cf.read()
+            except Exception:
+                continue
+            if lang_action_re.search(txt):
+                mod_target = os.path.join(mod_game_dir, rel_in_game.replace("/", os.sep))
+                os.makedirs(os.path.dirname(mod_target), exist_ok=True)
+                shutil.copy2(cur_game_file, mod_target)
+                seen_rel.add(rel_in_game)
+                bak_fn = rel_in_game.replace("/", "__")
+                orig_txt = atf_switcher_block_re.sub("\n", txt)
+                orig_txt = single_lang_btn_re.sub("", orig_txt)
+                tmp_bak_p = os.path.join(restore_staging, f"_clean_{bak_fn}")
+                with open(tmp_bak_p, "w", encoding="utf-8", newline="\n") as bf:
                     bf.write(orig_txt)
-                modified_files.append({
-                    "rel_path": f"game/{rel_in_game}",
-                    "backup_name": bak_fn,
-                })
+                _register_mod_script(rel_in_game, mod_target, bak_fn, tmp_bak_p)
+
+    # 4c. ตรวจสอบไฟล์ทั้งหมดใน mod_package/game/: ไฟล์ใดไม่ได้อยู่ใน modified_files และไม่อยู่ใน added_dirs ให้เพิ่มเข้า added_files อัตโนมัติ
+    mod_rel_set = {m["rel_path"] for m in modified_files}
+    tl_rel_prefix = f"game/tl/{lang_name}/"
+    added_set = set(added_files)
+    for root_m, _, files_m in os.walk(mod_game_dir):
+        for fn_m in sorted(files_m):
+            full_m = os.path.join(root_m, fn_m)
+            rel_m = "game/" + os.path.relpath(full_m, mod_game_dir).replace("\\", "/")
+            if rel_m.startswith(tl_rel_prefix) or rel_m in mod_rel_set or rel_m in added_set:
+                continue
+            added_files.append(rel_m)
+            added_set.add(rel_m)
 
     # 5. เขียน restore_manifest.json และคอมไพล์ uninstaller.exe ด้วย PyInstaller
     restore_manifest = {
@@ -470,36 +679,18 @@ def build_renpy_mod_package(
     with open(uninstaller_py, "w", encoding="utf-8") as uf:
         uf.write(UNINSTALLER_SOURCE_TEMPLATE)
 
-    uninstaller_exe_dst = os.path.join(mod_pkg_dir, "Thai_mod_Uninstall.exe")
     print("🔨 [Mod Packager] กำลังสร้าง Thai_mod_Uninstall.exe...")
-    pyinstaller_cmd = [
-        sys.executable, "-m", "PyInstaller",
-        "--onefile",
-        "--noconsole",
-        "--name", "Thai_mod_Uninstall",
-        "--distpath", mod_pkg_dir,
-        "--workpath", os.path.join(restore_staging, "build"),
-        "--specpath", restore_staging,
-        "--add-data", f"{restore_bundle_dir}{os.pathsep}restore_bundle",
-        uninstaller_py,
-    ]
-    res = subprocess.run(pyinstaller_cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
-    if res.returncode != 0 or not os.path.exists(uninstaller_exe_dst):
-        print(f"⚠️ [Mod Packager] สร้าง Thai_mod_Uninstall.exe ไม่สำเร็จ: {res.stderr[-500:]}")
-    else:
-        print(f"✅ [Mod Packager] สร้าง Thai_mod_Uninstall.exe สำเร็จ -> {uninstaller_exe_dst}")
+    try:
+        print(f"✅ [Mod Packager] สร้าง Thai_mod_Uninstall.exe สำเร็จ -> {build_uninstaller(uninstaller_py, restore_bundle_dir, mod_pkg_dir, restore_staging)}")
+    except RuntimeError as e:
+        print(f"⚠️ [Mod Packager] {e}")
 
     shutil.rmtree(restore_staging, ignore_errors=True)
 
     # 6. บีบอัดเป็นไฟล์ .zip: <ชื่อเกม>_thai_mod (by Kotoba Works).zip
     zip_name = f"{game_name}_thai_mod (by Kotoba Works).zip"
     zip_path = os.path.join(out_dir, zip_name)
-    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        for root, _, files in os.walk(mod_pkg_dir):
-            for fn in sorted(files):
-                full_p = os.path.join(root, fn)
-                arcname = os.path.relpath(full_p, mod_pkg_dir)
-                zf.write(full_p, arcname)
+    zip_folder(mod_pkg_dir, zip_path)
 
     print(f"📦 [Mod Packager] สร้างไฟล์แพ็กเกจ Mod สำเร็จ -> {zip_path}")
     return zip_path

@@ -19,19 +19,26 @@ import csv
 import re
 import argparse
 import json
+from typing import Dict, Tuple
 
 sys.stdout.reconfigure(encoding='utf-8')
 WORKSPACE_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../.."))
+SRC_DIR = os.path.join(WORKSPACE_ROOT, "src")
+if SRC_DIR not in sys.path:
+    sys.path.insert(0, SRC_DIR)
 
 INQUIRY_PATTERNS = [
     r'見てない', r'見かけ', r'どこ', r'探', r'一緒にいた', r'連れて',
     r'เห็น.*ไหม', r'ไปไหน', r'ตามหา', r'อยู่ไหน', r'เจอ.*บ้าง'
 ]
 
-def verify_table(csv_path: str):
+def verify_table(csv_path: str, engine: str = ""):
+    if not engine:
+        engine = str(load_manifest().get("engine") or "rpgm")
+    engine_key = engine.strip().lower().replace("'", "").replace("-", "")
     print("=" * 80)
     print("ATF CONVERSATIONAL TRIAD & ENRICHMENT VERIFICATION SUITE")
-    print(f"[*] Target Table: {csv_path}")
+    print(f"[*] Target Table: {csv_path} (Engine: {engine_key})")
     print("=" * 80)
 
     if not os.path.exists(csv_path):
@@ -42,6 +49,29 @@ def verify_table(csv_path: str):
         reader = csv.DictReader(f)
         fieldnames = reader.fieldnames
         rows = list(reader)
+
+    locked_renpy_speakers: Dict[Tuple[str, str], str] = {}
+    if engine_key == "renpy":
+        mf = load_manifest()
+        tlas_dir = str(mf.get("output_tlas_dir") or "").strip()
+        sp_candidates = [
+            os.path.join(tlas_dir, "scene_packets.json") if tlas_dir else "",
+            str(mf.get("output_scenes_json") or "").strip(),
+        ]
+        for sp_path in sp_candidates:
+            if sp_path and os.path.isfile(sp_path):
+                try:
+                    with open(sp_path, "r", encoding="utf-8") as f_sp:
+                        sp_data = json.load(f_sp)
+                    for pkt in sp_data.get("packets", []) or []:
+                        for dlg in pkt.get("dialogues", []) or []:
+                            if dlg.get("speaker_locked") is True and dlg.get("speaker"):
+                                k_loc = (str(dlg.get("tl_file") or ""), str(dlg.get("tl_line") or ""))
+                                if k_loc[0] and k_loc[1]:
+                                    locked_renpy_speakers[k_loc] = str(dlg["speaker"])
+                    break
+                except Exception:
+                    pass
 
     total_rows = len(rows)
     stats = {
@@ -56,6 +86,8 @@ def verify_table(csv_path: str):
         "inquiry_violations": 0,
         "non_disp_shielding_violations": 0,
         "dropped_dialogue_violations": 0,
+        "literal_parity_checks": 0,
+        "literal_parity_violations": 0,
         "monologue_self_count": 0,
         "active_dialogue_pairs": 0,
         "sample_verifications": []
@@ -84,7 +116,7 @@ def verify_table(csv_path: str):
 
         stats["displayable_yes"] += 1
 
-        # Dimension 2: Explicit Tag Ground Truth
+        # Dimension 2: Explicit Tag / Locked Ren'Py Evidence Ground Truth
         m = re.match(r"^(?:【([^】]+)】|<italic><Name:([^>]+)></italic>)", orig)
         if m:
             stats["explicit_tags_checked"] += 1
@@ -93,6 +125,13 @@ def verify_table(csv_path: str):
                 stats["explicit_tag_matches"] += 1
             else:
                 violations_log.append(f"Row {idx} ({fname}:{row_id}): Speaker '{spk}' does not match original tag '【{tagged_speaker}】'")
+        elif engine_key == "renpy" and (fname, str(row_id)) in locked_renpy_speakers:
+            stats["explicit_tags_checked"] += 1
+            expected_spk = locked_renpy_speakers[(fname, str(row_id))]
+            if spk == expected_spk:
+                stats["explicit_tag_matches"] += 1
+            else:
+                violations_log.append(f"Row {idx} ({fname}:{row_id}): Speaker '{spk}' conflicts with locked Ren'Py evidence '{expected_spk}'")
 
         # Dimension 3: Triad Disjointness (Speaker != Listener != Third_Person)
         if thd != "None" and thd:
@@ -157,6 +196,29 @@ def verify_table(csv_path: str):
                 stats["dropped_dialogue_violations"] += 1
                 violations_log.append(f"Row {idx} ({fname}:{row_id}): Dropped Dialogue Body! Original had '{pure_orig[:30]}...', but Initial has only tag '{init}'")
 
+        # Dimension 9: Ren'Py Invariant Literal & Placeholder Parity (1:1 Multiset) + Spreadsheet Error Guard
+        if disp == "Yes" and init.strip():
+            from atf.core.csv_formula_guard import is_spreadsheet_error
+            if is_spreadsheet_error(init):
+                stats["literal_parity_violations"] += 1
+                violations_log.append(
+                    f"Row {idx} ({fname}:{row_id}): Spreadsheet formula error token in Initial ('{init.strip()}')"
+                )
+        if disp == "Yes" and engine_key == "renpy" and init.strip():
+            from atf.core.control_code_masker import (
+                ATF_LITERAL_MARKER_PATTERN,
+                compare_renpy_literal_parity,
+            )
+            stats["literal_parity_checks"] += 1
+            missing_lits, extra_lits = compare_renpy_literal_parity(orig, init)
+            leaked_markers = ATF_LITERAL_MARKER_PATTERN.findall(init)
+            if missing_lits or extra_lits or leaked_markers:
+                stats["literal_parity_violations"] += 1
+                violations_log.append(
+                    f"Row {idx} ({fname}:{row_id}): Ren'Py literal parity mismatch "
+                    f"(missing={missing_lits}, extra={extra_lits}, leaked_markers={leaked_markers})"
+                )
+
     # Calculate Verification Scores
     tag_acc = (stats["explicit_tag_matches"] / stats["explicit_tags_checked"] * 100) if stats["explicit_tags_checked"] else 100.0
     disjoint_acc = 100.0 if stats["triad_disjointness_violations"] == 0 else max(0, 100 - (stats["triad_disjointness_violations"] / max(1, stats["triad_disjointness_checks"]) * 100))
@@ -174,6 +236,11 @@ def verify_table(csv_path: str):
     print(f"  6. Monologue / Self Invocations     : {stats['monologue_self_count']:,} rows correctly isolated")
     print(f"  7. Total Active Dialogue Triads     : {stats['active_dialogue_pairs']:,} rows verified")
     print(f"  8. Content Loss / Dropped Dialogue  : {stats['dropped_dialogue_violations']} violations (Zero Dropped Invariant)")
+    if engine_key == "renpy":
+        parity_acc = 100.0 if stats["literal_parity_violations"] == 0 else max(
+            0.0, 100.0 - (stats["literal_parity_violations"] / max(1, stats["literal_parity_checks"]) * 100.0)
+        )
+        print(f"  9. Ren'Py Literal/Placeholder Parity: {stats['literal_parity_checks']:,} rows | Accuracy: {parity_acc:.2f}% (Violations: {stats['literal_parity_violations']})")
     print("─" * 80)
 
     if violations_log:
@@ -187,24 +254,23 @@ def verify_table(csv_path: str):
         print("\n[🎉 CERTIFIED] 100% PERFECT GROUND TRUTH VERIFICATION PASSED (0 VIOLATIONS)")
         return True
 
-def load_manifest(workspace_root: str = WORKSPACE_ROOT):
-    manifest_path = os.path.join(workspace_root, "data", "project_manifest.json")
-    if os.path.exists(manifest_path):
-        try:
-            with open(manifest_path, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except Exception:
-            pass
-    return {}
+from atf.core.manifest_loader import load_manifest
 
 
 if __name__ == "__main__":
     manifest = load_manifest()
-    default_csv = manifest.get("output_enriched_csv") or os.path.join(WORKSPACE_ROOT, "output", "enriched_translated.csv")
+    if str(manifest.get("engine") or "").strip().lower() == "renpy":
+        repaired_csv = os.path.join(manifest.get("output_dir") or "", "processed_dialogues_v3_repaired.csv")
+        default_csv = repaired_csv if os.path.isfile(repaired_csv) else (
+            manifest.get("output_processed_csv") or manifest.get("output_enriched_csv")
+        )
+    else:
+        default_csv = manifest.get("output_enriched_csv")
+    default_csv = default_csv or os.path.join(WORKSPACE_ROOT, "output", "enriched_translated.csv")
 
     parser = argparse.ArgumentParser(description="ATF Triad Verification Suite")
     parser.add_argument("--csv", type=str, default=default_csv)
     args = parser.parse_args()
-    success = verify_table(args.csv)
+    success = verify_table(args.csv, engine=str(manifest.get("engine") or "rpgm"))
     sys.exit(0 if success else 1)
 

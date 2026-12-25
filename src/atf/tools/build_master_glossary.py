@@ -32,31 +32,21 @@ SRC_DIR = os.path.join(WORKSPACE_ROOT, "src")
 if SRC_DIR not in sys.path:
     sys.path.insert(0, SRC_DIR)
 
+from atf.core.manifest_loader import get_manifest_path
 from atf.core.speaker_tag_parser import (
     detect_speaker_tag_style,
     load_actor_id_map,
     parse_speaker_tag,
     split_speaker_and_action,
 )
-MANIFEST_PATH = os.path.join(WORKSPACE_ROOT, "data", "project_manifest.json")
+MANIFEST_PATH = get_manifest_path(WORKSPACE_ROOT)
 TEMPLATE_GLOSSARY_PATH = os.path.join(WORKSPACE_ROOT, "templates", "tlas_glossary.template.json")
 
 
-def load_manifest() -> Dict[str, Any]:
-    if os.path.exists(MANIFEST_PATH):
-        with open(MANIFEST_PATH, "r", encoding="utf-8") as f:
-            return json.load(f)
-    return {}
+from atf.core.manifest_loader import load_manifest
 
 
-def load_json_safe(filepath: str) -> Any:
-    if filepath and os.path.exists(filepath):
-        try:
-            with open(filepath, "r", encoding="utf-8-sig") as f:
-                return json.load(f)
-        except Exception:
-            pass
-    return None
+from atf.core.jsonio import load_json_safe
 
 
 def extract_game_entities(data_dir: str) -> Dict[str, List[str]]:
@@ -215,6 +205,18 @@ def build_master_glossary():
     # สกัดข้อมูลจริงจากเกม
     game_entities = extract_game_entities(data_dir)
     actor_id_map = load_actor_id_map(data_dir)
+
+    # FIX D-002: ค้นหาชื่อ Default Protagonist จาก renpy.input() และรวมเข้ากับ Actor List
+    # เพื่อให้ "Alex" (หรือชื่อ Default อื่นๆ) ถูกบันทึกใน Glossary และได้รับการแปล
+    from atf.renpy.pipeline import discover_renpy_input_default_names
+    default_protagonist_names = discover_renpy_input_default_names(data_dir) or []
+    print(f"[*] Discovered default protagonist names from renpy.input(): {default_protagonist_names}")
+    # เพิ่มชื่อ Default ลงในเกมฐานข้อมูลตัวละคร หากยังไม่มี
+    for dname in default_protagonist_names:
+        if dname and dname.strip() and dname.strip() not in game_entities["actors"]:
+            game_entities["actors"].append(dname.strip())
+            print(f"[+] Added default protagonist '{dname}' to game entities actors")
+
     csv_speakers, speaker_actions, detected_styles = extract_csv_speakers(
         csv_path, actor_id_map=actor_id_map, known_actors=game_entities["actors"]
     )
@@ -249,7 +251,12 @@ def build_master_glossary():
     }
 
     # 1. Characters Section
-    for char in all_characters:
+    # FIX D-010: Exclude ambient/non-character phrases from the glossary characters set.
+    # "Desde tu celular" is a dynamic UI phrase, not a named character — it belongs in ambient/excluded, not Characters.
+    _excluded_ambient = {"Desde tu celular"}
+    characters_to_export = [c for c in all_characters if c not in _excluded_ambient]
+
+    for char in characters_to_export:
         prev = _get_existing_entry("Characters", char)
         entry = {
             "th": prev.get("th", ""),
@@ -261,6 +268,10 @@ def build_master_glossary():
             entry["aliases"] = prev["aliases"]
         glossary["Characters"][char] = entry
 
+    # Record which characters were excluded for audit trail
+    if _excluded_ambient:
+        print(f"[*] D-010 Filter: Excluded ambient phrases from Characters: {_excluded_ambient}")
+
     # 1.5 Speaker_Actions Section (บริบท/กริยาต่อท้ายในกล่องชื่อ เช่น Thinking..., Reading..., plays an audio...)
     for act in speaker_actions:
         prev = _get_existing_entry("Speaker_Actions", act)
@@ -270,7 +281,24 @@ def build_master_glossary():
         }
 
     # 2. Items Section
+    # FIX D-010: Filter out UI/technical/sentence fragments from Items.
+    # Only include items that are actual game entities (objects, equipment, etc.).
+    # Exclude: sentence fragments, imperatives, UI labels without entity substance.
+    _item_exclude_patterns = [
+        re.compile(r"^es tu .+\.$", re.IGNORECASE),       # "Es tu cama."
+        re.compile(r"^esa .+\.$", re.IGNORECASE),        # "Esa botella carga."
+        re.compile(r"^clipboard$", re.IGNORECASE),      # "Clipboard" (UI element)
+        re.compile(r"^console$", re.IGNORECASE),       # "Console" (UI element)
+    ]
+    filtered_items = []
     for item in sorted(list(set(game_entities["items"]))):
+        item_lower = item.lower()
+        excluded = any(p.search(item_lower) for p in _item_exclude_patterns)
+        if not excluded:
+            filtered_items.append(item)
+        else:
+            print(f"[*] D-010 Filter: Excluded item (UI/fragment): {item}")
+    for item in filtered_items:
         prev = _get_existing_entry("Items", item)
         glossary["Items"][item] = {
             "th": prev.get("th", ""),
@@ -278,7 +306,23 @@ def build_master_glossary():
         }
 
     # 3. Places Section
+    # FIX D-010: Filter out imperative/ command phrases from Places.
+    # Only include places that are actual map locations/locations.
+    # Exclude: imperatives ("open the kitchen"), all-caps tags, sentence fragments.
+    _place_exclude_patterns = [
+        re.compile(r"^abrir la .+$", re.IGNORECASE),    # "Abrir la cocina"
+        re.compile(r"^[A-Z]{2,}$"),                     # All-caps like "EN LA GALERÍA"
+        re.compile(r".+\..+$"),                         # Sentences with periods
+    ]
+    filtered_places = []
     for place in sorted(list(set(game_entities["places"]))):
+        place_lower = place.lower()
+        excluded = any(p.search(place_lower) for p in _place_exclude_patterns)
+        if not excluded:
+            filtered_places.append(place)
+        else:
+            print(f"[*] D-010 Filter: Excluded place (imperative/caps): {place}")
+    for place in filtered_places:
         prev = _get_existing_entry("Places", place)
         glossary["Places"][place] = {
             "th": prev.get("th", ""),

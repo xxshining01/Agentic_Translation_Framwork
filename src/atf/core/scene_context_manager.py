@@ -14,6 +14,12 @@ from typing import Dict, List, Any, Optional
 logger = logging.getLogger("SceneContextManager")
 
 
+def scene_tags(batch_items: List[Dict[str, Any]]) -> Dict[str, str]:
+    """{scene_id: "S1"/"S2"/…} ตามลำดับที่พบใน batch — ว่างเมื่อทั้ง batch มาจากฉากเดียว (ไม่ต้องติดป้าย)"""
+    ids = list(dict.fromkeys(str(it.get("scene_id") or "") for it in batch_items))
+    return {sid: f"S{i}" for i, sid in enumerate(ids, start=1)} if len(ids) > 1 else {}
+
+
 class SceneContextManager:
     def __init__(
         self,
@@ -29,7 +35,8 @@ class SceneContextManager:
                 scenes_path = os.path.join(base_dir, "data", "tlas", "rpgm_scenes_v4.json")
 
         if extractions_dir is None:
-            extractions_dir = os.path.join(base_dir, "data", "tlas", "extractions_v4")
+            # อยู่ข้าง scene file ของโปรเจกต์นี้เท่านั้น: โฟลเดอร์ใน data/tlas ของ ATF เป็นของเกมก่อนหน้า (ห้ามปนข้ามเกม)
+            extractions_dir = os.path.join(os.path.dirname(os.path.abspath(scenes_path)), "extractions_v4")
 
         if profiles_dir is None:
             profiles_dir = os.path.join(base_dir, "data", "tlas", "profiles")
@@ -42,8 +49,84 @@ class SceneContextManager:
         self.scenes_by_source: Dict[str, Any] = {}
         self.text_to_scene_id: Dict[str, str] = {}
         self.scenes_by_prefix: Dict[str, List[str]] = {}
+        self.row_summaries: Dict[int, str] = {}
+        self.row_to_scene: Dict[int, str] = {}  # csv_row (เลขบรรทัดไฟล์ CSV) -> packet_id ตาม prepare-scenes
+        self.char_briefs: Dict[str, str] = {}
 
         self._load_data()
+        self._load_triad_summaries()
+        self._load_character_briefs()
+
+    def _load_triad_summaries(self) -> None:
+        """csv_row (เลขบรรทัดในไฟล์ CSV) -> scene_summary ที่ prepare-triad เขียนไว้ (รายการหลังสุดของแถวนั้นชนะ)"""
+        log_path = os.path.join(os.path.dirname(os.path.abspath(self.scenes_path)), "logs", "triad_resolution.jsonl")
+        if not os.path.exists(log_path):
+            return
+        with open(log_path, "r", encoding="utf-8") as f:
+            for line in f:
+                try:
+                    entry = json.loads(line)
+                except ValueError:
+                    continue  # บรรทัดที่เขียนค้างตอนโปรแกรมถูกหยุด
+                per_scene = entry.get("scene_summaries") or {}  # Triad v5: สรุปแยกรายฉาก
+                summary = str(entry.get("scene_summary") or "").strip()  # Triad เก่า: สรุปเดียวครอบหลายฉาก
+                for item in entry.get("items") or []:
+                    if isinstance(item, dict) and str(item.get("csv_row", "")).isdigit():
+                        row = int(item["csv_row"])
+                        text = str(per_scene.get(self.row_to_scene.get(row, "")) or summary).strip()
+                        if text:
+                            self.row_summaries[row] = text
+        logger.info(f"Loaded triad scene summaries for {len(self.row_summaries):,} rows from {log_path}")
+
+    def _load_character_briefs(self) -> None:
+        """คำอธิบายตัวละครย่อจาก enrich-profiles (character_description) สำหรับใส่ในบริบทของ batch"""
+        if not self.profiles_dir or not os.path.isdir(self.profiles_dir):
+            return
+        for fn in os.listdir(self.profiles_dir):
+            if not fn.endswith(".json"):
+                continue
+            try:
+                with open(os.path.join(self.profiles_dir, fn), "r", encoding="utf-8") as f:
+                    prof = json.load(f)
+            except (OSError, ValueError):
+                continue
+            desc = str(prof.get("character_description") or "").strip()
+            flags = " ".join(str(x) for x in (prof.get("key_discrepancies") or []))
+            if not desc or "LLM_SAFETY_BLOCKED" in flags:  # คำอธิบายสำรองที่สร้างจาก key ไม่มีข้อมูลใหม่
+                continue
+            name = str(prof.get("name") or fn[:-5])
+            th = str(prof.get("th_name") or "")
+            brief = desc if len(desc) <= 240 else desc[:240].rsplit(" ", 1)[0] + "…"
+            self.char_briefs[name] = f"{name}{f' ({th})' if th and th != name else ''}: {brief}"
+
+    def get_batch_story_context(self, batch_items: List[Dict[str, Any]], max_summaries: int = 12, max_chars: int = 6) -> str:
+        """บริบทจากการวิเคราะห์ฉากจริงของโปรเจกต์: สรุปฉากจาก Triad (แยกตามป้ายฉาก S1, S2… แบบเดียวกับ payload) + คำอธิบายตัวละคร"""
+        tags = scene_tags(batch_items)
+        by_summary: Dict[str, List[str]] = {}  # Triad สรุปทีละหลายฉาก: สรุปเดียวกันแสดงครั้งเดียวพร้อมทุกป้ายฉาก
+        names: List[str] = []
+        for it in batch_items:
+            r_idx = it.get("row_idx")
+            if isinstance(r_idx, int):
+                sm = self.row_summaries.get(r_idx + 1)  # row_idx นับจาก header = 0, csv_row ของ Triad = เลขบรรทัดไฟล์
+                if sm:
+                    tag = tags.get(str(it.get("scene_id") or ""))
+                    lst = by_summary.setdefault(sm, [])
+                    if tag and tag not in lst:
+                        lst.append(tag)
+            for key in ("speaker", "listener", "third_person"):
+                for n in str(it.get(key) or "").split(","):
+                    n = n.strip()
+                    if n in self.char_briefs and n not in names:
+                        names.append(n)
+        summaries = [f"[{','.join(t)}] {sm}" if t else sm for sm, t in by_summary.items()]
+        lines: List[str] = []
+        if summaries:
+            lines.append("### SCENE SUMMARY (from scene analysis; context only):")
+            lines.extend(f"- {sm}" for sm in summaries[:max_summaries])
+        if names:
+            lines.append("### CHARACTERS IN THIS BATCH (voice & persona; context only):")
+            lines.extend(f"- {self.char_briefs[n]}" for n in names[:max_chars])
+        return "\n".join(lines)
 
     def _clean_text(self, text: str) -> str:
         """ล้าง Control tags, Speaker tag, และช่องว่างเพื่อใช้จับคู่ข้อความกับ Scene"""
@@ -109,7 +192,10 @@ class SceneContextManager:
                     lines_to_index = []
                     if "dialogues" in sc and isinstance(sc["dialogues"], list):
                         for dlg in sc["dialogues"]:
-                            t = dlg.get("text", "") if isinstance(dlg, dict) else str(dlg)
+                            if isinstance(dlg, dict) and str(dlg.get("csv_row", "")).isdigit():
+                                self.row_to_scene.setdefault(int(dlg["csv_row"]), source)
+                            # Packet v5 เก็บข้อความใน clean_text/raw_text (เดิมอ่านแค่ "text" -> ดัชนีว่าง ทุกแถวตกไปที่ฉากแรกของแมพ)
+                            t = (dlg.get("text") or dlg.get("clean_text") or dlg.get("raw_text") or "") if isinstance(dlg, dict) else str(dlg)
                             if t:
                                 lines_to_index.extend(t.split("\n"))
                     elif "text" in sc and sc["text"]:
@@ -130,6 +216,12 @@ class SceneContextManager:
         """ค้นหา Scene ID ที่ตรงกับชุดข้อความใน Batch อย่างแม่นยำ"""
         if not batch_items:
             return None
+
+        # วิธีที่ 0: ฉากของแถวแรกที่รู้ตำแหน่งจริง
+        for it in batch_items:
+            r_idx = it.get("row_idx")
+            if isinstance(r_idx, int) and (r_idx + 1) in self.row_to_scene:
+                return self.row_to_scene[r_idx + 1]
 
         # วิธีที่ 1: แมปผ่านข้อความบทสนทนาใน Batch
         for it in batch_items:
@@ -201,6 +293,10 @@ class SceneContextManager:
         3. ตรวจสอบข้อความตรงๆ ผ่าน _clean_text -> text_to_scene_id
         4. หากเป็นประโยคเนื้อเรื่อง ให้ค้นหาจากแถวข้างเคียงใน CSV (±10 แถว) ในไฟล์เดียวกัน
         """
+        # 0. ตำแหน่งแถวจริงจาก prepare-scenes (row_idx นับจาก header = 0) — แม่นที่สุด ไม่ต้องเดาจากข้อความ
+        if (row_idx + 1) in self.row_to_scene:
+            return self.row_to_scene[row_idx + 1]
+
         # 1. ตรวจสอบไฟล์ Database & Metadata ของเกม
         norm_file_lower = file_name.replace(".json", "").strip().lower() if file_name else ""
         DATABASE_FILES = {
@@ -411,7 +507,10 @@ class SceneContextManager:
             scene_id = self.find_scene_id_for_batch(batch_items)
             speakers = list(set(it.get("speaker") for it in batch_items if it.get("speaker")))
             filename = batch_items[0].get("file", "") or batch_items[0].get("filename", "Game Scene") if batch_items else "Game Scene"
-            return self.get_scene_context_by_id(scene_id, fallback_speakers=speakers, fallback_filename=filename)
+            # batch หลายฉาก: หัวข้อ "Scene ID" ของฉากแรกจะทำให้ AI เข้าใจว่าทั้ง batch เป็นฉากเดียว
+            base = "" if scene_tags(batch_items) else self.get_scene_context_by_id(scene_id, fallback_speakers=speakers, fallback_filename=filename)
+            story = self.get_batch_story_context(batch_items)
+            return "\n".join(part for part in (base, story) if part)
         except Exception as e:
             logger.warning(f"Notice while generating scene context: {e}")
             return ""

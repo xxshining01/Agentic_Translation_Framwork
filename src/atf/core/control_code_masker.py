@@ -11,6 +11,7 @@ and restoring them faithfully with tag parity assertions post-translation.
 import re
 import sys
 import argparse
+from collections import Counter
 from dataclasses import dataclass, field
 from typing import List, Tuple, Dict, Optional, Set
 
@@ -22,11 +23,90 @@ if sys.stdout and hasattr(sys.stdout, "reconfigure"):
         pass
 
 
+RENPY_LITERAL_PATTERN = re.compile(
+    r"(?<!\[)\[[A-Za-z_][^\[\]\r\n]*\]"  # [var] / [obj.attr!t] interpolation; [[ is an escaped bracket
+    r"|(?<!\{)\{[^{}\r\n]*\}(?!\})|(?<!%)%(?:\([^)]+\))?[#0\-+]*(?:\d+|\*)?(?:\.(?:\d+|\*))?[hlL]?[diouxXeEfFgGcrsa]"
+)
+ATF_LITERAL_MARKER_PATTERN = re.compile(r"⟦ATF_KEEP_[A-Za-z0-9_-]+⟧")
+# โค้ดของเกม/ปลั๊กอินที่ไม่มีแท็กความหมาย เช่น \F1[face] \AA[1] \HC[ff5a5a] \MV2[150]: ต้องมีอาร์กิวเมนต์ใน [] หรือ <>
+# (โค้ดเปล่าอย่าง \G แปลงไว้แล้วข้างบน และกันไม่ให้ไปจับข้อความที่ขึ้นต้นด้วย \n)
+GENERIC_CODE_PATTERN = re.compile(r"\\[A-Za-z]+\d*(?:\[[^\]\r\n]*\]|<[^>\r\n]*>)")
+LEADING_LITERALS_PATTERN = re.compile(r"^(?:\s*⟦ATF_KEEP_[A-Za-z0-9_-]+⟧)+")
+_MARKER_PAIR_RE = re.compile(r"(⟦ATF_KEEP_[A-Za-z0-9_-]+⟧)([^⟦]+?)(⟦ATF_KEEP_[A-Za-z0-9_-]+⟧)")
+
+
+def untranslated_between_markers(masked_source: str, translated: str, keep=frozenset()) -> List[str]:
+    """Source text sitting between two literal markers (e.g. {i}you{/i}) that the translation copied unchanged.
+    Only ordinary lower-case words count: acronyms, proper names and glossary keep-terms may stay as they are."""
+    out = []
+    for a, inner, b in _MARKER_PAIR_RE.findall(masked_source or ""):
+        word = inner.strip()
+        if (re.search(r"\b[a-z]{2,}", word) and not re.search(r"[._/\\:@#=\d]", word)  # file names, ids, urls stay
+                and word.lower() not in keep and f"{a}{inner}{b}" in (translated or "")):
+            out.append(word)
+    return out
+RENPY_BUILTIN_TEXT_TAGS: Set[str] = {
+    "a", "alpha", "alt", "art", "b", "color", "cps", "done", "fast",
+    "font", "i", "image", "k", "noalt", "nw", "outlinecolor", "p",
+    "plain", "rb", "rt", "s", "shader", "size", "space", "u", "vspace", "w",
+}
+
+
+def _normalize_engine_key(engine: Optional[str]) -> str:
+    return (engine or "").strip().lower().replace("'", "").replace("-", "").replace(" ", "")
+
+
+def classify_renpy_literal(literal: str, full_text: str = "") -> str:
+    """Classify a Ren'Py invariant literal structurally (zero game-specific hardcoding).
+    
+    Special case: {tu} (player name placeholder) is always treated as a runtime_placeholder
+    to prevent the LLM from replacing it with character names during translation.
+    """
+    if not literal:
+        return "text_tag"
+    if literal.startswith("%"):
+        return "format_specifier"
+    if literal.startswith("["):
+        return "runtime_placeholder"  # Ren'Py substitutes a variable (player name, counters) at run time
+    if literal.startswith("{") and literal.endswith("}"):
+        inner = literal[1:-1].strip()
+        # FIX D-001: {tu} (player name placeholder) must always be runtime_placeholder
+        if inner.lower() == "tu":
+            return "runtime_placeholder"
+        if not inner:
+            return "runtime_placeholder"
+        if inner.startswith(("/", "#", "=")):
+            return "text_tag"
+        tag_name = inner.split("=", 1)[0].strip()
+        if tag_name.lower() in RENPY_BUILTIN_TEXT_TAGS:
+            return "text_tag"
+        if tag_name and f"{{/{tag_name}}}" in (full_text or ""):
+            return "text_tag"
+        return "runtime_placeholder"
+    return "text_tag"
+
+
+def extract_renpy_invariant_literals(text: str) -> List[str]:
+    """Return Ren'Py brace tags/placeholders and printf format slots in source order."""
+    return [match.group(0) for match in RENPY_LITERAL_PATTERN.finditer(text or "")]
+
+
+def compare_renpy_literal_parity(source: str, translated: str) -> Tuple[List[str], List[str]]:
+    """Return (missing, extra) invariant literals using exact multiset parity."""
+    expected = Counter(extract_renpy_invariant_literals(source))
+    actual = Counter(extract_renpy_invariant_literals(translated))
+    missing = [literal for literal, count in (expected - actual).items() for _ in range(count)]
+    extra = [literal for literal, count in (actual - expected).items() for _ in range(count)]
+    return missing, extra
+
+
 @dataclass
 class MaskResult:
     masked_text: str
     original_tags: List[str]
     has_control_codes: bool
+    original_literals: List[Tuple[str, str]] = field(default_factory=list)
+    literal_kinds: Dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -36,6 +116,9 @@ class UnmaskResult:
     missing_tags: List[str]
     extra_tags: List[str]
     repaired: bool
+    is_valid_literal_parity: bool = True
+    missing_literals: List[str] = field(default_factory=list)
+    extra_literals: List[str] = field(default_factory=list)
 
 
 class MessageCodeMasker:
@@ -71,6 +154,8 @@ class MessageCodeMasker:
         sanitized = self.sanitize_raw_escapes(text)
         res = sanitized
         recorded_tags: List[str] = []
+        recorded_literals: List[Tuple[str, str]] = []
+        literal_kinds: Dict[str, str] = {}
 
         # 1. Paired Formatting: \fi...\fi -> <italic>...</italic>
         # Note: Non-greedy match between \fi
@@ -172,13 +257,44 @@ class MessageCodeMasker:
                 recorded_tags.append("currency")
             res = re.sub(r"\\[gG]\b", "<currency/>", res)
 
+        if _normalize_engine_key(self.engine_type) == "renpy":
+            marker_index = 0
+
+            def _protect_renpy_literal(match) -> str:
+                nonlocal marker_index
+                literal = match.group(0)
+                marker_index += 1
+                marker = f"⟦ATF_KEEP_{marker_index:04d}⟧"
+                while marker in res or marker in sanitized:
+                    marker_index += 1
+                    marker = f"⟦ATF_KEEP_{marker_index:04d}⟧"
+                recorded_literals.append((marker, literal))
+                literal_kinds[marker] = classify_renpy_literal(literal, sanitized)
+                return marker
+
+            res = RENPY_LITERAL_PATTERN.sub(_protect_renpy_literal, res)
+        else:
+            code_index = 0
+
+            def _protect_code(match) -> str:
+                nonlocal code_index
+                code_index += 1
+                marker = f"⟦ATF_KEEP_{code_index:04d}⟧"
+                recorded_literals.append((marker, match.group(0)))
+                literal_kinds[marker] = "control_code"
+                return marker
+
+            res = GENERIC_CODE_PATTERN.sub(_protect_code, res)
+
         # Check if control codes were present
         has_codes = len(recorded_tags) > 0 or (res != sanitized)
 
         return MaskResult(
             masked_text=res,
             original_tags=recorded_tags,
-            has_control_codes=has_codes
+            has_control_codes=has_codes,
+            original_literals=recorded_literals,
+            literal_kinds=literal_kinds,
         )
 
     def extract_tags_from_masked(self, masked_text: str) -> List[str]:
@@ -223,23 +339,34 @@ class MessageCodeMasker:
 
         return tags
 
-    def unmask(self, masked_translated: str, expected_tags: Optional[List[str]] = None, engine: str = "rpgm") -> UnmaskResult:
+    def unmask(
+        self,
+        masked_translated: str,
+        expected_tags: Optional[List[str]] = None,
+        engine: str = "rpgm",
+        expected_literals: Optional[List[Tuple[str, str]]] = None,
+    ) -> UnmaskResult:
         """
         Converts Semantic XML-like tags back to original game control codes.
         Performs Tag Parity Verification against expected_tags if provided.
         """
         if not masked_translated:
+            missing_literal_markers = [marker for marker, _ in (expected_literals or [])]
             return UnmaskResult(
                 unmasked_text="",
                 is_valid_parity=True,
                 missing_tags=[],
                 extra_tags=[],
-                repaired=False
+                repaired=False,
+                is_valid_literal_parity=not missing_literal_markers,
+                missing_literals=missing_literal_markers,
             )
 
         current_tags = self.extract_tags_from_masked(masked_translated)
         missing_tags: List[str] = []
         extra_tags: List[str] = []
+        missing_literals: List[str] = []
+        extra_literals: List[str] = []
         repaired = False
 
         if expected_tags is not None:
@@ -264,6 +391,20 @@ class MessageCodeMasker:
                     for _ in range(cur_cnt - exp_cnt):
                         extra_tags.append(t)
 
+        if expected_literals is not None:
+            expected_literal_counts = Counter(marker for marker, _ in expected_literals)
+            current_literal_counts = Counter(ATF_LITERAL_MARKER_PATTERN.findall(masked_translated))
+            missing_literals = [
+                marker
+                for marker, count in (expected_literal_counts - current_literal_counts).items()
+                for _ in range(count)
+            ]
+            extra_literals = [
+                marker
+                for marker, count in (current_literal_counts - expected_literal_counts).items()
+                for _ in range(count)
+            ]
+
         res = masked_translated
 
         # Auto-Repair Malformed closing tags: e.g. <italic>text<italic> -> <italic>text</italic>
@@ -283,7 +424,7 @@ class MessageCodeMasker:
 
         res = re.sub(r"<italic>(.*?)</italic>", _clean_italic_speaker, res, flags=re.DOTALL)
 
-        is_renpy = (engine or "").strip().lower() == "renpy"
+        is_renpy = _normalize_engine_key(engine) == "renpy"
         if is_renpy:
             # Ren'Py ใช้ {i}...{/i} และ {b}...{/b}
             res = re.sub(r"<italic>(.*?)</italic>", r"{i}\1{/i}", res, flags=re.DOTALL)
@@ -329,6 +470,24 @@ class MessageCodeMasker:
         # 13. Reverse Gold: <currency/> -> \G
         res = re.sub(r"<currency\s*/>", r"\\G", res)
 
+        if expected_literals is not None:
+            for marker, literal in expected_literals:
+                res = res.replace(marker, literal)
+            if is_renpy:
+                leftover_markers = ATF_LITERAL_MARKER_PATTERN.findall(res)
+                if leftover_markers:
+                    for stray in leftover_markers:
+                        if stray not in extra_literals:
+                            extra_literals.append(stray)
+                expected_raw = Counter(literal for _, literal in expected_literals)
+                actual_raw = Counter(extract_renpy_invariant_literals(res))
+                for raw_lit, count in (expected_raw - actual_raw).items():
+                    for _ in range(count):
+                        missing_literals.append(raw_lit)
+                for raw_lit, count in (actual_raw - expected_raw).items():
+                    for _ in range(count):
+                        extra_literals.append(raw_lit)
+
         # Final check if repair attempted for missing critical point tags
         if missing_tags:
             # If wait_input or pause was missing, append at the end safely
@@ -343,13 +502,17 @@ class MessageCodeMasker:
                     repaired = True
 
         is_valid = len(missing_tags) == 0 and len(extra_tags) == 0
+        is_valid_literal_parity = not missing_literals and not extra_literals
 
         return UnmaskResult(
             unmasked_text=res,
             is_valid_parity=is_valid,
             missing_tags=missing_tags,
             extra_tags=extra_tags,
-            repaired=repaired
+            repaired=repaired,
+            is_valid_literal_parity=is_valid_literal_parity,
+            missing_literals=missing_literals,
+            extra_literals=extra_literals,
         )
 
 

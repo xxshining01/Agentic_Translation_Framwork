@@ -39,35 +39,20 @@ SRC_DIR = os.path.join(WORKSPACE_ROOT, "src")
 if SRC_DIR not in sys.path:
     sys.path.insert(0, SRC_DIR)
 
+from atf.core.manifest_loader import get_manifest_path
 from atf.core.speaker_tag_parser import detect_speaker_tag_style, load_actor_id_map, parse_speaker_tag
 
-MANIFEST_PATH = os.path.join(WORKSPACE_ROOT, "data", "project_manifest.json")
+MANIFEST_PATH = get_manifest_path(WORKSPACE_ROOT)
 BRIDGE_URL = "http://127.0.0.1:8765"
 
 
-def load_manifest() -> Dict[str, Any]:
-    if os.path.exists(MANIFEST_PATH):
-        with open(MANIFEST_PATH, "r", encoding="utf-8") as f:
-            return json.load(f)
-    return {}
+from atf.core.manifest_loader import load_manifest
 
 
-def load_json_safe(path: str) -> Any:
-    if path and os.path.exists(path):
-        try:
-            with open(path, "r", encoding="utf-8-sig") as f:
-                return json.load(f)
-        except Exception:
-            pass
-    return None
+from atf.core.jsonio import atomic_write_json, load_json_safe
 
 
-def atomic_write_json(path: str, payload: Any):
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(payload, f, ensure_ascii=False, indent=2)
-    os.replace(tmp, path)
+
 
 
 def fold_repeated_chars(text: str) -> str:
@@ -80,45 +65,10 @@ def fold_all_double_chars(text: str) -> str:
     return re.sub(r"(.)\1+", r"\1", text.lower())
 
 
-def wait_for_bridge_ready(bridge_url: str = BRIDGE_URL):
-    print(f"[*] Checking ChatGPT Web Bridge readiness at {bridge_url}...")
-    while True:
-        try:
-            req = urllib.request.Request(f"{bridge_url}/bridge/status", method="GET")
-            with urllib.request.urlopen(req, timeout=5) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-                if data.get("userscript_connected"):
-                    print("[✔] ChatGPT Web Bridge connected and ready!\n")
-                    return
-                print("⏳ Waiting for Tampermonkey Userscript on ChatGPT tab...")
-        except Exception:
-            print("⏳ Waiting for ChatGPT Web Bridge Server (run: python atf.py bridge)...")
-        time.sleep(3)
+from atf.core.bridge_client import call_chatgpt_api, wait_for_bridge_ready
 
 
-def call_chatgpt_api(prompt: str, system_prompt: str, bridge_url: str = BRIDGE_URL) -> str:
-    """เรียก ChatGPT Web Bridge โดยไม่กำหนด timeout (timeout=None ตาม [RULE_SYSTEM_PRINCIPLES])"""
-    url = f"{bridge_url}/v1/chat/completions"
-    payload = {
-        "model": "gpt-4o",
-        "messages": [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": prompt},
-        ],
-        "temperature": 0.1,
-    }
-    headers = {"Content-Type": "application/json", "Authorization": "Bearer bridge"}
-    while True:
-        try:
-            req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
-            with urllib.request.urlopen(req, timeout=None) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-                content = data["choices"][0]["message"]["content"]
-                if content and content.strip():
-                    return content.strip()
-        except Exception as ex:
-            print(f"⚠️ [Bridge Communication Warning]: {ex}. Retrying in 5 seconds...")
-            time.sleep(5)
+
 
 
 def extract_json_array(text: str) -> List[Dict[str, Any]]:
@@ -153,7 +103,7 @@ def harvest_engine_portrait_and_scene_candidates(
         portrait_to_speakers: Dict[Tuple[str, int], Counter] = defaultdict(Counter)
         portrait_samples: Dict[Tuple[str, int, str], List[str]] = defaultdict(list)
 
-        json_files = sorted(glob.glob(os.path.join(data_dir, "Map[0-9]*.json")))
+        json_files = sorted(glob.glob(os.path.join(glob.escape(data_dir), "Map[0-9]*.json")))
         ce_file = os.path.join(data_dir, "CommonEvents.json")
         if os.path.exists(ce_file):
             json_files.append(ce_file)
@@ -297,6 +247,40 @@ def _is_plural_mismatch(a: str, b: str) -> bool:
     return False
 
 
+_KANA_RE = re.compile(r"^[\u3040-\u30ffー]+$")
+_KANJI_RE = re.compile(r"[\u4e00-\u9fff]")
+_CJK_NAME_RE = re.compile(r"[\u3040-\u30ff\u4e00-\u9fff]")
+
+
+def _to_katakana(s: str) -> str:
+    return "".join(chr(ord(c) + 0x60) if "\u3041" <= c <= "\u3096" else c for c in s)
+
+
+def _kanji_reading(name: str) -> str:
+    """อ่านชื่อคันจิเป็นคาตาคานะ (田中 -> タナカ) ด้วย sudachipy ถ้ามี — ไม่มีคืน '' """
+    if not _KANJI_RE.search(name):
+        return ""
+    try:
+        from atf.tools.extract_sfx_and_dic import _sudachi
+        tok = _sudachi()
+        return "".join(m.reading_form() for m in tok.tokenize(name)) if tok else ""
+    except Exception:
+        return ""
+
+
+def japanese_name_link(canonical: str, other: str) -> str:
+    """เหตุผลที่ชื่อญี่ปุ่น 2 แบบน่าจะเป็นคนเดียวกัน ('' = ไม่เกี่ยว) ให้ LLM ยืนยันอีกชั้น
+    - epithet_suffix: ฉายา + ชื่อ (みんなの人妻ミユキ -> ミユキ)
+    - kana_reading: เขียนคานะแทนคันจิ (タナカ -> 田中)"""
+    if not (_CJK_NAME_RE.search(canonical) and _CJK_NAME_RE.search(other)) or canonical == other:
+        return ""
+    if len(canonical) >= 2 and len(other) > len(canonical) and other.endswith(canonical):
+        return "epithet_suffix"
+    if _KANA_RE.match(other) and _kanji_reading(canonical) == _to_katakana(other):
+        return "kana_reading"
+    return ""
+
+
 def harvest_alias_candidates(
     csv_path: str,
     canonical_characters: List[str],
@@ -314,7 +298,44 @@ def harvest_alias_candidates(
     - Corpus Case-Ratio Filter (คัดคำสามัญที่ส่วนใหญ่ปรากฏเป็นตัวพิมพ์เล็กออกอัตโนมัติ)
     - CamelCase Identifier Guard (คัดชื่อตัวแปร/Event ID ภายในออก)
     """
-    if not csv_path or not os.path.exists(csv_path) or not canonical_characters:
+    if not canonical_characters:
+        return []
+
+    corpus_items: List[Tuple[str, str, str]] = []
+    allowed_styles: Set[str] = set()
+    # [Single Source] หากมี scene_packets.json ให้ใช้เป็นแหล่งหลักสำหรับเกม Ren'Py (หรือเมื่อยังไม่มี CSV)
+    # เพื่อไม่ให้สแกน CSV เก่าหรือพลาด Speaker ที่แยกคอลัมน์ไว้ใน Scene Packets
+    use_scenes_first = bool(scenes_path and os.path.exists(scenes_path) and (not csv_path or not os.path.exists(csv_path) or load_manifest().get("engine") == "renpy"))
+    if use_scenes_first:
+        scenes_doc = load_json_safe(scenes_path)
+        packets = scenes_doc.get("packets", []) if isinstance(scenes_doc, dict) else (scenes_doc if isinstance(scenes_doc, list) else [])
+        print(f"[*] [Single Source] กำลังสแกนหาชื่อเล่น/คำสะกดผิดจาก Scene Packets: {os.path.basename(scenes_path)}")
+        for pkt in packets:
+            if not isinstance(pkt, dict) or pkt.get("packet_type") == "SYSTEM_DATABASE":
+                continue
+            for d in pkt.get("dialogues", []):
+                if not isinstance(d, dict):
+                    continue
+                spk = (d.get("speaker") or "").strip()
+                txt = (d.get("clean_text") or d.get("raw_text") or "").strip()
+                if not txt:
+                    continue
+                one_line = (f"[{spk}]: {txt}" if spk else txt).replace("\n", " ")
+                corpus_items.append((spk, txt, one_line))
+    elif csv_path and os.path.exists(csv_path):
+        with open(csv_path, "r", encoding="utf-8-sig", errors="replace") as f:
+            rows = list(csv.reader(f))
+        if len(rows) > 1:
+            allowed_styles = detect_speaker_tag_style(r[0].strip() for r in rows[1:] if r and r[0].strip())
+            for row in rows[1:]:
+                if not row or not row[0].strip():
+                    continue
+                raw = row[0].strip()
+                one_line = raw.replace("\n", " ")
+                has_tag, _, spk_name, body = parse_speaker_tag(raw, actor_id_map=actor_id_map, allowed_styles=allowed_styles)
+                corpus_items.append((spk_name if (has_tag and spk_name) else "", body if has_tag else raw, one_line))
+
+    if not corpus_items:
         return []
 
     canon_clean = [c.strip() for c in canonical_characters if c and len(c.strip()) >= 2]
@@ -326,14 +347,6 @@ def harvest_alias_candidates(
     tag_counts: Counter = Counter()
     token_samples: Dict[str, List[str]] = defaultdict(list)
 
-    with open(csv_path, "r", encoding="utf-8-sig", errors="replace") as f:
-        rows = list(csv.reader(f))
-
-    if len(rows) <= 1:
-        return []
-
-    allowed_styles = detect_speaker_tag_style(r[0].strip() for r in rows[1:] if r and r[0].strip())
-
     # Pattern สำหรับดึง proper-noun-like tokens ทั้งฝั่ง Latin และ CJK (ไม่รวม possessive 's)
     latin_tok_re = re.compile(r"\b([A-Z][a-zA-Z-]{2,})\b")
     lower_word_re = re.compile(r"\b([a-z]{3,})\b")
@@ -341,22 +354,16 @@ def harvest_alias_candidates(
     # โครงสร้างประโยคเรียกขาน (Vocative) เชิงเครื่องหมายวรรคตอนสากล (ไม่ฮาร์ดโค้ดคำศัพท์)
     vocative_punct_re = re.compile(r"(?:,\s*([A-Z][a-zA-Z-]{2,})\b|\b([A-Z][a-zA-Z-]{2,})[!?])")
 
-    for row in rows[1:]:
-        if not row or not row[0].strip():
-            continue
-        raw = row[0].strip()
-        one_line = raw.replace("\n", " ")
-
+    for spk_name, body_text, one_line in corpus_items:
         # 1. สแกนภายใน Speaker Tag ด้วย (เผื่อมีชื่อพิมพ์ผิดในกล่องชื่อ)
-        has_tag, prefix, spk_name, body = parse_speaker_tag(raw, actor_id_map=actor_id_map, allowed_styles=allowed_styles)
-        if has_tag and spk_name:
+        if spk_name:
             tag_counts[spk_name] += 1
             token_counts[spk_name] += 1
             if len(token_samples[spk_name]) < max_samples_per_token:
                 token_samples[spk_name].append(one_line[:160])
 
-        # 2. สแกนในเนื้อหาบทสนทนา (ลบ Control Codes ก่อน)
-        clean_body = re.sub(r"\\[A-Za-z]+(?:\[\d+\])?|<[^>]+>", " ", body if has_tag else raw)
+        # 2. สแกนในเนื้อหาบทสนทนา (ลบ Control Codes และ Ren'Py Tags ก่อน)
+        clean_body = re.sub(r"\\[A-Za-z]+(?:\[\d+\])?|<[^>]+>|\{[^}]+\}", " ", body_text)
 
         for lw in lower_word_re.findall(clean_body):
             lowercase_counts[lw] += 1
@@ -449,6 +456,10 @@ def harvest_alias_candidates(
             if _is_plural_mismatch(c1, c2):
                 continue
             s2 = _alnum_skel(c2)
+            jp = japanese_name_link(c1, c2)
+            if jp:
+                _record_candidate(c1, c2, "glossary_" + jp, 0.9)
+                continue
             if " " not in c1 and " " not in c2:
                 if len(c1) >= 3 and len(c2) > len(c1) and c2.lower().startswith(c1.lower()):
                     if token_counts[c2] >= token_counts[c1]:
@@ -479,6 +490,10 @@ def harvest_alias_candidates(
         for tok, cnt in token_counts.items():
             t_low = tok.lower()
             if t_low == c_low or t_low in canon_lower_map:
+                continue
+            jp = japanese_name_link(c, tok)
+            if jp and (tag_counts[tok] >= 1 or jp == "kana_reading"):
+                _record_candidate(c, tok, jp, 0.9)
                 continue
             if _is_indexed_entity(tok) or _is_plural_mismatch(c, tok):
                 continue
@@ -683,7 +698,7 @@ def sync_aliases_to_glossary_and_profiles(
     # 2. Sync to profiles/*.json
     if profiles_dir and os.path.exists(profiles_dir):
         p_updated = 0
-        for pfile in glob.glob(os.path.join(profiles_dir, "*.json")):
+        for pfile in glob.glob(os.path.join(glob.escape(profiles_dir), "*.json")):
             pdata = load_json_safe(pfile)
             if not isinstance(pdata, dict):
                 continue
@@ -837,7 +852,7 @@ def run_alias_discovery(offline: bool = False, sync_only: bool = False, include_
     else:
         profile_names = set()
         if os.path.exists(profiles_dir):
-            for pf in glob.glob(os.path.join(profiles_dir, "*.json")):
+            for pf in glob.glob(os.path.join(glob.escape(profiles_dir), "*.json")):
                 pd = load_json_safe(pf)
                 if isinstance(pd, dict) and pd.get("name"):
                     profile_names.add(pd["name"])
@@ -858,6 +873,21 @@ def run_alias_discovery(offline: bool = False, sync_only: bool = False, include_
 
     if not candidates:
         print("ℹ️ No candidate alias/typo pairs detected.")
+        manual_flat = flatten_manual_aliases(manual_aliases)
+        existing_confirmed = existing_doc.get("confirmed_aliases", []) if isinstance(existing_doc.get("confirmed_aliases"), list) else []
+        empty_payload = {
+            "_metadata": {
+                "version": "2.1",
+                "mode": "no_candidates",
+                "manual_aliases_format": '{"CanonicalName": ["AliasTag1", "AliasTag2"]}',
+                "total_manual_aliases": len(manual_flat),
+                "total_confirmed": len(existing_confirmed),
+            },
+            "manual_aliases": manual_aliases,
+            "confirmed_aliases": existing_confirmed,
+        }
+        atomic_write_json(alias_mapping_path, empty_payload)
+        print(f"💾 Saved Alias Mapping       : {alias_mapping_path}")
         return
 
     if offline:

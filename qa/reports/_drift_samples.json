@@ -1,0 +1,410 @@
+[
+  {
+    "note": "renpy_tl:atf_carried_english_nucleo.rpy:1234",
+    "filename": "atf_carried_english_nucleo.rpy",
+    "row": "1234",
+    "old": {
+      "speaker": "Nico",
+      "listener": "Group",
+      "third": "Iván"
+    },
+    "new": {
+      "speaker": "Nico",
+      "listener": "Group",
+      "third": "Protagonist"
+    },
+    "changed": [
+      "Third_Person"
+    ],
+    "original": "Oigan, ¿y este de dónde la conoce?",
+    "initial": "นี่ แล้วหมอนี่ไปรู้จักเธอตั้งแต่เมื่อไหร่กัน?"
+  },
+  {
+    "note": "renpy_tl:atf_carried_english_nucleo.rpy:1238",
+    "filename": "atf_carried_english_nucleo.rpy",
+    "row": "1238",
+    "old": {
+      "speaker": "Nico",
+      "listener": "Daisy",
+      "third": "Iván"
+    },
+    "new": {
+      "speaker": "Nico",
+      "listener": "Daisy",
+      "third": "Protagonist"
+    },
+    "changed": [
+      "Third_Person"
+    ],
+    "original": "Daisy, ¿tu novio siempre aconseja así de mal?",
+    "initial": "เดซี่ แฟนหนุ่มของเธอให้คำแนะนำแย่แบบนี้เป็นประจำเลยเหรอ?"
+  },
+  {
+    "note": "renpy_tl:atf_carried_english_nucleo.rpy:1522",
+    "filename": "atf_carried_english_nucleo.rpy",
+    "row": "1522",
+    "old": {
+      "speaker": "System",
+      "listener": "Player",
+      "third": "Daisy"
+    },
+    "new": {
+      "speaker": "System",
+      "listener": "Player",
+      "third": "Marco"
+    },
+    "changed": [
+      "Third_Person"
+    ],
+    "original": "«Si gana ella, pago yo.» Si acaba la noche ganando, +50 a la caja. Si no, él se le acerca un poco más.",
+    "initial": "«ถ้าเธอชนะ ฉันจะจ่ายเอง» หากเธอจบค่ำคืนนี้ด้วยชัยชนะ เงินกองกลาง +50 แต่ถ้าไม่ เขาจะขยับเข้าใกล้เธอมากขึ้นอีกนิด"
+  },
+  {
+    "note": "renpy_tl:atf_carried_english_nucleo.rpy:1594",
+    "filename": "atf_carried_english_nucleo.rpy",
+    "row": "1594",
+    "old": {
+      "speaker": "System",
+      "listener": "Player",
+      "third": "Marco"
+    },
+    "new": {
+      "speaker": "System",
+      "listener": "Player",
+      "third": "Marco,Daisy"
+    },
+    "changed": [
+      "Third_Person"
+    ],
+    "original": "Toda la temporada: Marco tarda una ronda más en empezar a susurrarle.",
+    "initial": "ตลอดทั้งซีซัน: มาร์โกจะเริ่มกระซิบช้าลงไปอีกหนึ่งรอบ"
+  },
+  {
+    "note": "renpy_tl:atf_carried_english_nucleo.rpy:1226",
+    "filename": "atf_carried_english_nucleo.rpy",
+    "row": "1226",
+    "old": {
+      "speaker": "Nico",
+      "listener": "Iván",
+      "third": "None"
+    },
+    "new": {
+      "speaker": "Nico",
+      "listener": "Protagonist",
+      "third": "None"
+    },
+    "changed": [
+      "Listener"
+    ],
+    "original": "Perdón, carnal. Fue sin querer.",
+    "initial": "โทษที เพื่อน ฉันไม่ได้ตั้งใจ"
+  },
+  {
+    "note": "renpy_tl:atf_carried_english_nucleo.rpy:1242",
+    "filename": "atf_carried_english_nucleo.rpy",
+    "row": "1242",
+    "old": {
+      "speaker": "Nico",
+      "listener": "Iván",
+      "third": "Daisy"
+    },
+    "new": {
+      "speaker": "Nico",
+      "listener": "Protagonist",
+      "third": "Daisy"
+    },
+    "changed": [
+      "Listener"
+    ],
+    "original": "Ya ni lo pelas, ¿verdad? Se nota.",
+    "initial": "เธอไม่สนใจนายแล้วสินะ? เห็นได้ชัดเลย"
+  },
+  {
+    "note": "renpy_tl:atf_carried_english_nucleo.rpy:1250",
+    "filename": "atf_carried_english_nucleo.rpy",
+    "row": "1250",
+    "old": {
+      "speaker": "Nico",
+      "listener": "Iván",
+      "third": "None"
+    },
+    "new": {
+      "speaker": "Nico",
+      "listener": "Protagonist",
+      "third": "None"
+    },
+    "changed": [
+      "Listener"
+    ],
+    "original": "No es tu culpa, {tu}. La estadística también se equivoca. Poco, pero se equivoca.",
+    "initial": "ไม่ใช่ความผิดนายหรอก อีวาน สถิติก็ผิดพลาดได้เหมือนกัน ถึงจะไม่บ่อย แต่ก็พลาดได้"
+  },
+  {
+    "note": "renpy_tl:atf_carried_english_nucleo.rpy:1254",
+    "filename": "atf_carried_english_nucleo.rpy",
+    "row": "1254",
+    "old": {
+      "speaker": "Nico",
+      "listener": "Iván",
+      "third": "Daisy"
+    },
+    "new": {
+      "speaker": "Nico",
+      "listener": "Protagonist",
+      "third": "Daisy"
+    },
+    "changed": [
+      "Listener"
+    ],
+    "original": "Ella sabe más que tú, {tu}. Lo digo con cariño.",
+    "initial": "เธอรู้มากกว่านายอีกนะ อีวาน ฉันพูดด้วยความเอ็นดูจริง ๆ"
+  },
+  {
+    "note": "renpy_tl:atf_carried_english_nucleo.rpy:1222",
+    "filename": "atf_carried_english_nucleo.rpy",
+    "row": "1222",
+    "old": {
+      "speaker": "Nico",
+      "listener": "Daisy",
+      "third": "Iván"
+    },
+    "new": {
+      "speaker": "Nico",
+      "listener": "Protagonist",
+      "third": "None"
+    },
+    "changed": [
+      "Listener",
+      "Third_Person"
+    ],
+    "original": "¡Uy! Mal consejo, {tu}. Sin ofender.",
+    "initial": "อุ๊ย! คำแนะนำแย่ไปหน่อยนะ เธอ อย่าถือสากันล่ะ"
+  },
+  {
+    "note": "renpy_tl:atf_carried_english_nucleo.rpy:1230",
+    "filename": "atf_carried_english_nucleo.rpy",
+    "row": "1230",
+    "old": {
+      "speaker": "Nico",
+      "listener": "Daisy",
+      "third": "Iván"
+    },
+    "new": {
+      "speaker": "Nico",
+      "listener": "Group",
+      "third": "Protagonist"
+    },
+    "changed": [
+      "Listener",
+      "Third_Person"
+    ],
+    "original": "¡Menos mal que no le hizo caso a este!",
+    "initial": "โชคดีนะที่เธอไม่เชื่อหมอนั่น!"
+  },
+  {
+    "note": "renpy_tl:atf_carried_english_nucleo.rpy:1246",
+    "filename": "atf_carried_english_nucleo.rpy",
+    "row": "1246",
+    "old": {
+      "speaker": "Nico",
+      "listener": "Iván",
+      "third": "Daisy"
+    },
+    "new": {
+      "speaker": "Nico",
+      "listener": "Protagonist",
+      "third": "None"
+    },
+    "changed": [
+      "Listener",
+      "Third_Person"
+    ],
+    "original": "Ay, perdón. Yo sí le hubiera hecho caso, {tu}.",
+    "initial": "อุ๊ย ขอโทษที ถ้าเป็นฉัน ฉันคงเชื่อนายนะ อีวาน"
+  },
+  {
+    "note": "renpy_tl:atf_carried_english_nucleo.rpy:1382",
+    "filename": "atf_carried_english_nucleo.rpy",
+    "row": "1382",
+    "old": {
+      "speaker": "Nico",
+      "listener": "Iván",
+      "third": "Daisy"
+    },
+    "new": {
+      "speaker": "Nico",
+      "listener": "Marco",
+      "third": "Protagonist"
+    },
+    "changed": [
+      "Listener",
+      "Third_Person"
+    ],
+    "original": "¡Menos mal que no te hizo caso a ti, güey!",
+    "initial": "โชคดีนะที่เธอไม่เชื่อนาย ไอ้เกลอ!"
+  },
+  {
+    "note": "renpy_tl:atf_carried_english_nucleo.rpy:54",
+    "filename": "atf_carried_english_nucleo.rpy",
+    "row": "54",
+    "old": {
+      "speaker": "Pau",
+      "listener": "Marco",
+      "third": "None"
+    },
+    "new": {
+      "speaker": "Protagonist",
+      "listener": "Self",
+      "third": "None"
+    },
+    "changed": [
+      "Speaker",
+      "Listener"
+    ],
+    "original": "¿Lo hice bien? Dime que lo hice bien.",
+    "initial": "ฉันทำได้ดีไหม บอกหน่อยสิว่าฉันทำได้ดีแล้ว"
+  },
+  {
+    "note": "renpy_tl:atf_carried_english_nucleo.rpy:106",
+    "filename": "atf_carried_english_nucleo.rpy",
+    "row": "106",
+    "old": {
+      "speaker": "Pau",
+      "listener": "Marco",
+      "third": "None"
+    },
+    "new": {
+      "speaker": "Protagonist",
+      "listener": "Nico",
+      "third": "None"
+    },
+    "changed": [
+      "Speaker",
+      "Listener"
+    ],
+    "original": "Quita eso. O no. Da igual.",
+    "initial": "เอานั่นออกไปสิ หรือไม่ต้องก็ได้ ช่างเถอะจ้ะ"
+  },
+  {
+    "note": "renpy_tl:atf_carried_english_nucleo.rpy:110",
+    "filename": "atf_carried_english_nucleo.rpy",
+    "row": "110",
+    "old": {
+      "speaker": "Pau",
+      "listener": "Marco",
+      "third": "None"
+    },
+    "new": {
+      "speaker": "Protagonist",
+      "listener": "Nico",
+      "third": "None"
+    },
+    "changed": [
+      "Speaker",
+      "Listener"
+    ],
+    "original": "Que se vea bien, ¿eh? Luego lo vemos juntos.",
+    "initial": "ถ่ายให้เห็นชัด ๆ นะ แล้วเดี๋ยวเรามาดูด้วยกันจ้ะ"
+  },
+  {
+    "note": "renpy_tl:atf_carried_english_nucleo.rpy:338",
+    "filename": "atf_carried_english_nucleo.rpy",
+    "row": "338",
+    "old": {
+      "speaker": "Pau",
+      "listener": "Group",
+      "third": "None"
+    },
+    "new": {
+      "speaker": "Protagonist",
+      "listener": "Marco",
+      "third": "None"
+    },
+    "changed": [
+      "Speaker",
+      "Listener"
+    ],
+    "original": "Firmado. A jugar.",
+    "initial": "เซ็นแล้ว มาเริ่มเล่นกันเถอะ"
+  },
+  {
+    "note": "renpy_tl:atf_carried_english_nucleo.rpy:6",
+    "filename": "atf_carried_english_nucleo.rpy",
+    "row": "6",
+    "old": {
+      "speaker": "Pau",
+      "listener": "Self",
+      "third": "Nico"
+    },
+    "new": {
+      "speaker": "Protagonist",
+      "listener": "Self",
+      "third": "Nico"
+    },
+    "changed": [
+      "Speaker"
+    ],
+    "original": "Nico se ha vuelto a pasar. Qué lindo.",
+    "initial": "นิโกนี่กลับมาเล่นใหญ่จนได้ น่าเอ็นดูจริง ๆ"
+  },
+  {
+    "note": "renpy_tl:atf_carried_english_nucleo.rpy:18",
+    "filename": "atf_carried_english_nucleo.rpy",
+    "row": "18",
+    "old": {
+      "speaker": "Pau",
+      "listener": "Group",
+      "third": "None"
+    },
+    "new": {
+      "speaker": "Protagonist",
+      "listener": "Group",
+      "third": "None"
+    },
+    "changed": [
+      "Speaker"
+    ],
+    "original": "Alguien que le quite las cartas, porfa.",
+    "initial": "ใครก็ได้ช่วยยึดไพ่จากหมอนั่นที ขอร้องล่ะ"
+  },
+  {
+    "note": "renpy_tl:atf_carried_english_nucleo.rpy:22",
+    "filename": "atf_carried_english_nucleo.rpy",
+    "row": "22",
+    "old": {
+      "speaker": "Pau",
+      "listener": "Self",
+      "third": "None"
+    },
+    "new": {
+      "speaker": "Protagonist",
+      "listener": "Self",
+      "third": "None"
+    },
+    "changed": [
+      "Speaker"
+    ],
+    "original": "Otra vez. Es que otra vez.",
+    "initial": "อีกแล้ว จริง ๆ นะ คราวนี้ก็อีกแล้ว"
+  },
+  {
+    "note": "renpy_tl:atf_carried_english_nucleo.rpy:30",
+    "filename": "atf_carried_english_nucleo.rpy",
+    "row": "30",
+    "old": {
+      "speaker": "Pau",
+      "listener": "Nico",
+      "third": "None"
+    },
+    "new": {
+      "speaker": "Protagonist",
+      "listener": "Nico",
+      "third": "None"
+    },
+    "changed": [
+      "Speaker"
+    ],
+    "original": "Que eso se está grabando, campeón.",
+    "initial": "นี่มันกำลังถ่ายอยู่นะ นายคนเก่ง"
+  }
+]

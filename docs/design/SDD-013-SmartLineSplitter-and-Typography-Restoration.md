@@ -1,5 +1,7 @@
 # Software Design Document (SDD)
 
+> **สถานะการใช้งานจริง (ตรวจ 2026-12-16):** `core/smart_line_splitter.py` (`SmartLineSplitter.split_thai_to_match_original`); `repair_line_breaks.py` / `sync_checkpoint_to_csv.py` ไม่มีแล้ว — ดู [Doc–Code Drift Register](../ARCHITECTURE_INDEX.md)
+
 **หมายเลขเอกสาร:** SDD-013  
 **ชื่อระบบ:** SmartLineSplitter and Typography Restoration Specification  
 **สถานะ:** Approved Design  

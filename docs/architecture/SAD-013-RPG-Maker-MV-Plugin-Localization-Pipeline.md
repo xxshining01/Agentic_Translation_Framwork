@@ -1,5 +1,7 @@
 # Software Architecture Document (SAD)
 
+> **สถานะการใช้งานจริง (ตรวจ 2026-12-16):** `tools/extract_plugin_texts.py`, `tools/inject_plugin_texts.py` (`atf.py plugins --extract/--inject`); การตรวจไวยากรณ์อยู่ใน `inject_plugin_texts.py` ไม่ใช่ `verify_plugin_syntax.py` — ดู [Doc–Code Drift Register](../ARCHITECTURE_INDEX.md)
+
 **หมายเลขเอกสาร:** SAD-013  
 **ชื่อระบบ:** RPG Maker MV Plugin Localization Pipeline Architecture  
 **สถานะ:** Approved Architecture  

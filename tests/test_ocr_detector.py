@@ -47,7 +47,7 @@ def verify_system():
 
     print("\n🎉 ALL ARCHITECTURAL INVARIANTS FOR ADR-029 VERIFIED SUCCESSFULLY!")
 
-def test_image(image_path: str, engine: str = "auto"):
+def check_image(image_path: str, engine: str = "auto"):
     print("=" * 60)
     print("🔬 TESTING IMAGE OCR WITH ATF DEEP LEARNING DETECTOR")
     print(f"Target Image: {image_path}")
@@ -143,6 +143,6 @@ if __name__ == "__main__":
             i += 1
 
     if target:
-        test_image(target, engine=eng)
+        check_image(target, engine=eng)
     else:
         verify_system()

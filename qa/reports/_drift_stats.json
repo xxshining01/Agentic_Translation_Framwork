@@ -1,0 +1,29 @@
+{
+  "notes": 9947,
+  "per_field": {
+    "Speaker": 2135,
+    "Listener": 3216,
+    "Third_Person": 2801,
+    "Role": 612,
+    "Original": 25,
+    "Displayable": 0
+  },
+  "any_changed": 5318,
+  "combos": {
+    "Speaker": 502,
+    "Speaker|Listener|Third_Person": 457,
+    "Speaker|Third_Person": 377,
+    "Speaker|Listener": 558,
+    "Speaker|Listener|Role": 121,
+    "Speaker|Listener|Third_Person|Role": 119,
+    "Speaker|Third_Person|Role": 1,
+    "Listener|Third_Person": 600,
+    "Listener": 1050,
+    "Third_Person": 1137,
+    "Listener|Role": 208,
+    "Listener|Third_Person|Role": 103,
+    "Role": 53,
+    "Third_Person|Role": 7,
+    "Original": 25
+  }
+}

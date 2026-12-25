@@ -29,11 +29,13 @@ from typing import Dict, List, Tuple, Optional, Any
 
 # Ensure project root is in sys.path
 WORKSPACE_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../.."))
-if WORKSPACE_ROOT not in sys.path:
-    sys.path.insert(0, WORKSPACE_ROOT)
+_SRC = os.path.join(WORKSPACE_ROOT, "src")
+if _SRC not in sys.path:
+    sys.path.insert(0, _SRC)
 
-from src.atf.core.game_displayable_engine import GameDisplayableEngine
-from src.atf.tools.resolve_conversational_triad import build_dynamic_entity_map, resolve_triads
+from atf.core.csv_formula_guard import protect_csv_cell
+from atf.core.game_displayable_engine import GameDisplayableEngine
+from atf.tools.resolve_conversational_triad import build_dynamic_entity_map, resolve_triads
 
 
 def parse_speaker_tag(text: str) -> Tuple[Optional[str], str]:
@@ -194,12 +196,40 @@ def classify_untagged_utterance(
     return active_protagonist, "Self", "Dialogue/Story"
 
 
+def carry_over_translations(old: List[List[str]], new_rows: List[List[str]]) -> Tuple[int, int]:
+    """เติม Initial จากตารางเดิมให้แถว Displayable=Yes ที่ยังว่าง (จับคู่ Filename+Row+Original)
+    ถ้า Triad ใหม่เปลี่ยนผู้พูด/ผู้ฟังของแถวนั้น ไม่คงคำแปลเดิม (ต้องแปลใหม่ให้ตรงคู่สนทนา) คืน (เติม, ทิ้งเพราะ Triad เปลี่ยน)"""
+    if not old:
+        return 0, 0
+    h = [c.strip().lower() for c in old[0]]
+    if not {"original", "initial", "filename", "row"} <= set(h):
+        return 0, 0
+    o, i, fn, rw = (h.index(k) for k in ("original", "initial", "filename", "row"))
+    sp, ls = (h.index(k) if k in h else None for k in ("speaker", "listener"))
+    done = {(r[fn], r[rw], r[o]): r for r in old[1:]
+            if len(r) > max(o, i, fn, rw) and r[i].strip()}  # คำแปลที่เหมือนต้นฉบับ (เช่น HP, Lv) ก็นับว่าแปลแล้ว
+    carried = dropped = 0
+    for r in new_rows[1:]:  # คอลัมน์ใหม่: Original, Initial, Displayable, Role, Speaker(4), Listener(5), ..., Filename(7), Row(8)
+        if r[2] != "Yes" or r[1].strip():
+            continue
+        prev = done.get((r[7], r[8], r[0]))
+        if not prev:
+            continue
+        if sp is not None and ls is not None and (prev[sp], prev[ls]) != (r[4], r[5]):
+            dropped += 1
+            continue
+        r[1] = prev[i]
+        carried += 1
+    return carried, dropped
+
+
 def process_enrichment(
     input_csv_path: str,
     output_csv_path: str,
     game_data_dir: str,
     scene_packets_path: str,
-    tlas_dir: Optional[str] = None
+    tlas_dir: Optional[str] = None,
+    keep_existing: bool = True,
 ):
     if not tlas_dir:
         manifest = load_manifest(WORKSPACE_ROOT)
@@ -216,6 +246,14 @@ def process_enrichment(
 
     # 1. Initialize GameDisplayableEngine
     engine = GameDisplayableEngine(game_data_dir=game_data_dir)
+    # 1b. ADR-038: Displayable/Role ตามตำแหน่งจริงใน www/data (ใช้ได้เมื่อ CSV ถูกถอดด้วย `atf.py rpgm extract`;
+    #     แถวที่ Original ไม่ตรง เช่น CSV จาก Translator++ จะ fallback ไปเทียบตัวข้อความแบบเดิม)
+    native_index = {}
+    if game_data_dir and os.path.isdir(game_data_dir):
+        from atf.rpgm.data_layer import DisplayRules, build_index
+        from atf.tools.rpgm_data import rules_path
+        native_index = build_index(game_data_dir, DisplayRules(rules_path(load_manifest(WORKSPACE_ROOT))))
+        print(f"[OK] Native RPGM position index: {len(native_index):,} rows")
 
     # 2. Load Scene Packets & Active Protagonist
     scene_packets = {}
@@ -310,7 +348,13 @@ def process_enrichment(
             active_listener = "Player"
 
         # Evaluate Displayable & Role from GameDisplayableEngine
-        disp_bool, role, _ = engine.evaluate_displayable(orig_text, filename)
+        native = native_index.get((filename, int(row_id))) if str(row_id).isdigit() else None
+        if native and native[0] == orig_text.replace("\r\n", "\n"):
+            from atf.rpgm.data_layer import atf_role
+            disp_bool, role = native[1] == "Yes", atf_role(native[2], native[1])
+            stats["native_position_match"] = stats.get("native_position_match", 0) + 1
+        else:
+            disp_bool, role, _ = engine.evaluate_displayable(orig_text, filename)
         displayable = "Yes" if disp_bool else "No"
 
         if displayable == "Yes":
@@ -425,8 +469,8 @@ def process_enrichment(
                 translated_text = norm_trans
 
         enriched_rows.append([
-            orig_text,
-            translated_text,
+            protect_csv_cell(orig_text),
+            protect_csv_cell(translated_text),
             displayable,
             role,
             speaker,
@@ -437,8 +481,45 @@ def process_enrichment(
             clean_note
         ])
 
+    # 7. Speaker Adjudication: Fix speaker drift by reconciling with triad resolution map
+    # This step resolves speaker drift (2,135+ rows) by prioritizing triad-resolved speakers
+    # over engine-default assignments when triad evidence is available and consistent.
+    triad_map_path = os.path.join(tlas_dir, "triad_resolution_map.json")
+    if not os.path.exists(triad_map_path):
+        triad_map_path = os.path.join(WORKSPACE_ROOT, "data", "tlas", "triad_resolution_map.json")
+    triad_map = {}
+    if os.path.exists(triad_map_path):
+        try:
+            with open(triad_map_path, "r", encoding="utf-8") as tf:
+                triad_map = json.load(tf)
+            print(f"[*] Loaded triad resolution map: {len(triad_map)} entries for speaker adjudication")
+        except Exception as e:
+            print(f"[!] Warning loading triad map for adjudication: {e}")
+
+    # Apply speaker adjudication: if triad map has a speaker for this row, use it
+    # unless the current speaker is already consistent with triad evidence
+    for row_idx, row in enumerate(enriched_rows[1:], start=2):
+        r_num_str = str(row_idx)
+        triad_entry = triad_map.get(r_num_str)
+        if triad_entry:
+            triad_speaker = (triad_entry.get("speaker") or "").strip()
+            current_speaker = str(row[4]).strip()  # Speaker column index 4
+            # If triad speaker is valid and different from current, and not a structural role
+            if triad_speaker and triad_speaker not in ("None", "Untagged", "Unknown", "") \
+               and current_speaker not in ("None", "System", "Narrator", "Developer") \
+               and triad_speaker != current_speaker:
+                # Adjudicate: use triad speaker if it's a named character
+                row[4] = protect_csv_cell(triad_speaker)
+                stats["speaker_drift_fixed"] = stats.get("speaker_drift_fixed", 0) + 1
+
     # 7. Write Enriched CSV
     os.makedirs(os.path.dirname(os.path.abspath(output_csv_path)), exist_ok=True)
+    # รันซ้ำ (เช่นหลัง prepare-triad ใหม่) ต้องไม่ลบงานแปล: เก็บตารางเดิมไว้ แล้วคงคำแปลหลังใส่ Triad (ขั้น 9) — ล้างได้ด้วย --fresh
+    old_rows: List[List[str]] = []
+    if keep_existing and os.path.exists(output_csv_path):
+        with open(output_csv_path, "r", encoding="utf-8-sig", newline="") as f:
+            old_rows = list(csv.reader(f))
+
     with open(output_csv_path, "w", encoding="utf-8-sig", newline="") as out_f:
         writer = csv.writer(out_f)
         writer.writerows(enriched_rows)
@@ -486,11 +567,21 @@ def process_enrichment(
         except Exception as triad_err:
             print(f"[!] Warning during universal triad post-processing: {triad_err}")
 
+    # 9. คงคำแปลเดิม (เทียบหลังใส่ Triad แล้ว: แถวที่ผู้พูด/ผู้ฟังเปลี่ยนจะว่างไว้ให้แปลใหม่)
+    if old_rows:
+        with open(output_csv_path, "r", encoding="utf-8-sig", newline="") as f:
+            final_rows = list(csv.reader(f))
+        carried, dropped = carry_over_translations(old_rows, final_rows)
+        with open(output_csv_path, "w", encoding="utf-8-sig", newline="") as f:
+            csv.writer(f).writerows(final_rows)
+        print(f"[OK] คงคำแปลเดิมไว้ {carried:,} แถว | ว่างไว้ให้แปลใหม่ {dropped:,} แถว (ผู้พูด/ผู้ฟังจาก Triad เปลี่ยน) — ใช้ --fresh ถ้าต้องการเริ่มตารางใหม่")
+
     print("\n" + "=" * 80)
     print("[SUCCESS] UNIVERSAL ENRICHED LOCALIZATION CSV COMPLETED SUCCESSFULLY!")
     print("=" * 80)
     print(f"  [OK] Total Processed Rows    : {stats['total_rows']:,}")
     print(f"  [OK] Displayable (Yes)       : {stats['displayable_yes']:,} rows")
+    print(f"  [OK] Native position match  : {stats.get('native_position_match', 0):,} rows (ADR-038)")
     print(f"  [OK] Non-Displayable (No)    : {stats['displayable_no']:,} rows (Code/Variables Untouched)")
     print(f"  [OK] Line Breaks Normalized  : {stats['line_breaks_normalized']:,} rows merged back to 1 line (<=45 chars)")
     print(f"  [OK] 3rd Persons Identified  : {stats['third_person_detected']:,} rows")
@@ -498,26 +589,16 @@ def process_enrichment(
     print("=" * 80)
 
 
-def load_manifest(workspace_root: str = WORKSPACE_ROOT) -> Dict[str, Any]:
-    manifest_path = os.path.join(workspace_root, "data", "project_manifest.json")
-    if os.path.exists(manifest_path):
-        try:
-            with open(manifest_path, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except Exception:
-            pass
-    return {}
+from atf.core.manifest_loader import load_manifest
 
 
 def main():
     manifest = load_manifest()
     
     # 1. ตรวจหาไฟล์ Input ตามลำดับความสำคัญใน Manifest
-    default_input = (
-        manifest.get("output_processed_csv") or 
-        manifest.get("raw_pre_csv") or 
-        manifest.get("output_translated_csv")
-    )
+    # โปรเจกต์ใหม่มี output_processed_csv ใน manifest แต่ยังไม่มีไฟล์จริง: ใช้ไฟล์แรกที่มีอยู่
+    candidates = [manifest.get(k) for k in ("output_processed_csv", "raw_pre_csv", "output_translated_csv")]
+    default_input = next((p for p in candidates if p and os.path.exists(p)), None)
     if not default_input or not os.path.exists(default_input):
         for candidate in [
             os.path.join(WORKSPACE_ROOT, "output", "processed_dialogues.csv"),
@@ -549,6 +630,7 @@ def main():
     parser.add_argument("--game-data", type=str, default=default_game_data, help="Path to RPG Maker www/data folder")
     parser.add_argument("--scene-packets", type=str, default=default_scene_packets, help="Path to scene packets JSON")
     parser.add_argument("--tlas-dir", type=str, default=tlas_dir, help="Path to tlas directory")
+    parser.add_argument("--fresh", action="store_true", help="สร้างตารางใหม่โดยไม่คงคำแปลเดิม")
     args = parser.parse_args()
 
     process_enrichment(
@@ -556,12 +638,14 @@ def main():
         output_csv_path=args.output,
         game_data_dir=args.game_data,
         scene_packets_path=args.scene_packets,
-        tlas_dir=args.tlas_dir
+        tlas_dir=args.tlas_dir,
+        keep_existing=not args.fresh,
     )
 
     # บันทึกตำแหน่ง output_enriched_csv ลง manifest อัตโนมัติ เพื่อให้คำสั่งอื่น (translate, verify) เรียกใช้ได้ทันที
     if os.path.exists(args.output):
-        manifest_path = os.path.join(WORKSPACE_ROOT, "data", "project_manifest.json")
+        from atf.core.manifest_loader import get_manifest_path
+        manifest_path = get_manifest_path(WORKSPACE_ROOT)
         if os.path.exists(manifest_path):
             try:
                 with open(manifest_path, "r", encoding="utf-8") as mf:

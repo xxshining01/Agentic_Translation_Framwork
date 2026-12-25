@@ -1,5 +1,7 @@
 # Software Design Document (SDD)
 
+> **สถานะการใช้งานจริง (ตรวจ 2026-12-16):** `tools/chatgpt_translator_runner.py`; คลาส `CheckpointConsolidator` / `PureQueueFilter` และ `sync_checkpoint_to_csv.py` ไม่มีในโค้ดปัจจุบัน — ดู [Doc–Code Drift Register](../ARCHITECTURE_INDEX.md)
+
 **หมายเลขเอกสาร:** SDD-014  
 **ชื่อระบบ:** Untranslated Queue Filter and Checkpoint Synchronization Specification  
 **สถานะ:** Approved Design  
@@ -215,3 +217,20 @@ def sync_and_align_lines(csv_path, checkpoint_path, dry_run=False):
 | **[SDD-013](SDD-013-SmartLineSplitter-and-Typography-Restoration.md)** | SDD | SmartLineSplitter Specification | อ้างอิงและเรียกใช้งานคลาส `SmartLineSplitter` เพื่อจัดบรรทัดระหว่างการ Sync |
 | **[SAD-011](../architecture/SAD-011-Typography-Alignment-and-Line-Break-Parity.md)** | SAD | Typography Alignment & Line-Break Parity Architecture | สอดรับกับมาตรฐาน Stage 5 Typography Parity Engine |
 | **[SDD-004](SDD-004-TLAS-Implementation-Details.md)** | SDD | TLAS Implementation Details | ยึดตามโครงสร้าง CSV Columns 7 คอลัมน์มาตรฐานของ ATF |
+
+---
+
+## 8. Universal Resume Identity and Persistence Addendum (ADR-037)
+
+The active translation runner must treat a row number as a location, not as a translation identity:
+
+- A reusable CSV cache entry is bound to the normalized full CSV path, cache schema version, source text, non-output row context, and manifest source/target languages. The mutable `Initial` and annotation columns are excluded from the row fingerprint.
+- A reusable chunk translation is bound to the chunk file path and a fingerprint of its source text, speaker, listener, third person, candidate listeners, file/scene identity, and manifest languages. Legacy entries without fingerprints remain preserved but are not restored.
+- A queued row is translated only when its queued `original` exactly matches the current CSV row at the supplied position. A stale or source-less positional queue item fails before writing. Any already-filled `Initial` value remains untouched.
+- Direct CSV cache restoration fills an empty `Initial` cell only. A nonempty target cell that differs from its source is preserved even when a matching source/context cache entry exists, because target text is deliberately excluded from cache fingerprints.
+- Every shared translation entry point forwards the available `Speaker`, `Listener`, and `Third_Person` values into the common batch and repair payloads. When a CSV contains triad columns, its current values take precedence over queue metadata; absent columns may use queue-provided context.
+- The Ren'Py producer also supplies `speaker_locked` provenance. Unknown say identifiers and unlocked table evidence remain candidates; the triad guardrail may enforce only explicitly locked speaker evidence. See ADR-037 and SAD-012 for the cross-stage contract.
+- Do not merge cache row indexes across CSV files or publish one game's cache under a fixed filename. CSV data is committed first; checkpoint state follows it.
+- A malformed checkpoint fails closed. CSV and checkpoint replacements write and `fsync` a unique temporary file, use `os.replace`, and retain one timestamped pre-change snapshot per file for the runner session.
+
+See [ADR-037](../adr/ADR-037-Universal-RenPy-Evidence-Flow-and-Triad-Safe-Resume.md) for the verified failure modes and runtime verification limits.

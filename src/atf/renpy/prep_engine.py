@@ -84,7 +84,9 @@ class RenpySafetyFilter:
     PURE_NUMERIC_OR_SYMBOL_RE = re.compile(r"^[\d\s\-_.,:;!?@#$%^&*()+=<>/\\|\[\]{}~`'\"*]+$")
     # ลบ Ren'Py tags ({color=#fff}, {/color}, {b}) และ interpolations ([var], %(var)s) เพื่อเช็กว่ามีข้อความมนุษย์เหลือหรือไม่
     RENPY_TAG_RE = re.compile(r"\{[^}]*\}|\[[^\]]*\]|%\([^)]+\)[a-zA-Z]")
-    NATURAL_LETTER_RE = re.compile(r"[a-zA-Z\u0E00-\u0E7F\u3040-\u309F\u30A0-\u30FF\u4E00-\u9FFF]")
+    NATURAL_LETTER_RE = re.compile(
+        r"[a-zA-Z\u00C0-\u024F\u0400-\u04FF\u0E00-\u0E7F\u3040-\u309F\u30A0-\u30FF\u4E00-\u9FFF\uAC00-\uD7AF]"
+    )
 
     NON_DISPLAYABLE_TOKENS: Set[str] = {
         "true", "false", "none", "null", "auto", "default", "left", "right", "center",
@@ -125,7 +127,10 @@ class RenpySafetyFilter:
             return False
 
         # กรองคำเทคนิคตัวพิมพ์เล็ก/snake_case ที่มักเป็นชื่อ style, action, variable
-        if stripped_tags.lower() in cls.NON_DISPLAYABLE_TOKENS and stripped_tags.islower():
+        # A direct screen/engine sink is already strong evidence that the value is visible.
+        # Keep the reserved-token filter only for Tier 2 Python-call candidates, where the
+        # string's display role is inferred rather than explicit.
+        if not allow_single_word and stripped_tags.lower() in cls.NON_DISPLAYABLE_TOKENS and stripped_tags.islower():
             return False
         if "_" in stripped_tags and " " not in stripped_tags:
             return False
@@ -212,6 +217,13 @@ class RenpySmartWrapper:
         """
         with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
             lines = f.readlines()
+        return cls.process_lines(lines, rel_path)
+
+    @classmethod
+    def process_lines(cls, lines: List[str], rel_path: str) -> Tuple[str, List[WrapChange], List[WrapChange]]:
+        """
+        วิเคราะห์รายการบรรทัดของไฟล์ .rpy คืนค่า (new_content, tier1_changes, tier2_candidates)
+        """
 
         new_lines: List[str] = []
         tier1_changes: List[WrapChange] = []
@@ -316,24 +328,173 @@ class LanguageSwitcherInjector:
     อย่างปลอดภัย (Idempotent: ไม่แทรกซ้ำหากมีอยู่แล้ว)
     """
     SCREEN_PREF_RE = re.compile(r"^screen\s+preferences\s*\([^)]*\)\s*:")
+    CUSTOM_SETTINGS_RE = re.compile(r"^screen\s+[A-Za-z0-9_]*(?:settings|options)[A-Za-z0-9_]*\s*\([^)]*\)\s*:")
 
     @classmethod
-    def find_preferences_file(cls, game_dir: str) -> Optional[str]:
+    def _find_screen_file(cls, game_dir: str, screen_re: re.Pattern) -> Optional[str]:
         screens_rpy = os.path.join(game_dir, "screens.rpy")
         if os.path.exists(screens_rpy):
             with open(screens_rpy, "r", encoding="utf-8", errors="ignore") as f:
-                if cls.SCREEN_PREF_RE.search(f.read()):
+                if screen_re.search(f.read()):
                     return screens_rpy
 
         for root, dirs, files in os.walk(game_dir):
             dirs[:] = [d for d in dirs if d.lower() not in RenpySmartWrapper.SKIP_DIRS]
-            for fn in files:
+            for fn in sorted(files):
                 if fn.lower().endswith(".rpy"):
                     fp = os.path.join(root, fn)
                     with open(fp, "r", encoding="utf-8", errors="ignore") as f:
                         for line in f:
-                            if cls.SCREEN_PREF_RE.match(line):
+                            if screen_re.match(line):
                                 return fp
+        return None
+
+    @classmethod
+    def find_preferences_file(cls, game_dir: str) -> Optional[str]:
+        return cls._find_screen_file(game_dir, cls.SCREEN_PREF_RE)
+
+    @classmethod
+    def _find_custom_settings_insertion(
+        cls, lines: List[str], screen_re: re.Pattern
+    ) -> Tuple[Optional[int], str]:
+        """Fallback สำหรับหน้า Settings แบบ Custom (เช่น screen app_settings()) โดยแทรกใน viewport/frame การ์ดแรก"""
+        in_scr = False
+        scr_indent = 0
+        seen_viewport = False
+        first_frame_idx: Optional[int] = None
+        first_frame_ind = "            "
+        fallback_frame_idx: Optional[int] = None
+        fallback_frame_ind = "    "
+        for idx, line in enumerate(lines):
+            stripped = line.strip()
+            if not in_scr:
+                if screen_re.match(line):
+                    in_scr = True
+                    scr_indent = len(line) - len(line.lstrip(" "))
+                continue
+            if stripped and not stripped.startswith("#"):
+                cur_indent = len(line) - len(line.lstrip(" "))
+                if cur_indent <= scr_indent:
+                    break
+                if stripped.startswith("viewport:"):
+                    seen_viewport = True
+                elif stripped.startswith("frame:"):
+                    if seen_viewport and first_frame_idx is None:
+                        first_frame_idx = idx
+                        first_frame_ind = " " * cur_indent
+                        break
+                    if fallback_frame_idx is None:
+                        fallback_frame_idx = idx
+                        fallback_frame_ind = " " * cur_indent
+        if first_frame_idx is not None:
+            return first_frame_idx, first_frame_ind
+        return fallback_frame_idx, fallback_frame_ind
+
+    @classmethod
+    def _scan_screen_for_insertion(
+        cls, lines: List[str], screen_re: re.Pattern
+    ) -> Tuple[Optional[int], Optional[int], Optional[str], List[str], Optional[str]]:
+        """สแกนภายใน screen เพื่อหา (insert_idx, hbox_indent, vbox_indent_str, used_screens, lang_list_var)"""
+        in_scr = False
+        scr_indent = 0
+        hbox_indent: Optional[int] = None
+        insert_idx: Optional[int] = None
+        vbox_indent_str: Optional[str] = None
+        used_screens: List[str] = []
+        for_list_stack: List[Tuple[int, str]] = []
+        lang_list_var: Optional[str] = None
+
+        re_use = re.compile(r"^use\s+([A-Za-z_][A-Za-z0-9_]*)\b")
+        re_for = re.compile(r"^for\s+.+\s+in\s+([A-Za-z_][A-Za-z0-9_]*)\s*:")
+
+        for idx, line in enumerate(lines):
+            stripped = line.strip()
+            if not in_scr:
+                if screen_re.match(line):
+                    in_scr = True
+                    scr_indent = len(line) - len(line.lstrip(" "))
+                continue
+
+            if stripped and not stripped.startswith("#"):
+                cur_indent = len(line) - len(line.lstrip(" "))
+                if cur_indent <= scr_indent:
+                    if hbox_indent is not None and insert_idx is None:
+                        insert_idx = idx
+                    break
+
+                while for_list_stack and cur_indent <= for_list_stack[-1][0]:
+                    for_list_stack.pop()
+
+                m_use = re_use.match(stripped)
+                if m_use:
+                    used_screens.append(m_use.group(1))
+
+                m_for = re_for.match(stripped)
+                if m_for:
+                    for_list_stack.append((cur_indent, m_for.group(1)))
+
+                if "Language(" in stripped and for_list_stack and lang_list_var is None:
+                    lang_list_var = for_list_stack[-1][1]
+
+                if hbox_indent is None:
+                    if stripped.startswith("hbox:"):
+                        hbox_indent = cur_indent
+                else:
+                    if vbox_indent_str is None and cur_indent > hbox_indent and stripped.startswith("vbox:"):
+                        vbox_indent_str = " " * cur_indent
+                    if cur_indent <= hbox_indent:
+                        insert_idx = idx
+                        break
+
+        if in_scr and hbox_indent is not None and insert_idx is None:
+            insert_idx = len(lines)
+        return insert_idx, hbox_indent, vbox_indent_str, used_screens, lang_list_var
+
+    @classmethod
+    def _try_append_language_list(
+        cls,
+        game_dir: str,
+        list_var: str,
+        lang_name: str,
+        lang_label: str,
+        apply: bool,
+        backup_dir: str,
+    ) -> Optional[Tuple[str, str]]:
+        """หากเกมมี list ภาษาแบบ `define <list_var> = [(None, "..."), ...]` ให้เพิ่ม ("<lang_name>", "<lang_label>")"""
+        def_re = re.compile(
+            rf"^(\s*define\s+{re.escape(list_var)}\s*=\s*\[)(.*?)(\]\s*(?:#.*)?)$",
+            re.MULTILINE | re.DOTALL,
+        )
+        for root, dirs, files in os.walk(game_dir):
+            dirs[:] = [d for d in dirs if d.lower() not in RenpySmartWrapper.SKIP_DIRS]
+            for fn in sorted(files):
+                if not fn.lower().endswith(".rpy"):
+                    continue
+                fp = os.path.join(root, fn)
+                with open(fp, "r", encoding="utf-8", errors="ignore") as f:
+                    content = f.read()
+                m = def_re.search(content)
+                if not m:
+                    continue
+                inner = m.group(2)
+                if f'"{lang_name}"' in inner or f"'{lang_name}'" in inner:
+                    return f"Already present: {lang_name} in {list_var} ({os.path.relpath(fp, game_dir)})", fp
+                sep = ", " if inner.strip() and not inner.rstrip().endswith(",") else ""
+                new_inner = f'{inner}{sep}("{lang_name}", "{lang_label}")'
+                if not apply:
+                    return f'[DRY-RUN] Ready to append ("{lang_name}", "{lang_label}") to {list_var} in {os.path.relpath(fp, game_dir)}', fp
+                if backup_dir:
+                    rel = os.path.relpath(fp, game_dir)
+                    bak_path = os.path.join(backup_dir, rel)
+                    os.makedirs(os.path.dirname(bak_path), exist_ok=True)
+                    if not os.path.exists(bak_path):
+                        shutil.copy2(fp, bak_path)
+                new_content = content[:m.start(2)] + new_inner + content[m.end(2):]
+                tmp_path = fp + ".tmp"
+                with open(tmp_path, "w", encoding="utf-8", newline="") as f:
+                    f.write(new_content)
+                os.replace(tmp_path, fp)
+                return f'Appended ("{lang_name}", "{lang_label}") to {list_var} in {os.path.relpath(fp, game_dir)}', fp
         return None
 
     @classmethod
@@ -349,9 +510,15 @@ class LanguageSwitcherInjector:
         """
         คืนค่า (status_message, target_file_path)
         """
+        active_re = cls.SCREEN_PREF_RE
         pref_file = cls.find_preferences_file(game_dir)
+        is_custom_settings = False
         if not pref_file:
-            return "Not found: screen preferences() not located in game/*.rpy", None
+            pref_file = cls._find_screen_file(game_dir, cls.CUSTOM_SETTINGS_RE)
+            if not pref_file:
+                return "Not found: screen preferences() not located in game/*.rpy", None
+            active_re = cls.CUSTOM_SETTINGS_RE
+            is_custom_settings = True
 
         with open(pref_file, "r", encoding="utf-8", errors="ignore") as f:
             lines = f.readlines()
@@ -361,74 +528,99 @@ class LanguageSwitcherInjector:
         if f'Language("{lang_name}")' in full_text or f"Language('{lang_name}')" in full_text:
             return f"Already present: Language(\"{lang_name}\") exists in {os.path.relpath(pref_file, game_dir)}", pref_file
 
-        # หาตำแหน่ง screen preferences(): และ hbox แรกภายใน screen
-        in_pref = False
-        pref_indent = 0
-        hbox_indent: Optional[int] = None
-        insert_idx: Optional[int] = None
-        vbox_indent_str: Optional[str] = None
+        target_file = pref_file
+        target_lines = lines
+        insert_idx, hbox_indent, vbox_indent_str, used_screens, lang_list_var = cls._scan_screen_for_insertion(
+            lines, active_re
+        )
 
-        for idx, line in enumerate(lines):
-            stripped = line.strip()
-            if not in_pref:
-                if cls.SCREEN_PREF_RE.match(line):
-                    in_pref = True
-                    pref_indent = len(line) - len(line.lstrip(" "))
-                continue
+        custom_frame_ind: Optional[str] = None
+        if is_custom_settings and insert_idx is None:
+            c_idx, c_ind = cls._find_custom_settings_insertion(lines, active_re)
+            if c_idx is not None:
+                insert_idx = c_idx
+                custom_frame_ind = c_ind
 
-            if stripped and not stripped.startswith("#"):
-                cur_indent = len(line) - len(line.lstrip(" "))
-                # ออกจาก screen preferences แล้ว
-                if cur_indent <= pref_indent:
-                    if hbox_indent is not None and insert_idx is None:
-                        insert_idx = idx
+        # หาก screen preferences() โยน UI ไปให้ subscreen ผ่าน `use <name>` ให้ตามไปตรวจใน subscreen ด้วย
+        if insert_idx is None and not lang_list_var and used_screens:
+            cand_files = [pref_file]
+            for root, dirs, files in os.walk(game_dir):
+                dirs[:] = [d for d in dirs if d.lower() not in RenpySmartWrapper.SKIP_DIRS]
+                for fn in sorted(files):
+                    if fn.lower().endswith(".rpy"):
+                        fp = os.path.join(root, fn)
+                        if fp != pref_file:
+                            cand_files.append(fp)
+            for sub_name in used_screens:
+                sub_re = re.compile(rf"^screen\s+{re.escape(sub_name)}\s*(?:\([^)]*\))?\s*:")
+                for cf in cand_files:
+                    with open(cf, "r", encoding="utf-8", errors="ignore") as f:
+                        cf_lines = f.readlines()
+                    s_idx, s_hbox, s_vbox, _, s_list_var = cls._scan_screen_for_insertion(cf_lines, sub_re)
+                    if s_list_var or s_idx is not None:
+                        target_file = cf
+                        target_lines = cf_lines
+                        insert_idx, hbox_indent, vbox_indent_str, lang_list_var = s_idx, s_hbox, s_vbox, s_list_var
+                        break
+                if lang_list_var or insert_idx is not None:
                     break
 
-                if hbox_indent is None:
-                    if stripped.startswith("hbox:"):
-                        hbox_indent = cur_indent
-                else:
-                    # เก็บระดับย่อหน้าของ vbox ภายใน hbox แรก
-                    if vbox_indent_str is None and cur_indent > hbox_indent and stripped.startswith("vbox:"):
-                        vbox_indent_str = " " * cur_indent
-                    # เมื่อย่อหน้ากลับมาเท่ากับหรือน้อยกว่า hbox แสดงว่าจบ hbox แรกแล้ว -> แทรกตรงนี้!
-                    if cur_indent <= hbox_indent:
-                        insert_idx = idx
-                        break
+        if lang_list_var:
+            res = cls._try_append_language_list(game_dir, lang_list_var, lang_name, lang_label, apply, backup_dir)
+            if res:
+                return res
 
         if insert_idx is None:
             return f"Could not locate insertion point inside screen preferences() in {os.path.relpath(pref_file, game_dir)}", pref_file
 
-        base_ind = vbox_indent_str if vbox_indent_str is not None else (" " * ((hbox_indent or 8) + 4))
-        inner_ind = base_ind + "    "
-        lang_block = [
-            "\n",
-            f"{base_ind}## [ATF] Language Switcher\n",
-            f"{base_ind}vbox:\n",
-            f'{inner_ind}style_prefix "radio"\n',
-            f'{inner_ind}label _("Language")\n',
-            f'{inner_ind}textbutton _("{orig_label}") action Language(None)\n',
-            f'{inner_ind}textbutton _("{lang_label}") action Language("{lang_name}")\n',
-            "\n",
-        ]
+        if custom_frame_ind is not None:
+            inner_v = custom_frame_ind + "    "
+            inner_h = inner_v + "    "
+            lang_block = [
+                f"{custom_frame_ind}## [ATF] Language Switcher\n",
+                f"{custom_frame_ind}frame:\n",
+                f"{inner_v}xfill True\n",
+                f"{inner_v}padding (16, 12)\n",
+                f"{inner_v}vbox:\n",
+                f"{inner_h}spacing 8\n",
+                f'{inner_h}text _("Language") size 20 bold True\n',
+                f"{inner_h}hbox:\n",
+                f"{inner_h}    spacing 16\n",
+                f'{inner_h}    textbutton _("{orig_label}") action Language(None)\n',
+                f'{inner_h}    textbutton _("{lang_label}") action Language("{lang_name}")\n',
+                "\n",
+            ]
+        else:
+            base_ind = vbox_indent_str if vbox_indent_str is not None else (" " * ((hbox_indent or 8) + 4))
+            inner_ind = base_ind + "    "
+            lang_block = [
+                "\n",
+                f"{base_ind}## [ATF] Language Switcher\n",
+                f"{base_ind}vbox:\n",
+                f'{inner_ind}style_prefix "radio"\n',
+                f'{inner_ind}label _("Language")\n',
+                f'{inner_ind}textbutton _("{orig_label}") action Language(None)\n',
+                f'{inner_ind}textbutton _("{lang_label}") action Language("{lang_name}")\n',
+                "\n",
+            ]
 
         if not apply:
-            return f"[DRY-RUN] Ready to inject Language(\"{lang_name}\") into {os.path.relpath(pref_file, game_dir)} at line {insert_idx + 1}", pref_file
+            return f"[DRY-RUN] Ready to inject Language(\"{lang_name}\") into {os.path.relpath(target_file, game_dir)} at line {insert_idx + 1}", target_file
 
         # Backup + Atomic Write
         if backup_dir:
-            rel = os.path.relpath(pref_file, game_dir)
+            rel = os.path.relpath(target_file, game_dir)
             bak_path = os.path.join(backup_dir, rel)
             os.makedirs(os.path.dirname(bak_path), exist_ok=True)
             if not os.path.exists(bak_path):
-                shutil.copy2(pref_file, bak_path)
+                shutil.copy2(target_file, bak_path)
 
-        new_lines = lines[:insert_idx] + lang_block + lines[insert_idx:]
-        tmp_path = pref_file + ".tmp"
+        new_lines = target_lines[:insert_idx] + lang_block + target_lines[insert_idx:]
+        tmp_path = target_file + ".tmp"
         with open(tmp_path, "w", encoding="utf-8", newline="") as f:
             f.writelines(new_lines)
-        os.replace(tmp_path, pref_file)
-        return f"Injected Language(\"{lang_name}\") into {os.path.relpath(pref_file, game_dir)} at line {insert_idx + 1}", pref_file
+        os.replace(tmp_path, target_file)
+        return f"Injected Language(\"{lang_name}\") into {os.path.relpath(target_file, game_dir)} at line {insert_idx + 1}", target_file
 
 
 def run_renpy_prep(

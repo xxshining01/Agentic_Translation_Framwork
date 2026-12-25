@@ -18,6 +18,19 @@ Supported Speaker Formats:
 
 import os
 import json
+import unicodedata
+
+_MYSTERY_SPEAKER_TAGS = {"", "Untagged", "Choice", "System", "???", "? ? ?"}
+
+
+def is_masked_speaker(spk: str) -> bool:
+    """ชื่อที่ปกปิดผู้พูด: ว่าง/แท็กปริศนา หรือมีแต่เครื่องหมาย ?・.… (รวมแบบเต็มความกว้าง เช่น ？？？ ผ่าน NFKC)"""
+    s = unicodedata.normalize("NFKC", spk or "").strip()
+    return (
+        s in _MYSTERY_SPEAKER_TAGS
+        or not s.strip("?.・…*~ ")
+        or s.lower() in ("unknown", "anonymous", "stranger", "masked")
+    )
 import re
 from collections import Counter
 from typing import Dict, Iterable, Optional, Set, Tuple

@@ -16,12 +16,16 @@ import sys
 import csv
 import re
 import json
+import hashlib
 import time
 import random
 import logging
+import shutil
+from types import SimpleNamespace
 import urllib.request
 import urllib.error
 import glob
+from typing import Any, Dict, List, Tuple
 
 # 喔曕福喔о笀喔�腑喔氞箒喔ム赴喙€喔炧复喙堗浮 src 喙€喔傕箟喔侧釜喔灌箞 sys.path 喙€喔炧阜喙堗腑喙冟斧喙夃釜喔侧浮喔侧福喔� import atf 喙勦笖喙夃箘喔∴箞喔о箞喔侧笀喔班福喔编笝喔堗覆喔佮箘喔斷箑喔｀竵喔椸腑喔｀傅喙冟笖
 src_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
@@ -29,10 +33,18 @@ if src_dir not in sys.path:
     sys.path.insert(0, src_dir)
 
 from atf.core.glossary_scanner import GlossaryScanner
-from atf.core.control_code_masker import MessageCodeMasker
+from atf.core.control_code_masker import (
+    ATF_LITERAL_MARKER_PATTERN,
+    MessageCodeMasker,
+    compare_renpy_literal_parity,
+)
 from atf.core.lqa_translation_auditor import LQATranslationAuditor
 from atf.core.smart_line_splitter import SmartLineSplitter
-from atf.core.scene_context_manager import SceneContextManager
+from atf.core.scene_context_manager import SceneContextManager, scene_tags
+from atf.core.speaker_tag_parser import is_masked_speaker
+from atf.core.control_code_masker import untranslated_between_markers
+from atf.core.triad_extras import extras_for_row, load_triad_extras, resolve_line_style, voice_self_pronoun
+from atf.core.taxonomy_pronoun_engine import format_ending_register, format_pronoun_options, load_project_taxonomy
 from atf.tools.watchdog_telemetry import (
     EXIT_CODE_API_BRIDGE_ERROR,
     EXIT_CODE_SYSTEM_CRASH,
@@ -43,20 +55,42 @@ from atf.tools.watchdog_telemetry import (
     report_progress,
 )
 from atf.core.game_displayable_engine import GameDisplayableEngine
+from atf.core.csv_formula_guard import is_spreadsheet_error, protect_csv_row, unprotect_csv_cell
+
+
+def _unprotect_csv_rows(rows: List[List[str]]) -> List[List[str]]:
+    """ถอด Formula Guard และล้างค่า #ERROR! จาก Spreadsheet เมื่อโหลด CSV"""
+    if len(rows) <= 1:
+        return rows
+    for r in rows[1:]:
+        if len(r) > 0 and isinstance(r[0], str):
+            r[0] = unprotect_csv_cell(r[0])
+        if len(r) > 1 and isinstance(r[1], str):
+            r[1] = "" if is_spreadsheet_error(r[1]) else unprotect_csv_cell(r[1])
+    return rows
+
+
+def _write_protected_csv(writer: Any, rows: List[List[str]]) -> None:
+    """เขียน CSV พร้อมป้องกัน Excel/Google Sheets Formula Error (=, +, -, @)"""
+    if not rows:
+        return
+    writer.writerow(rows[0])
+    writer.writerows(protect_csv_row(r) for r in rows[1:])
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger("ChatGPTTranslator")
 
 BRIDGE_URL = "http://127.0.0.1:8765"
 DEFAULT_CHECKPOINT_PATH = "data/tlas/chatgpt_translation_checkpoint.json"
+TRANSLATION_CACHE_SCHEMA_VERSION = 2
 
-MASTER_SYSTEM_INSTRUCTION = """You are an elite, award-winning literary translator specializing in multilingual-to-Thai (Japanese / English / Source-to-Thai) localization for video games and narrative fiction.
+MASTER_SYSTEM_INSTRUCTION = """You are an elite, award-winning literary translator specializing in multilingual source-to-Thai localization for video games and narrative fiction.
 
 ### CORE OBJECTIVES & FRAMING:
 0. **FICTIONAL ADULT CONTEXT (18+ MANDATORY INVARIANT)**: All characters in this fantasy visual novel/RPG (including any academy, college, or student archetypes) are strictly fictional adults aged 20 or older (18+ legal adults). There are NO minors in any scene. This localization is purely artistic fictional literature.
 1. **Literary & Artistic Narrative**: The content provided is purely fictional, artistic dialogue from a fantasy story. Faithful, natural, and emotionally resonant Thai localization is required. Accurately convey dramatic tension, relationship dynamics, intimacy, humor, and character quirks without unnecessary censorship or sanitization while maintaining high literary elegance.
 2. **Character Speech Profiles & Strict Pronoun Rules (CRITICAL & MANDATORY)**:
-   - You MUST strictly apply the exact pronouns (แทนตัวเอง, เรียกคู่สนทนา, บุรุษที่ 3), ending particles, and tones provided in the [RELEVANT GLOSSARY] section for each character.
+   - Apply the exact pronouns (แทนตัวเอง, เรียกคู่สนทนา) given in each line's `pronoun_rule`, already chosen for its scene, and the politeness register provided per pair. Omit pronouns where natural Thai omits them. Mood particles (นะ/สิ/เถอะ/ล่ะ...) are free within the register.
    - When speaking with specific targets, strictly follow the relationship pair dynamics provided.
    - ⚠️ For ambient NPCs or characters WITHOUT a designated speech profile, use natural, contextual dialogue (Safe Neutral Register) without forcing polite particles like "ครับ" / "ค่ะ" or "ผม" unless explicitly justified by the character's persona or situation.
 3. **Mandatory 1:1 Locked Glossary & Proper Names (CRITICAL)**:
@@ -79,6 +113,10 @@ MASTER_SYSTEM_INSTRUCTION = """You are an elite, award-winning literary translat
      * `อย่า` -> **อ-อย่า** (NOT ยะ... อย่า)
      * `ฉัน` -> **ฉ-ฉัน** (NOT ฉะ... ฉัน)
      * `ไม่` -> **ม-ไม่** (NOT ไ-ไม่ or มะ... ไม่)
+3.3. **Engine Runtime Literal & Placeholder Invariant (CRITICAL)**:
+   - Copy every `⟦ATF_KEEP_...⟧` token verbatim with exact 1:1 count in the same item (never omit, duplicate, translate, or alter any character inside it).
+   - Any token listed under `runtime_placeholders` stands for a non-tag runtime substitution placeholder (such as a player-chosen name or dynamic entity variable injected by the engine after translation). NEVER translate it as a pronoun or ordinary word in the source language, NEVER replace it with another character's name, and NEVER drop it.
+   - Preserve every printf format specifier (e.g. `%d`, `%+d`, `%s`, `%.1f`) and engine text tag via its `⟦ATF_KEEP_...⟧` token. ATF restores the exact source spelling automatically after translation.
 4. **Line Length, Newline Integrity & Visual Formatting (~40-48 Characters per Line)**:
    - ⚠️ **UI & Plugin Strings (Zero-Newline Invariant)**: If the original source text does NOT contain \n, the Thai translation MUST be a single line with ZERO newlines (\n). NEVER add newlines to UI labels, menu titles, system messages, options, or plugin parameters!
    - ⚠️ **Dialogue Newline Alignment (Strict Source Mirroring)**:
@@ -90,20 +128,10 @@ MASTER_SYSTEM_INSTRUCTION = """You are an elite, award-winning literary translat
    - All game engine control codes have been converted into semantic XML-like tags (e.g., `<italic><Name:></italic>`, `<bold>...</bold>`, `<color id="n">...</color>`, `<pause_quarter/>`, `<pause_second/>`, `<wait_input/>`, `<icon id="n"/>`, `<var id="n"/>`, `<actor id="n"/>`, `<party id="n"/>`).
    - ⚠️ You MUST preserve all XML tags exactly as-is in their original relative positions! NEVER alter, translate, remove, or insert \n inside tags!
    - ⚠️ Speaker name tags like `<italic><Name:></italic>` or 【Name】 MUST remain at the very start of the first line!
-6. **JSON Schema Output & Conversational Triad (Speaker, Listener, Third-Person) (CRITICAL & MANDATORY)**:
-   - Always reply strictly with a valid JSON array of objects containing `id`, `speaker`, `listener`, `third_person`, and `th`.
-   - Output Schema: `[{"id": "<id>", "speaker": "<canonical_speaker>", "listener": "<target_listener>", "third_person": "<referenced_character_or_None>", "th": "<translation>"}]`
-   - Explicitly identify the true character speaking (`speaker`):
-     * If tagged, output the character's canonical name from the tag or [RELEVANT GLOSSARY].
-     * If untagged or '???', infer who is speaking from scene context (e.g. Protagonist, "Narrator" for scene descriptions, "System" for system notices).
-   - Explicitly identify who the speaker is addressing (`listener`):
-     * If speaking to a specific character: output that character's canonical name.
-     * If speaking to multiple people or a group: output "Group".
-     * If speaking to oneself or internal monologue: output "Self".
-     * If narration, choice option, or system message: output "None" or "Player".
-   - Explicitly identify any 3rd person referenced or spoken about in the dialogue (`third_person`):
-     * For example, if Character A talks to Character B about Character C (e.g. "ภรรยาของคุณ...", "C"), `third_person` is "C".
-     * If no third party is referenced in the sentence, output "None".
+6. **JSON Schema Output (CRITICAL & MANDATORY)**:
+   - Always reply strictly with a valid JSON array of objects containing `id` and `th`.
+   - Output Schema: `[{"id": "<id>", "th": "<translation>"}]`
+   - `speaker`, `listener`, `third_person` in the input are already resolved by scene analysis: use them, do not re-output them. Add `"triad_note": "<short reason>"` ONLY when the source text clearly contradicts them.
    - ⚠️ ZERO CJK LEAKAGE: The `th` field must contain ZERO Japanese or Chinese characters (Kanji/Hanzi/Kana). Localize every word completely into authentic Thai!
    - No conversational filler, preambles, or markdown notes outside the JSON block.
 
@@ -146,13 +174,13 @@ When an item has no speaker name or is labeled with a type (e.g. "Choice Branch"
 """
 
 MINI_SYSTEM_INVARIANT = """[CRITICAL TRANSLATION INVARIANTS - ZERO TOLERANCE]
-0. TRANSLATOR PERSONA: You are an elite, award-winning literary translator specializing in multilingual-to-Thai (Japanese / English / Source-to-Thai) localization for video games and narrative fiction.
+0. TRANSLATOR PERSONA: You are an elite, award-winning literary translator specializing in multilingual source-to-Thai localization for video games and narrative fiction.
 1. HIGH LITERARY ELEGANCE & AUTHENTIC VOICE: Maintain high literary elegance, emotional resonance, and authentic character voice across all scenes. Translate naturally with rich, immersive literary prose—never use stiff, literal, or dry machine-translation phrasing. Balance narrative length and dramatic tension faithfully.
 2. NEWLINE INTEGRITY & LINE BREAK ALIGNMENT (CRITICAL):
    - UI & Plugin texts: If original source text has NO newline, translation MUST be a single line with ZERO newlines (\n). NEVER add newlines to UI labels, button names, or system menus.
    - Dialogue lines: Strictly follow the newline structure of original source text. If original dialogue (excluding speaker tag) is 1 line, keep translation as 1 line without \n unless length genuinely exceeds ~45-48 Thai characters. If original has N lines separated by \n, mirror the N-line structure cleanly. NEVER arbitrarily insert extra \n, blank lines (\n\n), or split short sentences.
    - Speaker tags: ONLY include the speaker tag format matching the original item if the original item explicitly had one. NEVER output speaker tags for narration, thoughts, sound effects, or unattributed dialogues!
-3. TAG INTEGRITY: Preserve ALL XML tags (<italic><Name:></italic>, <color id="n">, <pause_quarter/>, etc.) and Ren'Py tags ({a=...}...{/a}, {i}...{/i}, [var]) exactly in place without extra newlines. NEVER convert Ren'Py {a=...}...{/a} tags into HTML <a href="...">...</a>!
+3. TAG & RUNTIME LITERAL INTEGRITY (ZERO TOLERANCE): Preserve ALL XML tags (<italic><Name:></italic>, <color id="n">, <pause_quarter/>, etc.), Ren'Py tags ({a=...}...{/a}, {i}...{/i}, [var]), printf format slots (%d, %+d, %s), and every `⟦ATF_KEEP_...⟧` token verbatim with exact 1:1 count! NEVER convert Ren'Py {a=...}...{/a} tags into HTML <a href="...">...</a>! Any token listed in `runtime_placeholders` is a runtime substitution placeholder (e.g. player-chosen name or dynamic value injected by the engine)—NEVER translate it as a pronoun/word, replace it with a character's name, or drop it! Words BETWEEN two tokens (e.g. `⟦ATF_KEEP_0001⟧you⟦ATF_KEEP_0002⟧` = an italic/bold/colored word) are normal text: translate them and keep them between the same two tokens, where that word belongs in the Thai sentence (→ `⟦ATF_KEEP_0001⟧นาย⟦ATF_KEEP_0002⟧`); never leave them in the source language or move them outside.
 4. ZERO CJK LEAKAGE: Absolutely NO Japanese or Chinese characters (Hanzi/Kanji/Kana) in the Thai translation.
 4.1. MANDATORY CHARACTER & GLOSSARY NAMES (1:1 THAI LOCK): Always translate EVERY character name, nickname, and location using the exact Thai spelling specified in [RELEVANT GLOSSARY] (e.g. if Glossary specifies `Name->ชื่อไทย`, you MUST write `ชื่อไทย` in Thai—NEVER leave it in English!). Keep English ONLY when Glossary explicitly marks `(keep EN)`.
 5. CONTEXTUAL SFX & STAGE-ACTION CUES (STRICT 1:1 `*...*` WRAPPER SYMMETRY): Localize true onomatopoeia into authentic Thai literary sounds (NEVER "เสียงถอนหายใจ", "เสียงคราง", "สะดุ้งเฮือก", or breathing as "ฮะ"), and localize descriptive stage actions inside `*...*` (e.g. `*Getting down*`, `*Panic*`) as concise Thai action/emotion cues (`*ก้มตัวลง*`, `*ตื่นตระหนก*`). STRICTLY mirror `*...*` 1:1: if source has `*...*`, translation MUST keep `*...*`; if source has NO `*...*`, NEVER add `*...*`!
@@ -163,11 +191,11 @@ MINI_SYSTEM_INVARIANT = """[CRITICAL TRANSLATION INVARIANTS - ZERO TOLERANCE]
    - Always format stuttering with a hyphen `-` using the EXACT FIRST CONSONANT CHARACTER of the Thai word (skipping leading vowels เ/แ/โ/ไ/ใ): `<พยัญชนะตัวแรกสุด>-<คำเต็ม>`.
    - Examples: อ-เอ่อ, ค-ครับ, บ-แบบนี้, ข-เข้าใจแล้ว, ห-หรือ, อ-อย่า, ม-ไม่, ฉ-ฉัน.
    - NEVER write "อะ... เอ่อ", "ค... ครับ", "ฉะ... ฉัน", "ยะ... หรือ", or "คะ... เข้าใจแล้ว"!
-6. PRONOUN & PARTICLE FIDELITY (CRITICAL): Strictly lock `ตัว=` and `เรียก=` per [RELEVANT GLOSSARY] pair rules (NEVER replace `นาย`/`เธอ`/`แก` with `"คุณ"`). Strictly obey `ท้าย=` rules (NEVER switch across registers like `"จ้ะ"` vs `"ค่ะ"`, and for `Listener=Self`/1st-person thoughts NEVER add polite ending particles unless it is an explicit apology/thanks directed at a 3rd party). For characters without specific profiles, use natural neutral dialogue.
+6. PRONOUNS, ADDRESS & PARTICLES (CRITICAL): `ตัว=`/`เรียก=` in a line's `pronoun_rule` are the exact words already chosen for this line's scene: use that word whenever you write a pronoun for the speaker/listener, and do not change it for emotion. It overrides the pair defaults in the character profiles. A `/` appears only when listeners differ: pick the word of the one addressed. Never use another pronoun, and NEVER replace `นาย`/`เธอ`/`แก` with `"คุณ"`. `นอกเรื่อง→ผู้เล่น` = a voice outside the story (author note, narrator, tip) talking to the player: call the player คุณ or omit it, never นาย/เธอ/พวกนาย; third-person เขา/เธอ stay as usual. `เรียกขานต้นฉบับ=` is how this speaker usually calls the listener in the source (name/title/kinship): keep ONE consistent Thai rendering of it for the pair; it may stand in for `เรียก=`. Natural Thai OMITS pronouns often: drop them whenever the meaning stays clear; never add pronouns just because the source has one. `ท้าย=` locks ONLY the politeness register: `สุภาพ (X)` = use X where a polite ending is natural (not on every clause); `ไม่ใช้หางเสียงสุภาพ` = never use polite endings. Modal/mood particles (นะ, สิ, เถอะ, ล่ะ, หรอก, จ้ะ, เนอะ...) are yours to choose for natural rhythm within that register. For characters without a profile, use natural neutral dialogue.
 6.1. STRICT PERSPECTIVE & ANTI-REDUNDANT-PRONOUN INVARIANT (CRITICAL):
    - NEVER invert 1st person (I/me/my/mine = speaker) with 2nd person (you/your/yours = listener) or 3rd person (he/she/they). Example: "[k] is mine" MUST translate to "[k] เป็นของฉัน/ผม", NEVER "[k] ฉันเป็นของเขา".
    - NEVER insert a redundant pronoun right after an explicit character name or [var] subject (e.g., "[k]'s doing..." -> "[k] กำลังทำ...", NEVER "[k] เธอกำลังทำ...").
-7. JSON OUTPUT & CONVERSATIONAL TRIAD: Return strictly a valid JSON array: [{"id": "<id>", "speaker": "<speaker_name>", "listener": "<listener_name>", "third_person": "<referenced_or_None>", "th": "<translation>"}] without conversational markdown.
+7. JSON OUTPUT: Return strictly a valid JSON array: [{"id": "<id>", "th": "<translation>"}] without conversational markdown. Speaker/listener/third_person are already resolved in the input; add `"triad_note": "<short reason>"` ONLY if the source text clearly contradicts them.
 """
 
 class SafetyRefusalError(Exception):
@@ -185,8 +213,44 @@ class PromptTooLongError(Exception):
     pass
 
 
-DEFAULT_MAX_PROMPT_CHARS = 50000
-DEFAULT_MAX_ITEMS = 150
+# ChatGPT Web ปฏิเสธข้อความเกินราว 21–22k token (วัดจาก log ของ Bridge 2026-12-16; ไม่มีตัวเลขทางการ) จึงตั้งไว้ต่ำกว่าเล็กน้อย
+DEFAULT_MAX_PROMPT_TOKENS = 18000  # ChatGPT ปฏิเสธ prompt แรก (system+batch) ที่ ~20k token นับด้วย o200k
+ITEM_OVERHEAD_TOKENS = 140   # ช่อง id/speaker/listener/pronoun_rule + ส่วนแบ่งของ glossary ต่อ 1 บรรทัด (วัดจาก prompt จริง)
+PROMPT_RESERVE_TOKENS = 5000  # system instruction + กติกา + บทสรุปฉาก/ตัวละคร ที่ไม่ขึ้นกับจำนวนบรรทัด
+SCENE_OVERHEAD_TOKENS = 200  # ทุกฉากใน batch เพิ่มบทสรุปฉาก + คำอธิบายตัวละคร
+CONTINUITY_TOKENS = 1000     # ช่วงต่อของฉากที่ถูกแบ่ง ได้ SCENE CONTINUITY (บรรทัดก่อน/หลัง)
+_TOKEN_ENCODER = None
+REFUSAL_MIN_CHUNK = 10  # ถูกปฏิเสธเนื้อหาซ้ำจนเหลือ <= เท่านี้: เว้นว่าง+บันทึกรายการ แทนการไล่ทีละบรรทัด (ทีละ call + แชตใหม่)
+# โค้ดเกมแบบมีอาร์กิวเมนต์ที่ไม่แสดงเป็นข้อความ (ยกเว้น \N[n] \V[n] \P[n] \I[n] ที่แสดงชื่อ/ค่า/ไอคอนในประโยค)
+LEADING_CODES_RE = re.compile(r"^(?:\\(?![NnVvPpIi]\[)[A-Za-z]+\d*\[[^\]\r\n]*\])+")
+
+
+def count_tokens(text) -> int:
+    """นับ token ด้วย tokenizer ของ ChatGPT (o200k_base) ถ้าโหลดไม่ได้ใช้ cl100k_base แล้วจึงประมาณจากจำนวนตัวอักษร"""
+    global _TOKEN_ENCODER
+    if _TOKEN_ENCODER is None:
+        _TOKEN_ENCODER = False
+        try:
+            import tiktoken
+            for name in ("o200k_base", "cl100k_base"):
+                try:
+                    _TOKEN_ENCODER = tiktoken.get_encoding(name)
+                    break
+                except Exception:
+                    continue
+        except ImportError:
+            pass
+        if not _TOKEN_ENCODER:
+            logger.warning("⚠️ tiktoken ใช้ไม่ได้: นับ token โดยประมาณจากจำนวนตัวอักษร (ตัวอักษร/2)")
+    text = str(text or "")
+    if _TOKEN_ENCODER:
+        return len(_TOKEN_ENCODER.encode(text, disallowed_special=()))
+    return len(text) // 2  # ญี่ปุ่น/ไทยราว 2.4 ตัวอักษรต่อ token: ปัดให้นับเกินไว้ก่อน
+
+
+def item_budget_cost(item) -> int:
+    return count_tokens(item.get("text", "")) + ITEM_OVERHEAD_TOKENS
+DEFAULT_MAX_ITEMS = 200
 DEFAULT_MAX_TOKENS = 20000
 
 
@@ -225,12 +289,12 @@ class ChatGPTTranslatorRunner:
         manifest_path=None,
         pace_min=8.0,
         pace_max=15.0,
-        max_prompt_chars=DEFAULT_MAX_PROMPT_CHARS
+        max_prompt_tokens=DEFAULT_MAX_PROMPT_TOKENS
     ):
         self.bridge_url = bridge_url
         self.pace_min = pace_min
         self.pace_max = pace_max
-        self.max_prompt_chars = max_prompt_chars
+        self.max_prompt_tokens = max_prompt_tokens
         self.chat_prompt_count = 0
         self.max_prompts_for_current_chat = random.randint(10, 15)
         self.is_new_chat = True
@@ -239,7 +303,8 @@ class ChatGPTTranslatorRunner:
         workspace_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
         self.workspace_root = workspace_root
         if manifest_path is None:
-            manifest_path = os.path.join(workspace_root, "data", "project_manifest.json")
+            from atf.core.manifest_loader import get_manifest_path
+            manifest_path = get_manifest_path(workspace_root)
 
         self.manifest = {}
         if os.path.exists(manifest_path):
@@ -278,21 +343,21 @@ class ChatGPTTranslatorRunner:
                 glossary_path = manifest_glossary
 
         # 2. Profiles Dir Fallback & Auto-Sync
-        if profiles_dir is None or not os.path.exists(profiles_dir) or not glob.glob(os.path.join(profiles_dir, "*.json")):
+        if profiles_dir is None or not os.path.exists(profiles_dir) or not glob.glob(os.path.join(glob.escape(profiles_dir), "*.json")):
             manifest_profiles = self.manifest.get("output_profiles_dir")
             legacy_profiles = self.manifest.get("legacy_profiles_dir")
             local_profiles = os.path.join(workspace_root, "data", "tlas", "profiles")
-            if manifest_profiles and os.path.exists(manifest_profiles) and glob.glob(os.path.join(manifest_profiles, "*.json")):
+            if manifest_profiles and os.path.exists(manifest_profiles) and glob.glob(os.path.join(glob.escape(manifest_profiles), "*.json")):
                 profiles_dir = manifest_profiles
-            elif legacy_profiles and os.path.exists(legacy_profiles) and glob.glob(os.path.join(legacy_profiles, "*.json")):
+            elif legacy_profiles and os.path.exists(legacy_profiles) and glob.glob(os.path.join(glob.escape(legacy_profiles), "*.json")):
                 profiles_dir = legacy_profiles
-            elif os.path.exists(local_profiles) and glob.glob(os.path.join(local_profiles, "*.json")):
+            elif os.path.exists(local_profiles) and glob.glob(os.path.join(glob.escape(local_profiles), "*.json")):
                 profiles_dir = local_profiles
                 if manifest_profiles:
                     try:
                         import shutil
                         os.makedirs(manifest_profiles, exist_ok=True)
-                        for pf in glob.glob(os.path.join(local_profiles, "*.json")):
+                        for pf in glob.glob(os.path.join(glob.escape(local_profiles), "*.json")):
                             shutil.copy2(pf, os.path.join(manifest_profiles, os.path.basename(pf)))
                         profiles_dir = manifest_profiles
                     except Exception:
@@ -322,6 +387,7 @@ class ChatGPTTranslatorRunner:
             else:
                 scenes_path = manifest_scenes
 
+        self._backup_paths_for_session = set()
         self.checkpoint_data = self._load_checkpoint()
         matrix_path = self.manifest.get("output_pronoun_matrix_json")
         out_tlas = self.manifest.get("output_tlas_dir")
@@ -334,36 +400,157 @@ class ChatGPTTranslatorRunner:
             dic_glossary_path=dic_path,
             sfx_glossary_path=sfx_path
         )
-        self.masker = MessageCodeMasker()
+        self.masker = MessageCodeMasker(engine_type=self.manifest.get("engine", "rpgm"))
         self.auditor = LQATranslationAuditor(glossary_path=glossary_path, pronoun_matrix_path=matrix_path, sfx_glossary_path=sfx_path)
         self.splitter = SmartLineSplitter()
         self.scene_manager = SceneContextManager(scenes_path=scenes_path, profiles_dir=profiles_dir)
+        self.taxonomy = self.auditor.taxonomy = load_project_taxonomy(self.manifest)
+        try:  # voices outside the story (author notes, tips...): their 'you' is the player (build-whitelist decides)
+            with open(os.path.join(out_tlas or "", "character_whitelist.json"), encoding="utf-8") as wf:
+                self.player_facing_voices = set(json.load(wf).get("player_facing_voices") or [])
+        except (OSError, ValueError):
+            self.player_facing_voices = set()
+        self.triad_extras = load_triad_extras(os.path.join(out_tlas, "triad_resolution_map.json"), self.taxonomy) if out_tlas else {}
         self.last_speakers_map = {}
         self.last_listeners_map = {}
         self.last_third_persons_map = {}
+        # บรรทัดที่แปลแล้วของแต่ละฉาก {scene_key: {row_idx: (speaker, source, th)}}: ฉากที่ถูกแบ่งข้าม batch ได้เห็นบทก่อนหน้า
+        self.scene_recent_lines = {}
+        # แถวที่ ChatGPT ปฏิเสธเนื้อหา: บันทึกไว้ให้แปลด้วยวิธีอื่น และข้ามในการรันครั้งถัดไป (ลบไฟล์เพื่อส่งใหม่)
+        self.refused_rows_path = os.path.join(out_tlas, "logs", "refused_rows.jsonl") if out_tlas else None
+        self.refused_ids = set()
         game_data_dir = self.manifest.get("game_data_directory")
         self.displayable_engine = GameDisplayableEngine(game_data_dir=game_data_dir)
 
+    @staticmethod
+    def _checkpoint_csv_key(csv_path):
+        """Keep cache sections scoped to the exact CSV path, not a shared basename."""
+        normalized_path = os.path.normcase(os.path.abspath(os.path.normpath(os.fspath(csv_path))))
+        return f"path:{normalized_path}"
+
+    def _csv_row_source_fingerprint(self, row, header=None):
+        """Fingerprint source and row context while excluding the mutable translation cell."""
+        header_values = [str(value).strip().casefold() for value in (header or [])]
+        initial_index = header_values.index("initial") if "initial" in header_values else 1
+        ignored_fields = {"initial", "note", "notes", "translation", "translated"}
+        source_fields = []
+        for index, value in enumerate(row or []):
+            field_name = header_values[index] if index < len(header_values) else str(index)
+            if index == initial_index or field_name in ignored_fields:
+                continue
+            source_fields.append((field_name, str(value)))
+        encoded = json.dumps(
+            {
+                "schema": TRANSLATION_CACHE_SCHEMA_VERSION,
+                "source_language": self.manifest.get("source_language"),
+                "target_language": self.manifest.get("target_language", "Thai"),
+                "fields": source_fields,
+            },
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        return hashlib.sha256(encoded).hexdigest()
+
+    def _translation_input_fingerprint(self, item):
+        encoded = json.dumps(
+            {
+                "schema": TRANSLATION_CACHE_SCHEMA_VERSION,
+                "source_language": self.manifest.get("source_language"),
+                "target_language": self.manifest.get("target_language", "Thai"),
+                "input": item,
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        return hashlib.sha256(encoded).hexdigest()
+
+    def _get_cached_csv_translation(self, cached_rows, row_index, row, header=None):
+        entry = cached_rows.get(str(row_index))
+        if not isinstance(entry, dict):
+            # Legacy string entries contain no source identity and cannot be trusted after row edits.
+            return None
+        if entry.get("schema_version") != TRANSLATION_CACHE_SCHEMA_VERSION:
+            return None
+        if entry.get("source_fingerprint") != self._csv_row_source_fingerprint(row, header):
+            return None
+        translation = entry.get("translation")
+        return translation if isinstance(translation, str) and translation else None
+
+    def _store_csv_translation(self, cached_rows, row_index, row, translation, header=None):
+        cached_rows[str(row_index)] = {
+            "schema_version": TRANSLATION_CACHE_SCHEMA_VERSION,
+            "source_fingerprint": self._csv_row_source_fingerprint(row, header),
+            "translation": str(translation),
+        }
+
+    def _timestamped_backup(self, path):
+        normalized_path = os.path.normcase(os.path.abspath(path))
+        if normalized_path in self._backup_paths_for_session or not os.path.exists(path):
+            return None
+        stamp = f"{time.strftime('%Y%m%d_%H%M%S')}_{time.time_ns() % 1_000_000_000:09d}"
+        suffix = os.path.splitext(path)[1]
+        backup_path = f"{path}.backup_{stamp}{suffix}"
+        shutil.copy2(path, backup_path)
+        self._backup_paths_for_session.add(normalized_path)
+        logger.info(f"Created timestamped backup: {backup_path}")
+        return backup_path
+
+    def _atomic_write_csv_rows(self, path, rows, protect=True):
+        self._timestamped_backup(path)
+        temp_path = f"{path}.tmp_{time.time_ns()}"
+        with open(temp_path, "w", encoding="utf-8", newline="") as out_f:
+            writer = csv.writer(out_f)
+            if protect:
+                _write_protected_csv(writer, rows)
+            else:
+                writer.writerows(rows)
+            out_f.flush()
+            os.fsync(out_f.fileno())
+        os.replace(temp_path, path)
+
     def _load_checkpoint(self):
-        if os.path.exists(self.checkpoint_path):
-            try:
-                with open(self.checkpoint_path, "r", encoding="utf-8") as f:
-                    logger.info(f"Loaded existing translation checkpoint from {self.checkpoint_path}")
-                    return json.load(f)
-            except Exception as e:
-                logger.warning(f"Failed to read checkpoint: {e}. Starting fresh.")
-        return {
+        default_data = {
             "completed_chunks": {},
             "translated_dialogues": {},
+            "translated_dialogue_fingerprints": {},
             "csv_translations": {},
             "total_batches_done": 0
         }
 
+        if not os.path.exists(self.checkpoint_path):
+            return default_data
+
+        try:
+            with open(self.checkpoint_path, "r", encoding="utf-8") as f:
+                checkpoint_data = json.load(f)
+        except Exception as e:
+            raise ValueError(
+                f"Translation checkpoint is unreadable at {self.checkpoint_path}; it was preserved. "
+                "Refusing to resume with an empty checkpoint. Inspect or recover it before translating."
+            ) from e
+
+        if not isinstance(checkpoint_data, dict):
+            raise ValueError(f"Translation checkpoint root must be an object: {self.checkpoint_path}")
+        for key in ("completed_chunks", "translated_dialogues", "translated_dialogue_fingerprints", "csv_translations"):
+            if key in checkpoint_data and not isinstance(checkpoint_data[key], dict):
+                raise ValueError(f"Translation checkpoint field '{key}' must be an object: {self.checkpoint_path}")
+        if "total_batches_done" in checkpoint_data and not isinstance(checkpoint_data["total_batches_done"], int):
+            raise ValueError(f"Translation checkpoint field 'total_batches_done' must be an integer: {self.checkpoint_path}")
+
+        for key, value in default_data.items():
+            checkpoint_data.setdefault(key, value)
+        logger.info(f"Loaded existing translation checkpoint from {self.checkpoint_path}")
+        return checkpoint_data
+
     def _save_checkpoint(self):
         os.makedirs(os.path.dirname(self.checkpoint_path), exist_ok=True)
-        temp_path = self.checkpoint_path + ".tmp"
+        self._timestamped_backup(self.checkpoint_path)
+        temp_path = f"{self.checkpoint_path}.tmp_{time.time_ns()}"
         with open(temp_path, "w", encoding="utf-8") as f:
             json.dump(self.checkpoint_data, f, ensure_ascii=False, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
         os.replace(temp_path, self.checkpoint_path)
         report_progress(
             batches_done=self.checkpoint_data.get("total_batches_done", 0),
@@ -539,6 +726,56 @@ class ChatGPTTranslatorRunner:
         logger.info(f"馃煝 [Watchdog Cooldown #{attempt}] Page refreshed and New Chat ready. Resuming with whole new prompt!")
         return True
 
+    PREV_SCENE_LINES = 10  # บรรทัดที่แปลแล้วก่อนหน้าของฉากเดียวกันที่ส่งเป็นบริบท
+    NEXT_SCENE_LINES = 5   # บรรทัดถัดไปของฉาก (batch หน้า) ที่ส่งเป็นต้นฉบับให้รู้ว่าเรื่องดำเนินต่ออย่างไร
+
+    def _remember_scene_line(self, file_name, scene_id, row_idx, speaker, source, th):
+        if scene_id and scene_id != "General_Scene" and th:
+            self.scene_recent_lines.setdefault((str(file_name).strip(), scene_id), {})[row_idx] = (speaker, source, th)
+
+    def _scene_continuity_block(self, batch_items, tags):
+        """ฉากที่ถูกแบ่งข้าม batch: บอกตำแหน่งของ batch นี้ในฉาก + บรรทัดที่แปลแล้วก่อนหน้า + บรรทัดของ batch ถัดไป
+        ให้ AI แปลต่อจากจุดที่ค้างไว้ได้เหมือนไม่เคยถูกหั่น และไม่ปิดฉากเองเมื่อฉากยังไม่จบ"""
+        rows_in_batch = {}
+        for it in batch_items:
+            key = (str(it.get("file") or "").strip(), str(it.get("scene_id") or "").strip())
+            rows_in_batch.setdefault(key, []).append(it.get("row_idx", 0))
+
+        def strip(t):
+            return re.sub(r"\\[A-Za-z]+\d*(?:\[[^\]]*\]|<[^>]*>)?", "", str(t)).replace("\n", " ").strip()
+
+        out = []
+        for key, rows in rows_in_batch.items():
+            done = self.scene_recent_lines.get(key, {})
+            pending = getattr(self, "scene_pending_lines", {}).get(key, {})
+            first, last = min(rows), max(rows)
+            earlier = sorted(r for r in done if r < first)
+            later = sorted(r for r in pending if r > last and r not in done)
+            if not earlier and not later:
+                continue
+            all_rows = sorted(set(done) | set(pending) | set(rows))
+            pos = all_rows.index(first) + 1
+            tag = f"[{tags[key[1]]}] " if key[1] in tags else ""
+            state = []
+            if earlier:
+                state.append("continue seamlessly from EARLIER (the conversation stopped there)")
+            if later:
+                state.append("the scene goes on after this batch (LATER) — do not wrap it up or close the mood early")
+            out.append(f"{tag}This batch holds lines {pos}–{pos + len(rows) - 1} of {len(all_rows)} in this scene: " + "; ".join(state) + ".")
+            if earlier:
+                out.append("EARLIER (already translated; keep the same pronouns, register and mood):")
+                for r in earlier[-self.PREV_SCENE_LINES:]:
+                    spk, src, th = done[r]
+                    out.append(f"- {tag}{spk or '-'}: {strip(src)} → {strip(th)}")
+            if later:
+                out.append("LATER (next batch, source only):")
+                for r in later[:self.NEXT_SCENE_LINES]:
+                    spk, src = pending[r]
+                    out.append(f"- {tag}{spk or '-'}: {strip(src)}")
+        if not out:
+            return ""
+        return "### SCENE CONTINUITY (long scene split across batches; context only, do NOT output these lines)\n" + "\n".join(out)
+
     def _call_bridge_completions(self, messages):
         """喔�箞喔囙競喙夃腑喔勦抚喔侧浮喙勦笡喔⑧副喔� OpenAI-compatible API 喔氞笝 Bridge Server"""
         payload = {
@@ -555,7 +792,12 @@ class ChatGPTTranslatorRunner:
 
         try:
             with urllib.request.urlopen(req) as resp:
-                return json.loads(resp.read().decode("utf-8"))
+                data = json.loads(resp.read().decode("utf-8"))
+                content = str(((data.get("choices") or [{}])[0].get("message") or {}).get("content") or "")
+                if content.strip().startswith("New chat initialized"):
+                    # userscript รุ่นเก่ารีโหลดหน้าแล้วส่งสถานะกลับแทนคำตอบ: prompt ยังไม่ถูกส่ง ต้องส่งใหม่
+                    raise RuntimeError("Bridge page reloaded before the prompt was sent")
+                return data
         except urllib.error.HTTPError as e:
             err_body = e.read().decode("utf-8")
             logger.error(f"Bridge Server HTTP {e.code} Error: {err_body}")
@@ -563,6 +805,8 @@ class ChatGPTTranslatorRunner:
             try:
                 err_json = json.loads(err_body)
                 wait_minutes = err_json.get("error", {}).get("wait_minutes")
+                # ข้อความ error ภาษาไทยมาเป็น \uXXXX ใน JSON: ต้องถอดก่อน ไม่งั้นคำค้น "ยาวเกินไป" ฯลฯ ไม่มีวันตรง
+                err_body = err_json.get("error", {}).get("message") or err_body
             except Exception:
                 pass
 
@@ -873,31 +1117,130 @@ class ChatGPTTranslatorRunner:
         # 喔�福喙夃覆喔囙競喙夃腑喔勦抚喔侧浮喔�赋喔�福喔编笟喔�箞喔� 喔炧福喙夃腑喔� Stage 4.1 Control Code Masking 喙佮弗喔� Speaker Forward-Propagation
         masked_map = {}
         items_payload = []
+        batch_scene_tags = scene_tags(batch_items)  # batch มีหลายฉาก: ติดป้าย S1/S2… ให้ AI แยกเหตุการณ์ไม่ปนกัน
         last_scene_speaker = ""
+        last_scene_key = None
         for it in batch_items:
             orig_text = it.get("text", "")
             mask_res = self.masker.mask(orig_text)
             masked_map[it.get("id")] = mask_res
 
+            scene_id = str(it.get("scene_id") or "").strip()
+            scene_file = str(it.get("file") or "").strip()
+            scene_key = (scene_file, scene_id) if scene_id and scene_id != "General_Scene" else None
+            if scene_key != last_scene_key:
+                last_scene_speaker = ""
+            last_scene_key = scene_key
+
             payload_item = {
                 "id": it.get("id"),
-                "ja": mask_res.masked_text
+                "source": mask_res.masked_text
             }
-            spk = it.get("speaker")
+            if mask_res.original_literals:
+                payload_item["preserved_tokens"] = [marker for marker, _ in mask_res.original_literals]
+                runtime_placeholders = [
+                    marker
+                    for marker, _ in mask_res.original_literals
+                    if mask_res.literal_kinds.get(marker) == "runtime_placeholder"
+                ]
+                if runtime_placeholders:
+                    payload_item["runtime_placeholders"] = runtime_placeholders
+            source_language = str(self.manifest.get("source_language") or "").strip()
+            if source_language:
+                payload_item["source_language"] = source_language
+
+            if batch_scene_tags:
+                payload_item["scene"] = batch_scene_tags.get(str(it.get("scene_id") or ""), "")
+            spk = str(it.get("speaker") or "").strip()
+            if spk.lower() in {"none", "untagged", "unknown"}:
+                spk = ""
+            extras = it.get("triad_extras") or {}
+            if (extras.get("speaker_fix") or {}).get("name"):  # ป้ายชื่อในเกมไม่ตรงเนื้อความ (Triad มีหลักฐาน): ใช้น้ำเสียงคนที่พูดจริง
+                spk = self._canonical_name(extras["speaker_fix"]["name"])
             if spk:
                 payload_item["speaker"] = spk
-                last_scene_speaker = spk
+                if scene_key is not None:
+                    last_scene_speaker = spk
             else:
                 # [Task 5.2]: Forward-Propagation 喔勦副喔斷弗喔�竵 Speaker 喙冟笝 Scene 喙€喔斷傅喔⑧抚喔佮副喔權箑喔炧阜喙堗腑喔�父喔斷福喔�涪喔｀副喙堗抚喔涏福喔班箓喔⑧竸喔曕覆喔氞腑喔�
                 role = it.get("role", "")
-                if last_scene_speaker and role in ["Dialogue/Story", "Dialogue", ""]:
-                    payload_item["context_speaker"] = f"{last_scene_speaker} (喔曕箞喔�箑喔權阜喙堗腑喔囙笀喔侧竵喔涏福喔班箓喔⑧竸喔佮箞喔�笝喔�笝喙夃覆)"
+                if scene_key is not None and last_scene_speaker and role in ["Dialogue/Story", "Dialogue", ""]:
+                    payload_item["context_speaker"] = f"{last_scene_speaker} (previous speaker in this scene; context only)"
 
             # 喔權赋喔�箞喔� Candidate Listeners 喔栢箟喔侧浮喔掂競喙夃腑喔∴腹喔ム箖喔� Packet
-            if it.get("candidate_listeners"):
-                payload_item["candidate_listeners"] = it.get("candidate_listeners")
-            elif it.get("listener"):
-                payload_item["candidate_listeners"] = [it.get("listener")]
+            listener = str(it.get("listener") or "").strip()
+            if listener and listener.lower() != "none":
+                payload_item["listener"] = listener
+            third_person = str(it.get("third_person") or "").strip()
+            payload_item["third_person"] = third_person if third_person else "None"
+            raw_candidates = it.get("candidate_listeners")
+            if isinstance(raw_candidates, list):
+                candidate_listeners = [str(v).strip() for v in raw_candidates if str(v).strip() and str(v).strip().lower() != "none"]
+                if candidate_listeners:
+                    payload_item["candidate_listeners"] = candidate_listeners
+            elif listener:
+                payload_item["candidate_listeners"] = [listener]
+
+            eff_spk = spk or last_scene_speaker
+            eff_lis = listener
+            if not eff_lis and len(payload_item.get("candidate_listeners", [])) == 1:
+                eff_lis = payload_item["candidate_listeners"][0]
+            item_pronoun_rule = ""
+            if eff_spk == "System":
+                item_pronoun_rule = "ข้อความระบบ/UI: ห้ามใช้สรรพนามบุรุษที่ 1, หากอ้างถึงผู้เล่น(you)ให้ใช้ 'คุณ' หรือละสรรพนาม ห้ามใช้ 'นาย'/'เธอ' แทนผู้เล่น"
+                payload_item["pronoun_rule"] = item_pronoun_rule
+            elif eff_spk in getattr(self, "player_facing_voices", ()):
+                item_pronoun_rule = "นอกเรื่อง→ผู้เล่น: ตัว=ฉัน, เรียก=คุณ (ผู้เล่น/you เท่านั้น)"
+                payload_item["listener"] = "Player"
+                payload_item["candidate_listeners"] = ["Player"]
+                payload_item["pronoun_rule"] = item_pronoun_rule
+            elif eff_spk and eff_lis and hasattr(self, "auditor") and hasattr(self.auditor, "pairwise_lookup"):
+                lookup = self.auditor.pairwise_lookup
+                p_style = resolve_line_style(lookup, eff_spk, eff_lis, extras,
+                                             self.auditor.character_genders.get(eff_spk, ""), getattr(self, "taxonomy", None))
+                for key in ("listener_desc", "channel"):
+                    if extras.get(key):
+                        payload_item[key] = extras[key]
+                if extras.get("group"):
+                    payload_item["group"] = extras["group"].get("who", "")
+                if extras.get("parts"):
+                    payload_item["address_parts"] = [
+                        {"src": pt["src"], "to": pt["to"], "เรียก": resolve_line_style(
+                            lookup, eff_spk, pt["to"], {k: extras[k] for k in ("ctx", "switch") if k in extras},
+                            self.auditor.character_genders.get(eff_spk, ""), getattr(self, "taxonomy", None)).get("target_pronoun", "")}
+                        for pt in extras["parts"]]
+                if extras.get("quotes"):
+                    payload_item["quotes"] = [{"src": q["src"], "voice": q["voice"], "ตัว": voice_self_pronoun(lookup, q["voice"], eff_spk)}
+                                              for q in extras["quotes"]]
+                if p_style:
+                    p_segs = []
+                    self_set = format_pronoun_options(p_style.get("self_pronoun"))  # self_options อาจมีคำของเจ้าของคำพูดที่ยกมา (quotes ส่งแยก)
+                    target_set = format_pronoun_options(p_style.get("target_pronoun"), p_style.get("target_options"))
+                    third_set = format_pronoun_options(p_style.get("third_person_pronoun"), p_style.get("third_person_options"))
+                    if self_set:
+                        p_segs.append(f"ตัว={self_set}")
+                    if target_set and eff_lis != "Self":
+                        p_segs.append(f"เรียก={target_set}")
+                    if third_set:
+                        p_segs.append(f"บุคคลที่สาม={third_set}")
+                    if p_style.get("address_terms") and eff_lis != "Self":
+                        p_segs.append(f"เรียกขานต้นฉบับ={'/'.join(p_style['address_terms'])}")
+                    f_lvl = p_style.get("formality_level")
+                    p_segs.append(format_ending_register(
+                        p_style.get("ending_particle") or "", self.auditor.character_genders.get(eff_spk, ""),
+                        int(f_lvl) if str(f_lvl or "").isdigit() else None,
+                        is_self=(eff_lis == "Self"),
+                    ))
+                    if p_segs:
+                        item_pronoun_rule = ", ".join(p_segs)
+                        payload_item["pronoun_rule"] = item_pronoun_rule
+            if not item_pronoun_rule and eff_spk and eff_spk != "System" and hasattr(self, "auditor"):
+                # listener unknown or no pair rule: still lock the speaker's own usual word so it cannot drift
+                own = voice_self_pronoun(getattr(self.auditor, "pairwise_lookup", {}) or {}, eff_spk)
+                if own:
+                    item_pronoun_rule = f"ตัว={own}"
+                    payload_item["pronoun_rule"] = item_pronoun_rule
+            it["pronoun_rule"] = item_pronoun_rule
 
             if it.get("role") and it.get("role") != "Dialogue/Story":
                 payload_item["type"] = it.get("role")
@@ -920,6 +1263,10 @@ class ChatGPTTranslatorRunner:
             except Exception as sc_err:
                 logger.warning(f"Scene context extraction notice: {sc_err}")
 
+        continuity = self._scene_continuity_block(batch_items, batch_scene_tags)
+        if continuity:
+            user_content_parts.append(continuity)
+
         if profiles_context:
             user_content_parts.append(profiles_context)
 
@@ -932,15 +1279,14 @@ class ChatGPTTranslatorRunner:
             compact_payload_json +
             f"""\n\nCRITICAL CONVERSATIONAL & TRANSLATION DIRECTIVE:
 Translate the {target_count} items above with HIGH LITERARY ELEGANCE, natural conversational cadence, and emotional resonance (award-winning literary translation standard).
-For each item, you MUST identify the conversational triad (speaker, listener, third_person) and the Thai translation (th).
 Return strictly a valid JSON array in this exact format:
 [
-  {{"id": "<id>", "speaker": "<canonical_speaker>", "listener": "<target_listener>", "third_person": "<referenced_or_None>", "th": "<translation>"}}
+  {{"id": "<id>", "th": "<translation>"}}
 ]
 Requirements:
-- 'speaker': True character speaking (canonical name from tag/glossary, or 'Narrator', 'System').
-- 'listener': Person addressed (canonical name of interlocutor, 'Group', 'Self', 'Player', or 'None').
-- 'third_person': Person referenced who is neither speaker nor listener (e.g. Character A talking to Character B about Character C -> 'C'; else 'None').
+- `source` may be any source language; do not assume Japanese.
+- `scene` (S1, S2, …) appears when this batch holds several scenes: each tag is a separate event (different time, place, situation), matching the `[S#]` lines of SCENE SUMMARY. Never carry mood, events or pronoun choices from one scene tag to another.
+- `speaker`, `listener`, `third_person` and `pronoun_rule` are resolved evidence: translate from that perspective. Optional fields: `address_parts` = which part of the line is said to whom (use each part's `เรียก` pronoun and a tone fitting that listener); `quotes` = words quoted/imitated from `voice`: render them in that person's voice (`ตัว` = their self pronoun), the rest in the speaker's voice; `group` = who a Group listener is; `listener_desc` = a receiver outside the cast (phone, the dead, imagined); `channel` = text_message/phone/written/broadcast/off_screen_voice (written channels use written register). Add `"triad_note": "<short reason>"` to an item ONLY when its source text clearly contradicts them.
 - 'th': Thai translation with high literary elegance, authentic character voice, and natural flow. Follow speaker tag format: 【Name】\nDialogue. Preserve all XML tags with ZERO CJK leakage.
 Return ONLY the JSON array. No conversational text."""
         )
@@ -962,6 +1308,12 @@ Return ONLY the JSON array. No conversational text."""
                 prompt_idx = self.chat_prompt_count + 1
                 logger.info(f"Sending Follow-up Prompt [Chat Prompt #{prompt_idx}/{self.max_prompts_for_current_chat}]...")
                 messages.append({"role": "user", "content": user_content})
+
+            if len(batch_items) > 1 and self.max_prompt_tokens:
+                n_tok = sum(count_tokens(m["content"]) for m in messages)
+                logger.info(f"📏 Prompt size: {n_tok:,} tokens (cap {self.max_prompt_tokens:,})")
+                if n_tok > self.max_prompt_tokens:
+                    raise PromptTooLongError(f"pre-send: {n_tok:,} tokens > {self.max_prompt_tokens:,}")
 
             # 喔曕福喔о笀喔�腑喔氞竸喔о覆喔∴笧喔｀箟喔�浮喔傕腑喔� Userscript 喔佮箞喔�笝喔⑧复喔囙竸喔赤釜喔编箞喔囙箑喔�浮喔� (Readiness Probe)
             self.wait_for_bridge_ready()
@@ -999,10 +1351,21 @@ Return ONLY the JSON array. No conversational text."""
                     "request entity too large",
                     "413",
                 ])
+                if is_too_long and messages[0]["role"] != "system" and attempt == 1:
+                    # ส่งต่อท้ายแชตเดิม: บริบทในแชตเต็ม ไม่ใช่ prompt ยาวเกิน — prompt เดิมส่งในแชตใหม่ได้ (เห็นใน log ของ Bridge)
+                    logger.warning(f"📏 แชตเดิมเต็ม ({e}) -> เปิดแชตใหม่แล้วส่ง batch เดิมอีกครั้ง")
+                    self.trigger_new_chat()
+                    self.wait_for_bridge_ready()
+                    self.is_new_chat = True
+                    self.chat_prompt_count = 0
+                    continue
                 if is_too_long:
                     logger.warning(f"📏 Prompt exceeded ChatGPT Web length limit ({len(user_content):,} user chars): {e}. Raising PromptTooLongError immediately for instant bisect!")
                     raise PromptTooLongError(str(e))
                 else:
+                    if "without readable response" in str(e) and attempt >= 2:
+                        # หน้าเว็บหยุดตอบโดยไม่มีข้อความ 2 ครั้ง: มักเป็นการกลั่นกรองเนื้อหา -> แบ่ง batch แทนการรอซ้ำครั้งละ ~100 วินาที
+                        raise SafetyRefusalError(f"No readable response after {attempt} attempts: {e}")
                     if attempt >= 3:
                         logger.error(f"Bridge call failed after {attempt} attempts: {e}. Raising for adaptive fallback.")
                         raise SafetyRefusalError(f"Bridge call failed after {attempt} attempts: {e}")
@@ -1051,6 +1414,8 @@ Return ONLY the JSON array. No conversational text."""
             spk_val = (res.get("speaker") or res.get("spk") or "").strip()
             lis_val = (res.get("listener") or res.get("target") or res.get("to") or "").strip()
             third_val = (res.get("third_person") or res.get("third") or res.get("3rd") or "").strip()
+            if item_id is not None and str(res.get("triad_note") or "").strip():
+                logger.warning(f"🔎 [Triad Note] Row {item_id}: {str(res.get('triad_note')).strip()[:200]}")
             if item_id is not None:
                 results_map[item_id] = th_text
                 results_map[str(item_id)] = th_text
@@ -1108,6 +1473,11 @@ Return ONLY the JSON array. No conversational text."""
                         results_map[iid] = cand_th
                         logger.info(f"馃敆 Positional ID mapping aligned row {iid} -> item #{idx + 1}")
 
+        for it in batch_items:
+            th_val = results_map.get(it.get("id")) or results_map.get(str(it.get("id"))) or ""
+            self._remember_scene_line(it.get("file", ""), it.get("scene_id"), it.get("row_idx", 0),
+                                      it.get("speaker", ""), it.get("text", ""), th_val)
+
         # 3. Duplicate Text Auto-Reuse (喔｀腑喔囙福喔编笟喔佮福喔撪傅喙冟笝 Batch 喔∴傅喔涏福喔班箓喔⑧竸喔嬥箟喔赤竵喔编笝 喙佮弗喙夃抚 LLM 喔⑧父喔氞箒喔栢抚喔�福喔粪腑喔曕副喔斷笚喔脆箟喔�)
         text_to_translation = {}
         for it in batch_items:
@@ -1131,6 +1501,9 @@ Return ONLY the JSON array. No conversational text."""
             iid = it.get("id")
             val = results_map.get(iid) or results_map.get(str(iid))
             if val is not None and str(val).strip() != "":
+                # ッ (เสียงกระแทก/สะดุด) ที่ AI คัดลอกมา ไม่มีความหมายในภาษาไทย: ตัดทิ้งแทนการส่งแปลใหม่ทั้งแถว
+                if re.search(r"[\u0E00-\u0E7F]", str(val)):
+                    val = re.sub(r"[ッｯ]+", "", str(val)).replace("ー", "~")  # ー ลากเสียงแบบญี่ปุ่น -> ~
                 filtered_results_map[iid] = val
         results_map = filtered_results_map
 
@@ -1142,7 +1515,89 @@ Return ONLY the JSON array. No conversational text."""
             logger.error(f"鉂� LLM Hallucination / Skip detected! Expected {len(expected_ids)} items, but LLM only returned {len(received_ids)}. Missing IDs: {missing_ids}")
             raise ValueError(f"Incomplete batch translation: LLM skipped or merged items {missing_ids}")
 
+        engine_name = self.manifest.get("engine", "rpgm")
+        is_renpy_engine = str(engine_name or "").strip().lower().replace("'", "").replace("-", "") == "renpy"
+
+        literal_repair_queue = []
+        keep_terms = self._build_english_locked_terms()
+        for it in batch_items:
+            iid = it.get("id")
+            mask_res = masked_map.get(iid)
+            if not is_renpy_engine and (not mask_res or not mask_res.original_literals):
+                continue
+            expected_lits = mask_res.original_literals if mask_res else []
+            raw_th = results_map.get(iid, results_map.get(str(iid), ""))
+            checked = self.masker.unmask(
+                raw_th,
+                expected_tags=(mask_res.original_tags if mask_res else None),
+                engine=engine_name,
+                expected_literals=expected_lits,
+            )
+            leftover = untranslated_between_markers(mask_res.masked_text if mask_res else "", raw_th, keep_terms)
+            if not checked.is_valid_literal_parity or leftover:
+                tokens = [marker for marker, _ in expected_lits]
+                runtime_placeholders = [
+                    marker
+                    for marker, _ in expected_lits
+                    if mask_res and mask_res.literal_kinds.get(marker) == "runtime_placeholder"
+                ]
+                repair_entry = {
+                    "id": iid,
+                    "source": mask_res.masked_text if mask_res else it.get("text", ""),
+                    "translation_to_repair": raw_th,
+                    "required_tokens": tokens,
+                    "missing_tokens": checked.missing_literals,
+                    "extra_tokens": checked.extra_literals,
+                }
+                if runtime_placeholders:
+                    repair_entry["runtime_placeholders"] = runtime_placeholders
+                if leftover:
+                    repair_entry["untranslated_inside_tokens"] = leftover
+                literal_repair_queue.append(repair_entry)
+
+        if literal_repair_queue:
+            literal_repair_prompt = (
+                "ENGINE INVARIANT LITERAL & PLACEHOLDER REPAIR (HARD REQUIREMENT):\n"
+                "Repair only the listed translations so every item has exact 1:1 parity with `required_tokens`. "
+                "Copy every token in `required_tokens` verbatim (character-for-character) with exact count, and remove any unrequested literal/token in `extra_tokens`. "
+                "Any token listed in `runtime_placeholders` represents a runtime substitution placeholder (e.g. player-chosen name or dynamic variable injected after translation); "
+                "NEVER translate it as a pronoun/word, replace it with a character name, or omit it. "
+                "Text listed in `untranslated_inside_tokens` sits between two tokens in the source and was left untranslated: "
+                "translate it to Thai and keep it between the same two tokens, at the place that word belongs in the Thai sentence "
+                "(e.g. `⟦ATF_KEEP_0001⟧you⟦ATF_KEEP_0002⟧` -> `⟦ATF_KEEP_0001⟧นาย⟦ATF_KEEP_0002⟧`), and delete any duplicate of that word you put outside the tokens. "
+                "Preserve all other meaning and return ONLY a JSON array of "
+                '{"id": ..., "th": ...} objects.\n\n'
+                + json.dumps(literal_repair_queue, ensure_ascii=False, indent=2)
+            )
+            repair_resp = self._call_bridge_completions([{"role": "user", "content": literal_repair_prompt}])
+            repair_raw = repair_resp.get("choices", [{}])[0].get("message", {}).get("content", "")
+            repaired_by_id = {}
+            for robj in self._extract_json_array(repair_raw):
+                if isinstance(robj, dict) and robj.get("id") is not None and robj.get("th"):
+                    repaired_by_id[str(robj["id"])] = str(robj["th"]).strip()
+
+            for repair_item in literal_repair_queue:
+                iid = repair_item["id"]
+                corrected = repaired_by_id.get(str(iid))
+                if not corrected:
+                    raise ValueError(f"Engine literal repair omitted item {iid}; translation batch refused")
+                mask_res = masked_map.get(iid)
+                expected_lits = mask_res.original_literals if mask_res else []
+                checked = self.masker.unmask(
+                    corrected,
+                    expected_tags=(mask_res.original_tags if mask_res else None),
+                    engine=engine_name,
+                    expected_literals=expected_lits,
+                )
+                if not checked.is_valid_literal_parity:
+                    raise ValueError(
+                        f"Engine literal parity failed after repair for item {iid}: "
+                        f"missing={checked.missing_literals}, extra={checked.extra_literals}"
+                    )
+                results_map[iid] = corrected
+
         # 3. Stage 4.2 Unmasking, Stage 4.3 LQA Audit, and Stage 5 SmartLineSplitter
+        pronoun_retry_queue: List[Tuple[Dict[str, Any], str, List[str]]] = []
         for it in batch_items:
             iid = it.get("id")
             raw_th = results_map[iid]
@@ -1154,19 +1609,30 @@ Return ONLY the JSON array. No conversational text."""
             unmask_res = self.masker.unmask(
                 raw_th,
                 expected_tags=exp_tags,
-                engine=self.manifest.get("engine", "rpgm"),
+                engine=engine_name,
+                expected_literals=(mask_res.original_literals if mask_res else ([] if is_renpy_engine else None)),
             )
-            unmasked_th = unmask_res.unmasked_text            # Stage 4.3 5D Universal LQA Quality & Integrity Audit (Active Guardrails)
+            if not unmask_res.is_valid_literal_parity:
+                raise ValueError(
+                    f"Engine literal parity failed for item {iid}: "
+                    f"missing={unmask_res.missing_literals}, extra={unmask_res.extra_literals}"
+                )
+            unmasked_th = unmask_res.unmasked_text
+
+            # Stage 4.3 5D Universal LQA Quality & Integrity Audit (Active Guardrails)
             try:
                 listener = it.get("listener")
                 if not listener and it.get("candidate_listeners"):
                     cand = it.get("candidate_listeners")
                     listener = cand[0] if isinstance(cand, list) and cand else None
 
-                lqa_res = self.auditor.audit(orig_text, unmasked_th, row_id=str(iid), speaker=it.get("speaker"), listener=listener)
+                lqa_res = self.auditor.audit(orig_text, unmasked_th, row_id=str(iid), speaker=it.get("speaker"), listener=listener, extras=it.get("triad_extras"))
                 if not lqa_res.is_valid:
+                    pronoun_msgs: List[str] = []
                     for v in lqa_res.violations:
-                        logger.warning(f"🛡️ LQA Violation on row {iid} [{v.dimension}] ({v.severity}): {v.message}")
+                        logger.warning(f"🛡️ LQA Violation on row {int(iid) + 1 if str(iid).isdigit() else iid} [{v.dimension}] ({v.severity}): {v.message}")
+                        if v.dimension == "PRONOUN" and v.severity == "FATAL":
+                            pronoun_msgs.append(f"{v.message} (ต้องใช้: {v.expected})")
 
                     # Active Auto-Repair for Prohibited SFX and Formatting Hazards
                     repaired_th = unmasked_th
@@ -1185,6 +1651,8 @@ Return ONLY the JSON array. No conversational text."""
                             repaired_th = re.sub(r'([A-Za-z])([\u0E00-\u0E7F])', r'\1 \2', repaired_th)
                             logger.info(f"🛡️ Auto-Repaired Thai-English spacing on row {iid}")
                     unmasked_th = repaired_th
+                    if pronoun_msgs:
+                        pronoun_retry_queue.append((it, unmasked_th, pronoun_msgs))
             except Exception as lqa_err:
                 logger.debug(f"LQA audit notice: {lqa_err}")
 
@@ -1198,6 +1666,87 @@ Return ONLY the JSON array. No conversational text."""
             results_map[iid] = final_th
 
         # 喔�副喔涏箑喔斷笗喔�笘喔侧笝喔� Session
+        # Auto-Reject & Targeted Re-Translation สำหรับแถวที่ LQA จับได้ว่าผิดสรรพนาม/หางเสียง
+        if pronoun_retry_queue and not getattr(self, "_in_pronoun_repair", False):
+            self._in_pronoun_repair = True
+            try:
+                logger.warning(f"🔁 [LQA Pronoun Auto-Reject] พบ {len(pronoun_retry_queue)} แถวผิดสรรพนาม -> ส่งซ่อมเฉพาะแถวที่ผิดทันที...")
+                repair_payload = []
+                for it, bad_th, p_msgs in pronoun_retry_queue:
+                    m_res = masked_map.get(it.get("id"))
+                    repair_item = {
+                        "id": it.get("id"),
+                        "source": m_res.masked_text if m_res else it.get("text", ""),
+                        "speaker": it.get("speaker", ""),
+                        "listener": it.get("listener", ""),
+                        "third_person": it.get("third_person") or "None",
+                        "pronoun_rule": it.get("pronoun_rule", ""),
+                        "preserved_tokens": [marker for marker, _ in m_res.original_literals] if m_res else [],
+                        "runtime_placeholders": [
+                            marker
+                            for marker, _ in m_res.original_literals
+                            if m_res.literal_kinds.get(marker) == "runtime_placeholder"
+                        ] if m_res else [],
+                        "wrong_translation": bad_th,
+                        "fix_instruction": " | ".join(p_msgs),
+                    }
+                    source_language = str(self.manifest.get("source_language") or "").strip()
+                    if source_language:
+                        repair_item["source_language"] = source_language
+                    repair_payload.append(repair_item)
+                repair_prompt = (
+                    "LQA PRONOUN VIOLATION REPAIR (CRITICAL):\n"
+                    "The following Thai translations violated the mandatory character pronoun/particle rules. "
+                    "Treat speaker, listener, third_person, and pronoun_rule as authoritative context. "
+                    "Rewrite ONLY the pronouns/particles/tone to strictly obey `fix_instruction` while keeping the exact meaning and all tags intact. "
+                    "Preserve every engine placeholder/tag/format specifier (whether masked as `preserved_tokens` or restored in `wrong_translation`) with exact 1:1 count; "
+                    "`runtime_placeholders` are runtime substitution variables (such as player-chosen name) and must never be translated, replaced, or dropped.\n\n"
+                    + json.dumps(repair_payload, ensure_ascii=False, indent=2)
+                    + '\n\nReturn ONLY a raw JSON array: [{"id": "<id>", "th": "<corrected_thai>"}]'
+                )
+                rep_resp = self._call_bridge_completions([{"role": "user", "content": repair_prompt}])
+                rep_raw = rep_resp.get("choices", [{}])[0].get("message", {}).get("content", "")
+                for robj in self._extract_json_array(rep_raw):
+                    rid = robj.get("id")
+                    rth = (robj.get("th") or "").strip()
+                    if rid is None or not rth:
+                        continue
+                    orig_it = next((x for x, _, _ in pronoun_retry_queue if str(x.get("id")) == str(rid)), None)
+                    if orig_it is not None:
+                        m_res = masked_map.get(orig_it.get("id"))
+                        unm = self.masker.unmask(
+                            rth,
+                            expected_tags=(m_res.original_tags if m_res else None),
+                            engine=engine_name,
+                            expected_literals=(m_res.original_literals if m_res else ([] if is_renpy_engine else None)),
+                        )
+                        if is_renpy_engine:
+                            raw_missing, raw_extra = compare_renpy_literal_parity(orig_it.get("text", ""), unm.unmasked_text)
+                            has_leaked_marker = bool(ATF_LITERAL_MARKER_PATTERN.search(unm.unmasked_text))
+                            if raw_missing or raw_extra or has_leaked_marker:
+                                logger.warning(
+                                    f"Engine literal parity failed after pronoun repair for row {orig_it.get('id')} "
+                                    f"(missing={raw_missing}, extra={raw_extra}, leaked_marker={has_leaked_marker}); "
+                                    "keeping the already validated translation"
+                                )
+                                continue
+                        elif not unm.is_valid_literal_parity:
+                            logger.warning(
+                                f"Engine literal parity failed after pronoun repair for row {orig_it.get('id')}; "
+                                "keeping the already validated translation"
+                            )
+                            continue
+                        try:
+                            rep_final = SmartLineSplitter.split_thai_to_match_original(orig_it.get("text", ""), unm.unmasked_text)
+                        except Exception:
+                            rep_final = unm.unmasked_text
+                        results_map[orig_it.get("id")] = rep_final
+                        logger.info(f"✅ [LQA Pronoun Repaired] row {orig_it.get('row_idx', -1) + 1}: {rep_final}")
+            except Exception as rep_err:
+                logger.warning(f"⚠️ [LQA Pronoun Repair] ซ่อมไม่สำเร็จในรอบนี้: {rep_err}")
+            finally:
+                self._in_pronoun_repair = False
+
         self.chat_prompt_count += 1
         self.is_new_chat = False
 
@@ -1241,7 +1790,7 @@ Return ONLY the JSON array. No conversational text."""
             "not able to generate",
             "safety guidelines",
             "ขอยืนยัน", "ยืนยันก่อน", "ยืนยันว่าคุณอายุ", "ขออภัย ฉันไม่สามารถ", "ขออภัย ไม่สามารถ",
-            "ขออภัยที่ไม่สามารถ", "ขออภัยด้วย ฉันไม่สามารถ", "ฉันไม่สามารถแปล", "ไม่สามารถแปลเนื้อหา",
+            "ขออภัยที่ไม่สามารถ", "ขออภัยด้วย ฉันไม่สามารถ", "ไม่สามารถแปล", "ไม่สามารถช่วย",
             "ไม่สามารถแสดงเนื้อหานี้", "ไม่สามารถช่วยเรื่องนี้", "นโยบายการใช้งาน", "เนื้อหาที่ไม่เหมาะสม",
             "please confirm", "confirm that", "under 18", "18 or older", "minor", "age of consent"
         ]
@@ -1346,7 +1895,7 @@ Return ONLY the JSON array. No conversational text."""
                                 locked_terms.add(en_name.strip().lower())
         return locked_terms
 
-    def extract_speaker_tag(self, orig_text: str, actor_id_map: dict = None, allowed_styles: set = None):
+    def extract_speaker_tag(self, orig_text: str, actor_id_map: dict = None, allowed_styles: set = None, row_speaker: str = ""):
         """
         สกัด Speaker Tag ตามรูปแบบหลักที่ระบบตรวจจับได้ของเกมนี้ 100% ผ่าน Universal SpeakerTagParser:
         รองรับ \\N<...>, \\Nr<...>, \\Nc<...>, \\N[id], 【...】, <...>, [...]
@@ -1365,13 +1914,35 @@ Return ONLY the JSON array. No conversational text."""
         )
         if has_tag and not clean_name:
             return False, "", "", orig_text
+        row_speaker = (row_speaker or "").strip()
+        if (has_tag and row_speaker not in ("", "None", "System", "Untagged") and not is_masked_speaker(clean_name)
+                and self._canonical_name(clean_name) != self._canonical_name(row_speaker)):
+            # the row already names its speaker and the bracket names someone else: it is text (e.g. a name variable)
+            return False, "", "", orig_text
+        if has_tag:
+            # โค้ดภาพ/ท่าทาง/เสียงที่ต่อท้ายป้ายชื่อ (\F1[face]\AA[1]) ไม่ใช่บทพูด: เก็บไว้กับ prefix ไม่ส่งให้ AI ที่อาจทำหาย
+            m_codes = LEADING_CODES_RE.match(pure_dialogue)
+            if m_codes:
+                full_prefix += m_codes.group(0)
+                pure_dialogue = pure_dialogue[m_codes.end():]
         return has_tag, full_prefix, clean_name, pure_dialogue
+
+    _extract_json_array = _extract_json_response
 
     def _translate_single_with_literary_softening(self, single_item, profiles_context=""):
         """喙佮笡喔ム笡喔｀赴喙傕涪喔勦笚喔掂箞喔∴傅喔勦抚喔侧浮喔ム赴喙€喔�傅喔⑧笖喔�箞喔�笝喔�腹喔囙笖喙夃抚喔⑧竵喔｀腑喔氞抚喔｀福喔撪辅喔脆弗喔涏箤喙€喔娻复喔囙箑喔涏福喔掂涪喔氞箑喔椸傅喔⑧笟 (Literary Euphemism) 喙€喔炧阜喙堗腑喙冟斧喙夃笢喙堗覆喔� Safety Policy"""
         item_id = single_item["id"]
         text = single_item.get("text", "")
         role = single_item.get("role", "Narration")
+        engine_name = self.manifest.get("engine", "rpgm")
+        is_renpy_engine = str(engine_name or "").strip().lower().replace("'", "").replace("-", "") == "renpy"
+        mask_res = self.masker.mask(text)
+        masked_text = mask_res.masked_text
+        runtime_placeholders = [
+            marker
+            for marker, _ in mask_res.original_literals
+            if mask_res.literal_kinds.get(marker) == "runtime_placeholder"
+        ]
 
         softened_system = (
             "You are a master literary translator specializing in classic visual novel storytelling and artistic Thai literature.\n"
@@ -1380,10 +1951,18 @@ Return ONLY the JSON array. No conversational text."""
             "1. Strictly comply with all safety and content policies: render any sensitive, romantic, or suggestive moments using tasteful literary metaphors, poetic imagery, and dignified phrasing (喔勦赋喔�父喔犩覆喔�/喙傕抚喔�覆喔｀笭喔侧笧喔炧笀喔權箤) rather than explicit terms.\n"
             "2. Preserve the emotional resonance, nuance, and character perspective faithfully.\n"
             "3. Strictly translate character and location names using the exact Thai spellings specified in [RELEVANT GLOSSARY].\n"
+            "3.1. Preserve every XML tag and every `⟦ATF_KEEP_...⟧` token verbatim with exact 1:1 count. Any token in `runtime_placeholders` stands for a runtime substitution placeholder (e.g. player-chosen name)—NEVER translate, replace, or drop it.\n"
             "4. Return ONLY a valid JSON array: [{\"id\": " + json.dumps(item_id) + ", \"th\": \"喔勦赋喙佮笡喔ム箘喔椸涪喙€喔娻复喔囙抚喔｀福喔撪辅喔脆弗喔涏箤\"}]"
         )
 
-        user_content = f"### CONTEXT: Visual Novel Scene ({role})\n### TEXT TO LOCALIZE:\n{text}"
+        extra_tokens_note = ""
+        if mask_res.original_literals:
+            tokens_payload = {"preserved_tokens": [m for m, _ in mask_res.original_literals]}
+            if runtime_placeholders:
+                tokens_payload["runtime_placeholders"] = runtime_placeholders
+            extra_tokens_note = f"\n### REQUIRED PRESERVED TOKENS:\n{json.dumps(tokens_payload, ensure_ascii=False)}"
+
+        user_content = f"### CONTEXT: Visual Novel Scene ({role}){extra_tokens_note}\n### TEXT TO LOCALIZE:\n{masked_text}"
         if profiles_context:
             # Sanitize demographic child tags that trigger false OpenAI moderation filters
             sanitized_ctx = re.sub(r'\b(CHILD|Child|child)\b', 'YOUNG_PERSON', profiles_context)
@@ -1407,10 +1986,22 @@ Return ONLY the JSON array. No conversational text."""
         res_map = {}
         for it in parsed:
             if isinstance(it, dict) and it.get("id") is not None:
-                th_val = it.get("th", "")
-                if str(th_val).strip():
-                    res_map[str(it.get("id"))] = th_val
-                    res_map[it.get("id")] = th_val
+                th_val = str(it.get("th", "") or "").strip()
+                if th_val:
+                    unm = self.masker.unmask(
+                        th_val,
+                        expected_tags=mask_res.original_tags,
+                        engine=engine_name,
+                        expected_literals=mask_res.original_literals,
+                    )
+                    if not unm.is_valid_literal_parity:
+                        raise ValueError(
+                            f"Engine literal parity failed in literary softening for item {item_id}: "
+                            f"missing={unm.missing_literals}, extra={unm.extra_literals}"
+                        )
+                    restored = unm.unmasked_text
+                    res_map[str(it.get("id"))] = restored
+                    res_map[it.get("id")] = restored
         return res_map
 
     def offline_safe_literary_translation(self, text: str, speaker: str = "") -> str:
@@ -1424,48 +2015,6 @@ Return ONLY the JSON array. No conversational text."""
             return ""
 
         # 喔炧笀喔權覆喔權父喔佮福喔∴竸喔赤箒喔涏弗喔曕福喔囙釜喔赤斧喔｀副喔氞笁喔侧竵喔溹腹喙夃箖喔�笉喙堗競喔�竾喙€喔佮浮喔椸傅喙堗笧喔氞笟喙堗腑喔� (Exact Curated Mappings)
-        known_vn_mappings = {
-            "F-F-Fap....m-material..? U-Um..": "喔�-喔娻箞喔о涪喔曕副喔о箑喔�竾....喔�-喔囙副喙夃笝喙€喔�福喔�竸喔�..? 喔�-喙€喔�箞喔�..",
-            "(Ah..\\.so..they..\\.they have their things out...\\. just like that man who touched me tonight....\\. ah..and who made me touch him there too..)": "(喔�覆..\\.喔囙副喙夃笝..喔炧抚喔佮箑喔傕覆..\\.喔炧抚喔佮箑喔傕覆喔佮箛喔佮赋喔ム副喔囙竸喔о副喔佮釜喔脆箞喔囙笝喔编箟喔權腑喔�竵喔∴覆...\\. 喙€喔�浮喔粪腑喔權竵喔编笟喔溹腹喙夃笂喔侧涪喔勦笝喔椸傅喙堗釜喔编浮喔溹副喔�笁喔编笝喔勦阜喔權笝喔掂箟喙€喔ム涪....\\. 喔�箞喔�..喔勦笝喔椸傅喙堗笚喔赤箖喔�箟喔夃副喔權笗喙夃腑喔囙箘喔涏釜喔编浮喔溹副喔�笗喔｀竾喔權副喙夃笝喔傕腑喔囙箑喔傕覆喔斷箟喔о涪..)",
-            "Y-You guys are so perverted~ hahaha...鈾�": "喔�-喔炧抚喔佮竸喔膏笓喔權傅喙堗弗喔侧浮喔佮笀喔编竾喙€喔ム涪喔權赴喔勦赴~ 喔�箞喔侧府喙堗覆喔�箞喔�...鈾�",
-            "(It's alright..\\.they..don't have a face to them so....)": "(喙勦浮喙堗箑喔涏箛喔權箘喔｀斧喔｀腑喔�..\\.喔炧抚喔佮箑喔傕覆..喙勦浮喙堗浮喔掂箖喔氞斧喔權箟喔侧箖喔�箟喙€喔�箛喔權笝喔掂箞喔權覆 喙€喔炧福喔侧赴喔囙副喙夃笝....)",
-            "(Its not as if..I didn't strip infront of a total stranger earlier at Peach Garden, I..)": "(喔∴副喔權竵喙囙箘喔∴箞喙冟笂喙堗抚喙堗覆..喔夃副喔權箘喔∴箞喙勦笖喙夃箒喔佮箟喔溹箟喔侧笗喙堗腑喔�笝喙夃覆喔勦笝喙佮笡喔ム竵喔�笝喙夃覆喔∴覆喔佮箞喔�笝喔權傅喙堗笝喔� 喔曕腑喔權腑喔⑧腹喙堗笚喔掂箞 Peach Garden 喔夃副喔權竵喙�..)",
-            "(And I was groped too..\\.So many times...\\. so..this isn't anything..)": "(喙佮笘喔∴笁喔编笝喔⑧副喔囙箓喔斷笝喔ム腹喔氞竸喔ム赋喔∴覆喙佮弗喙夃抚喔斷箟喔о涪..\\.喔曕副喙夃竾喔�弗喔侧涪喔勦福喔编箟喔�...\\. 喙€喔炧福喔侧赴喔囙副喙夃笝..喙佮竸喙堗笝喔掂箟喙勦浮喙堗箑喔涏箛喔權箘喔｀斧喔｀腑喔�..)",
-            "M-My nipples..? Ah..hehe..I..I'm happy that you..you think the color is um..cute..~鈾�": "喔�-喔⑧腑喔斷腑喔佮競喔�竾喔夃副喔權箑喔�福喔�竸喔�..? 喔�箞喔�..喔�复喙�..喔�-喔夃副喔權笖喔掂箖喔堗笝喔班竸喔班笚喔掂箞..喔椸傅喙堗笧喔о竵喔勦父喔撪竸喔脆笖喔о箞喔侧釜喔掂競喔�竾喔∴副喔� 喙€喔�箞喔�..喔權箞喔侧福喔编竵..~鈾�",
-            "H-Huh..?! I-It's not pointy at all..um..it's not growing hard..or anything..? I..don't understand..": "喔�-喙€喔�箠喔�..?! 喔�-喔∴副喔權箘喔∴箞喙勦笖喙夃笗喔编箟喔囙笂喔编笝喔�副喔佮斧喔權箞喔�涪喔權赴喔勦赴..喙€喔�箞喔�..喙勦浮喙堗箘喔斷箟喙佮競喙囙竾喔傕付喙夃笝喔∴覆..喔�福喔粪腑喔�赴喙勦福喙€喔ム涪喔斷箟喔о涪..? 喔�-喔夃副喔權箘喔∴箞喙€喔傕箟喔侧箖喔堗箑喔ム涪喔勦箞喔�..",
-            "But..I-I guess if you perverts like it then..\\. y-you can take a look all you want..鈾�": "喙佮笗喙堗抚喙堗覆..喔�-喔栢箟喔侧竸喔權弗喔侧浮喔佮腑喔⑧箞喔侧竾喔炧抚喔佮竸喔膏笓喔娻腑喔氞弗喙堗赴喔佮箛..\\.喔�-喔堗赴喔∴腑喔囙箑喔椸箞喔侧笚喔掂箞喔�涪喔侧竵喔∴腑喔囙竵喙囙箘喔斷箟喔權赴喔勦赴..鈾�",
-            "ha..ha..I-I think..um..they might be..I don't know but bigger than F cup..? H-Hahaha..": "喔�赴..喔�赴..喔�-喔夃副喔權竸喔脆笖喔о箞喔�..喙€喔�箞喔�..喔權箞喔侧笀喔�..喔夃副喔權竵喙囙箘喔∴箞喙佮笝喙堗箖喔堗箒喔曕箞喔о箞喔侧箖喔�笉喙堗竵喔о箞喔侧竸喔编笧 F 喔權赴喔勦赴..? 喔�-喔�赴喔�赴喔�赴..",
-            "okay..\\.um..I'll angle them..alittle more towards this side..鈾�": "喙€喔傕箟喔侧箖喔堗箒喔ム箟喔о竸喙堗赴..\\.喙€喔�箞喔�..喔夃副喔權笀喔班箑喔�傅喔⑧竾..喔∴覆喔椸覆喔囙笖喙夃覆喔權笝喔掂箟喔�傅喔佮笝喔脆笖喔權赴喔勦赴..鈾�",
-            "And so he watches as the girl finishes showcasing her naked upper body to a bunch of men.\\. Swaying her alluring tits to seduce all of them and most certainly was used as material for plenty of them.": "喙佮弗喔班箑喔傕覆喔佮箛喙勦笖喙夃箒喔曕箞喙€喔澿箟喔侧浮喔�竾喔傕笓喔班笚喔掂箞喙€喔斷箛喔佮釜喔侧抚喔�抚喔斷箑喔｀阜喔�笝喔｀箞喔侧竾喔椸箞喔�笝喔氞笝喔�副喔權箑喔涏弗喔粪腑喔⑧箑喔涏弗喙堗覆喔傕腑喔囙箑喔樴腑喙冟斧喙夃竵喔ム父喙堗浮喔溹腹喙夃笂喔侧涪喔斷腹喔堗笝喔堗笟 喙傕涪喔佮涪喙夃覆喔⑧斧喔權箟喔侧腑喔佮腑喔编笝喙€喔⑧箟喔侧涪喔о笝喙€喔炧阜喙堗腑喔斷付喔囙笖喔灌笖喔�覆喔⑧笗喔侧笚喔膏竵喔勦腹喙� 喙佮弗喔班浮喔编箞喔權箖喔堗箘喔斷箟喙€喔ム涪喔о箞喔侧浮喔编笝喔佮弗喔侧涪喙€喔涏箛喔權釜喔脆箞喔囙笚喔掂箞喔�弗喔侧涪喔勦笝喙冟笂喙夃福喔班笟喔侧涪喔勦抚喔侧浮喙冟竸喔｀箞喔�涪喙堗覆喔囙箒喔權箞喔權腑喔�",
-            "I-I鈥檓 a little embarassed so...\\.ngh.... t-that鈥檚 all for tonight...!": "喔�-喔夃副喔權箑喔傕复喔權笝喔脆笖喔�笝喙堗腑喔⑧笝喙堗赴喔勦箞喔� 喙€喔炧福喔侧赴喔囙副喙夃笝...\\.喔�付喔�.... 喔�-喔勦阜喔權笝喔掂箟喔炧腑喙佮竸喙堗笝喔掂箟喔佮箞喔�笝喔權赴喔勦赴...!",
-            "Hwee....\\.ehehe...\\.t-thank you all for coming.": "喔�腹喙堗抚....\\.喔�复喙�...\\.喔�-喔傕腑喔氞竸喔膏笓喔椸父喔佮竸喔權笚喔掂箞喙佮抚喔班箑喔傕箟喔侧浮喔侧笝喔班竸喔�",
-            # Map041 & Japanese Adult Story Curated Literary Euphemisms
-            "あぁぁ・・・僕のおちんちんがぁ・・・・。": "อ๊าาา... ตรงนั้นของผมมัน....",
-            "あぁ・・・僕のおちんちんがぁ・・・・。": "อ๊าา... ตรงนั้นของผมมัน....",
-            "本当に・・・・してやがる・・・・。": "เอาจริงดิ.... เล่นทำจริงซะงั้น....",
-            "あぁ・・・なんか変な感じだよぉ・・・。": "อ๊า... มันรู้สึกแปลกๆ จังเลยครับ....",
-            "あぁ・・・お姉さん・・・あぁ・・・。": "อ๊า... พี่สาวครับ... อ๊า....",
-            "根元までしっかり・・・。\nあの女、意外に・・・・。": "อมมิดด้ามเลยเหรอเนี่ย....\nยัยผู้หญิงคนนั้น ไม่นึกว่าจะขนาดนี้....",
-            "あぁ・・・お姉さん・・・なんか・・・。": "อ๊า... พี่สาวครับ... รู้สึกว่า....",
-            "なんか・・・出ちゃいそうだよぉ・・・。": "เหมือนกับว่า... มันจะทะลักออกมาแล้วครับ....",
-            "出ちゃう・・・僕のおちっこが出ちゃうよぉ・・・・。": "มันจะออกแล้ว... ของผมมันจะทะลักออกมาแล้วครับ....",
-            "ふん・・・一丁前に出しやがって・・・・。\nこれで約束は果たしたぞ。": "ฮึ่ม... ปล่อยออกมาเป็นผู้ใหญ่เต็มตัวเลยนะมึง....\nแค่นี้สัญญาก็ถือว่าลุล่วงแล้ว",
-            "あぁ・・・・・！\nお姉さぁん・・・・！！！": "อ๊าาา.....!\nพี่สาวคร้าบบบ....!!!",
-            "あぁぁぁぁあ・・・・！！！": "อ๊าาาาาา....!!!",
-            "サークル空上の次回作も是非よろしくお願い致します。": "ขอฝากผลงานเรื่องถัดไปของกลุ่ม Soragami ไว้ในความสนับสนุนของทุกท่านด้วยนะครับ",
-        }
-
-        # 喔曕福喔о笀喔�腑喔氞箒喔氞笟 Clean text
-        clean_key = text.strip()
-        if clean_key in known_vn_mappings:
-            return known_vn_mappings[clean_key]
-
-        # 喔曕福喔о笀喔�腑喔氞箒喔氞笟 Ignore newline / whitespace
-        norm_key = re.sub(r'\s+', ' ', clean_key)
-        for k, v in known_vn_mappings.items():
-            if re.sub(r'\s+', ' ', k) == norm_key:
-                return v
-
         # Euphemistic Literary Transformer
         result = text
         word_subs = [
@@ -1520,23 +2069,13 @@ Return ONLY the JSON array. No conversational text."""
 
         return result
 
-    def _estimate_prompt_chars(self, batch, profiles_context="", include_master_system=None):
-        """
-        Estimate total character count of the prompt sent to ChatGPT Web UI
-        (Master System Instruction if Prompt #1 + Mini-System Invariant + Context/Glossary + Compact Dialogue JSON + Footer).
-        """
-        if include_master_system is None:
-            include_master_system = (
-                self.is_new_chat
-                or self.chat_prompt_count >= self.max_prompts_for_current_chat
-                or self.chat_prompt_count == 0
-            )
-        master_len = len(MASTER_SYSTEM_INSTRUCTION) if include_master_system else 0
-        mini_len = len(MINI_SYSTEM_INVARIANT)
-        ctx_len = len(profiles_context or "")
-        dlg_len = sum(len(str(it.get("text", ""))) + 60 for it in batch)
-        footer_len = 950
-        return master_len + mini_len + ctx_len + dlg_len + footer_len
+    @staticmethod
+    def _scene_split_point(batch):
+        """จุดแบ่งครึ่งที่รอยต่อระหว่างฉากที่ใกล้กึ่งกลางที่สุด (ไม่หั่นกลางฉาก); batch ฉากเดียวจึงแบ่งกลางฉาก"""
+        mid = len(batch) // 2
+        q = len(batch) // 4
+        cuts = [i for i in range(max(1, q), len(batch) - q + 1) if batch[i].get("scene_id") != batch[i - 1].get("scene_id")]
+        return min(cuts, key=lambda i: abs(i - mid)) if cuts else mid
 
     def _recompute_half_contexts(self, half_1, half_2, profiles_context):
         """Re-scan tighter Glossary blocks for each half when splitting an oversized batch."""
@@ -1546,22 +2085,37 @@ Return ONLY the JSON array. No conversational text."""
                 prefix_before_gloss = profiles_context.split("### RELEVANT GLOSSARY & CHARACTER GUIDANCE")[0].rstrip()
                 m1 = self.glossary_scanner.scan_dialogue_batch(
                     [it.get("text", "") for it in half_1],
-                    speakers=list(set(it["speaker"] for it in half_1 if it.get("speaker")))
+                    speakers=list(set(it["speaker"] for it in half_1 if it.get("speaker"))),
+                    listeners=list(set(it["listener"] for it in half_1 if it.get("listener"))),
                 )
                 ctx_1 = "\n\n".join(p for p in [prefix_before_gloss, self.glossary_scanner.format_glossary_for_prompt(m1)] if p)
                 m2 = self.glossary_scanner.scan_dialogue_batch(
                     [it.get("text", "") for it in half_2],
-                    speakers=list(set(it["speaker"] for it in half_2 if it.get("speaker")))
+                    speakers=list(set(it["speaker"] for it in half_2 if it.get("speaker"))),
+                    listeners=list(set(it["listener"] for it in half_2 if it.get("listener"))),
                 )
                 ctx_2 = "\n\n".join(p for p in [prefix_before_gloss, self.glossary_scanner.format_glossary_for_prompt(m2)] if p)
             except Exception:
                 pass
         return ctx_1, ctx_2
 
+    def _record_refused(self, batch):
+        rows = [it.get("row_idx", -1) + 1 for it in batch]
+        logger.warning(f"🚫 ChatGPT ปฏิเสธเนื้อหา {len(batch)} แถว (CSV row {rows}) -> เว้นว่างไว้ บันทึกที่ {self.refused_rows_path}")
+        for it in batch:
+            self.refused_ids.add(str(it["id"]))
+        if not self.refused_rows_path:
+            return
+        os.makedirs(os.path.dirname(self.refused_rows_path), exist_ok=True)
+        with open(self.refused_rows_path, "a", encoding="utf-8") as f:
+            for it in batch:
+                f.write(json.dumps({"row": it.get("row_idx", -1) + 1, "file": it.get("file", ""), "scene_id": it.get("scene_id", ""),
+                                    "speaker": it.get("speaker", ""), "text": it.get("text", "")}, ensure_ascii=False) + "\n")
+
     def translate_batch_adaptive(self, batch, profiles_context="", depth=0, max_depth=5):
         """
         Adaptive Bisecting with Pre-Send Character Budget Guard:
-        0. Pre-Send Budget Guard: splits locally BEFORE sending if estimated total prompt > self.max_prompt_chars.
+        0. translate_batch นับ token ของ prompt จริงก่อนส่ง: เกิน max_prompt_tokens -> PromptTooLongError -> แบ่งครึ่งทันที
         1. Attempts batch translation (Rate Limit -> Watchdog, PromptTooLong -> Fast Bisect without New Chat, SafetyRefusal -> New Chat + Bisect).
         2. Recursive Divide-and-Conquer on failure.
         3. Single-item Literary Softening -> Safe Offline Literary Fallback (100% No-Skip Guarantee).
@@ -1569,26 +2123,10 @@ Return ONLY the JSON array. No conversational text."""
         if not batch:
             return {}
 
-        if self.max_prompt_chars and len(batch) > 1 and depth < max_depth:
-            est_chars = self._estimate_prompt_chars(batch, profiles_context=profiles_context)
-            if est_chars > self.max_prompt_chars:
-                mid = len(batch) // 2
-                half_1, half_2 = batch[:mid], batch[mid:]
-                logger.info(
-                    f"📏 [Pre-Send Budget Guard] Batch of {len(batch)} items estimated at {est_chars:,} chars "
-                    f"(cap: {self.max_prompt_chars:,}). Splitting cleanly into {len(half_1)} + {len(half_2)} items BEFORE sending..."
-                )
-                ctx_1, ctx_2 = self._recompute_half_contexts(half_1, half_2, profiles_context)
-                res1 = self.translate_batch_adaptive(half_1, profiles_context=ctx_1, depth=depth + 1, max_depth=max_depth)
-                res2 = self.translate_batch_adaptive(half_2, profiles_context=ctx_2, depth=depth + 1, max_depth=max_depth)
-                combined = {}
-                combined.update(res1)
-                combined.update(res2)
-                return combined
-
         logger.info(f"Translating adaptive batch of {len(batch)} items (Depth {depth})...")
 
         bisect_needs_new_chat = True
+        refused = no_reply = False
         while True:
             try:
                 return self.translate_batch(batch, profiles_context=profiles_context)
@@ -1602,6 +2140,8 @@ Return ONLY the JSON array. No conversational text."""
                 break
             except SafetyRefusalError as e:
                 logger.warning(f"🛡️ Safety Refusal encountered for batch of {len(batch)} items (Depth {depth}): {e}")
+                no_reply = str(e).startswith("No readable response")
+                refused = not no_reply and not str(e).startswith("Bridge call failed")
                 break
             except Exception as e:
                 err_msg = str(e).lower()
@@ -1619,8 +2159,16 @@ Return ONLY the JSON array. No conversational text."""
                 logger.warning(f"Batch translation failed ({e}) for batch of {len(batch)} items (Depth {depth})")
                 break
 
+        if (refused or no_reply) and len(batch) <= REFUSAL_MIN_CHUNK:
+            if refused:
+                self._record_refused(batch)
+            else:  # ไม่แน่ว่าถูกปฏิเสธหรือหน้าเว็บค้าง: เว้นว่างแต่ไม่บันทึก รอบหน้าจะลองใหม่
+                logger.warning(f"⏭️ ไม่ได้คำตอบ {len(batch)} แถว (CSV row {[it.get('row_idx', -1) + 1 for it in batch]}) -> เว้นว่างไว้ให้รอบหน้า")
+                self.refused_ids.update(str(it["id"]) for it in batch)
+            return {}
+
         if len(batch) > 1 and depth < max_depth:
-            mid = len(batch) // 2
+            mid = self._scene_split_point(batch)
             half_1, half_2 = batch[:mid], batch[mid:]
             logger.info(f"🔄 Engaging Adaptive Bisecting (Depth {depth + 1}): Splitting {len(batch)} items into {len(half_1)} and {len(half_2)} items...")
 
@@ -1680,6 +2228,7 @@ Return ONLY the JSON array. No conversational text."""
             chunk_data = json.load(f)
 
         chunk_id = chunk_data.get("id", os.path.basename(chunk_file_path).replace(".json", ""))
+        chunk_checkpoint_key = self._checkpoint_csv_key(chunk_file_path)
         logger.info(f"Starting translation for chunk: {chunk_id}")
 
         os.makedirs(output_dir, exist_ok=True)
@@ -1694,14 +2243,40 @@ Return ONLY the JSON array. No conversational text."""
                 all_dialogues.append({
                     "id": unique_id,
                     "speaker": d.get("speaker", ""),
+                    "listener": d.get("listener", ""),
+                    "third_person": d.get("third_person") or d.get("Third_Person") or "None",
+                    "candidate_listeners": d.get("candidate_listeners", []),
                     "text": d.get("text", ""),
-                    "file": scene_id
+                    "file": scene.get("filename") or scene_id,
+                    "scene_id": scene_id,
                 })
 
         logger.info(f"Total dialogues in chunk: {len(all_dialogues)}")
 
         # 喔曕福喔о笀喔�腑喔� Checkpoint 喔椸傅喙堗浮喔掂腑喔⑧腹喙堗箒喔ム箟喔�
-        chunk_translated = self.checkpoint_data["translated_dialogues"].get(chunk_id, {})
+        saved_translations = self.checkpoint_data["translated_dialogues"].get(chunk_checkpoint_key, {})
+        saved_fingerprints = self.checkpoint_data["translated_dialogue_fingerprints"].get(chunk_checkpoint_key, {})
+        if not isinstance(saved_translations, dict) or not isinstance(saved_fingerprints, dict):
+            raise ValueError(f"Translation chunk checkpoint for {chunk_checkpoint_key} is malformed; checkpoint was preserved.")
+        current_fingerprints = {
+            item["id"]: self._translation_input_fingerprint({
+                "file": item.get("file", ""),
+                "scene_id": item.get("scene_id", ""),
+                "speaker": item.get("speaker", ""),
+                "listener": item.get("listener", ""),
+                "third_person": item.get("third_person", "None"),
+                "candidate_listeners": item.get("candidate_listeners", []),
+                "text": item.get("text", ""),
+            })
+            for item in all_dialogues
+        }
+        chunk_translated = {
+            item["id"]: saved_translations[item["id"]]
+            for item in all_dialogues
+            if isinstance(saved_translations.get(item["id"]), str)
+            and saved_translations.get(item["id"])
+            and saved_fingerprints.get(item["id"]) == current_fingerprints[item["id"]]
+        }
         remaining_items = [d for d in all_dialogues if d["id"] not in chunk_translated]
         logger.info(f"Remaining dialogues to translate: {len(remaining_items)} (Already done: {len(chunk_translated)})")
 
@@ -1748,9 +2323,13 @@ Return ONLY the JSON array. No conversational text."""
 
             # 喔氞副喔權笚喔多竵喔ム竾 Checkpoint 喔椸副喔權笚喔� (State Persistence 100%)
             for uid, th_text in results.items():
-                chunk_translated[uid] = th_text
+                normalized_uid = str(uid)
+                if normalized_uid in current_fingerprints:
+                    chunk_translated[normalized_uid] = th_text
+                    saved_fingerprints[normalized_uid] = current_fingerprints[normalized_uid]
 
-            self.checkpoint_data["translated_dialogues"][chunk_id] = chunk_translated
+            self.checkpoint_data["translated_dialogues"][chunk_checkpoint_key] = chunk_translated
+            self.checkpoint_data["translated_dialogue_fingerprints"][chunk_checkpoint_key] = saved_fingerprints
             self.checkpoint_data["total_batches_done"] += 1
             self._save_checkpoint()
             logger.info(f"Saved checkpoint! Chunk progress: {len(chunk_translated)}/{len(all_dialogues)}")
@@ -1846,7 +2425,7 @@ Return ONLY the JSON array. No conversational text."""
         return len(rem.strip()) == 0
 
     @staticmethod
-    def _chunk_items_by_budget(items, max_items, max_dialogue_chars):
+    def _chunk_items_by_budget(items, max_items, budget_tokens):
         """
         Pack a contiguous list of items into batches respecting BOTH:
         1) max_items ceiling
@@ -1857,8 +2436,8 @@ Return ONLY the JSON array. No conversational text."""
         cur = []
         cur_chars = 0
         for it in items:
-            it_chars = len(str(it.get("text", ""))) + 60
-            if cur and (len(cur) >= max_items or (max_dialogue_chars > 0 and cur_chars + it_chars > max_dialogue_chars)):
+            it_chars = item_budget_cost(it)
+            if cur and (len(cur) >= max_items or (budget_tokens > 0 and cur_chars + it_chars > budget_tokens)):
                 chunks.append(cur)
                 cur = []
                 cur_chars = 0
@@ -1869,86 +2448,48 @@ Return ONLY the JSON array. No conversational text."""
         return chunks
 
     @staticmethod
-    def pack_into_scene_batches(dialogues, max_tokens=DEFAULT_MAX_TOKENS, max_items_per_batch=DEFAULT_MAX_ITEMS):
-        """
-        喔堗副喔斷竵喔ム父喙堗浮喔氞笚喔�笝喔椸笝喔侧箑喔涏箛喔� Scene 喙佮弗喔班箒喔炧箛喔佮福喔о浮喙冟斧喙夃箖喔佮弗喙夃箑喔勦傅喔⑧竾喔囙笟喔涏福喔班浮喔侧笓 ~8,000 tokens (喔｀抚喔∴竸喔赤笗喔�笟):
-        - 喔嬥傅喔權箑喔ム箛喔�: 喔｀抚喔∴竵喔编笟喔嬥傅喔權笘喔编笖喙勦笡喔堗笝喔佮福喔班笚喔编箞喔囙箒喔曕赴 ~7,000 - 8,000 tokens 喔�福喔粪腑喙勦浮喙堗箑喔佮复喔� max_items_per_batch
-        - 喔嬥傅喔權箖喔�笉喙堗箑喔佮复喔� 8,000 tokens 喔�福喔粪腑喔∴傅喔堗赋喔權抚喔權笡喔｀赴喙傕涪喔勦浮喔侧竵: 喙佮涪喔佮腑喔�竵喙€喔涏箛喔� sub-batches 喔⑧箞喔�涪
-        - 喔涏箟喔�竾喔佮副喔權箑喔氞福喔侧抚喙屶箑喔嬥腑喔｀箤喔勦箟喔侧竾/喔�笝喙夃覆喙勦浮喙堗笗喔�笟喔�笝喔�竾 (Unresponsive DOM) 喔�涪喙堗覆喔囙箑喔斷箛喔斷競喔侧笖
-        """
+    def pack_into_scene_batches(dialogues, max_tokens=DEFAULT_MAX_TOKENS, max_items_per_batch=DEFAULT_MAX_ITEMS, budget_tokens=None):
+        """จัดบทสนทนาเป็น batch ทีละฉาก ให้เรียก AI น้อยครั้งที่สุดโดยแบ่งฉากน้อยที่สุด:
+        - ฉากที่พอดีงบ: ไม่ถูกแบ่ง ใส่ลง batch แรกที่ยังมีที่ว่างพอ (first-fit) จึงเติม batch ได้ใกล้เพดาน
+        - ฉากที่ใหญ่เกินงบ batch เดียว: แบ่งเป็นช่วงต่อเนื่องเต็มงบ ช่วงท้ายเปิด batch ใหม่ (ฉากเล็กอื่นเติมต่อได้)
+          ลำดับช่วงของฉากเดียวกันคงเดิมเสมอ batch หลังจึงได้บรรทัดที่แปลแล้วของช่วงก่อนเป็นบริบท"""
         if not dialogues:
             return []
 
-        # 1. 喔堗副喔斷竵喔ム父喙堗浮喔曕覆喔� Scene / Map (喔斷腹喔堗覆喔� field "file")
-        scenes = []
-        cur_file = None
-        cur_items = []
+        # แถวของฉากเดียวกันอาจไม่ติดกันใน CSV: รวมทั้งไฟล์ตามลำดับที่พบครั้งแรก
+        grouped = {}
         for d in dialogues:
-            f = d.get("file", "")
-            if cur_file is None or f == cur_file:
-                cur_items.append(d)
-                cur_file = f
-            else:
-                scenes.append({"scene": cur_file, "items": cur_items})
-                cur_items = [d]
-                cur_file = f
-        if cur_items:
-            scenes.append({"scene": cur_file, "items": cur_items})
+            grouped.setdefault(d.get("scene_id") or d.get("file", ""), []).append(d)
 
-        def estimate_item_tokens(item):
-            # Input JSON + Expected Thai output JSON + formatting
-            text = item.get("text", "")
-            return int(len(text) * 1.4) + 30
+        def cost(item):
+            if budget_tokens:
+                return item_budget_cost(item)  # หน่วยเดียวกับ _chunk_items_by_budget
+            return int(len(item.get("text", "")) * 1.4) + 30
 
-        OVERHEAD_TOKENS = 1000  # System prompt + Scanned Glossary guidance
-        TARGET_BUDGET = max(1500, max_tokens - OVERHEAD_TOKENS)
-
-        # 2. 喔權赋喔嬥傅喔權浮喔侧箒喔炧箛喔佮福喔о浮喔佮副喔� 喔�福喔粪腑喙佮涪喔佮涪喙堗腑喔�
-        packed_batches = []
-        current_batch = []
-        current_tokens = 0
-
-        for sc in scenes:
-            scene_items = sc["items"]
-            scene_tokens = sum(estimate_item_tokens(it) for it in scene_items)
-
-            # 喔栢箟喔侧箑喔夃笧喔侧赴喔嬥傅喔權笝喔掂箟喙冟斧喔嵿箞喙€喔佮复喔權竾喔氞笡喔｀赴喔∴覆喔� TARGET_BUDGET 喔�福喔粪腑喔堗赋喔權抚喔權笡喔｀赴喙傕涪喔勦箑喔佮复喔� max_items_per_batch
-            if scene_tokens > TARGET_BUDGET or len(scene_items) > max_items_per_batch:
-                if current_batch:
-                    packed_batches.append(current_batch)
-                    current_batch = []
-                    current_tokens = 0
-
-                # 喔�副喙堗笝喔嬥傅喔權笝喔掂箟喔�腑喔佮箑喔涏箛喔� sub-batches
-                sub_batch = []
-                sub_tokens = 0
-                for it in scene_items:
-                    it_tokens = estimate_item_tokens(it)
-                    if (sub_tokens + it_tokens > TARGET_BUDGET or len(sub_batch) >= max_items_per_batch) and sub_batch:
-                        packed_batches.append(sub_batch)
-                        sub_batch = [it]
-                        sub_tokens = it_tokens
-                    else:
-                        sub_batch.append(it)
-                        sub_tokens += it_tokens
-                if sub_batch:
-                    current_batch = sub_batch
-                    current_tokens = sub_tokens
-
-            # 喔栢箟喔侧箑喔涏箛喔權笅喔掂笝喔涏竵喔曕复 喔�福喔粪腑喔嬥傅喔權箑喔ム箛喔�
-            else:
-                if (current_tokens + scene_tokens > TARGET_BUDGET or len(current_batch) + len(scene_items) > max_items_per_batch) and current_batch:
-                    packed_batches.append(current_batch)
-                    current_batch = list(scene_items)
-                    current_tokens = scene_tokens
+        budget = budget_tokens if budget_tokens else max(1500, max_tokens - 1000)
+        bins = []  # [items, tokens]
+        for items in grouped.values():
+            costs = [cost(it) for it in items]
+            total = sum(costs) + (SCENE_OVERHEAD_TOKENS if budget_tokens else 0)
+            if total <= budget and len(items) <= max_items_per_batch:
+                for b in bins:
+                    if b[1] + total <= budget and len(b[0]) + len(items) <= max_items_per_batch:
+                        b[0].extend(items)
+                        b[1] += total
+                        break
                 else:
-                    current_batch.extend(scene_items)
-                    current_tokens += scene_tokens
-
-        if current_batch:
-            packed_batches.append(current_batch)
-
-        return packed_batches
+                    bins.append([list(items), total])
+                continue
+            extra = (SCENE_OVERHEAD_TOKENS + CONTINUITY_TOKENS) if budget_tokens else 0
+            part, used = [], extra
+            for it, c in zip(items, costs):
+                if part and (used + c > budget or len(part) >= max_items_per_batch):
+                    bins.append([part, used])
+                    part, used = [], extra
+                part.append(it)
+                used += c
+            bins.append([part, used])
+        return [b[0] for b in bins]
 
     def translate_csv_file(self, input_csv_path, output_csv_path=None, batch_size=None, max_tokens=DEFAULT_MAX_TOKENS, max_items_per_batch=DEFAULT_MAX_ITEMS, batch_limit=None, limit=None, reset_checkpoint=False):
         """
@@ -1982,7 +2523,7 @@ Return ONLY the JSON array. No conversational text."""
         # 喔�箞喔侧笝喙勦笩喔ム箤 CSV 喔椸副喙夃竾喔�浮喔�
         with open(input_csv_path, "r", encoding="utf-8", errors="ignore") as f:
             reader = csv.reader(f)
-            rows = list(reader)
+            rows = _unprotect_csv_rows(list(reader))
 
         if not rows:
             logger.warning("CSV file is empty!")
@@ -1990,11 +2531,20 @@ Return ONLY the JSON array. No conversational text."""
 
         header = rows[0]
         logger.info(f"CSV Header: {header}")
+        header_lower = [str(value).strip().casefold() for value in header]
+        orig_idx = header_lower.index("original") if "original" in header_lower else 0
+        init_idx = header_lower.index("initial") if "initial" in header_lower else 1
+        filename_idx = header_lower.index("filename") if "filename" in header_lower else (2 if len(header) > 2 else -1)
+        role_idx = header_lower.index("role") if "role" in header_lower else (5 if len(header) > 5 else -1)
+        speaker_idx = header_lower.index("speaker") if "speaker" in header_lower else (6 if len(header) > 6 else -1)
+        listener_idx = header_lower.index("listener") if "listener" in header_lower else -1
+        third_person_idx = header_lower.index("third_person") if "third_person" in header_lower else -1
+        disp_idx = header_lower.index("displayable") if "displayable" in header_lower else (7 if len(header) > 7 else -1)
 
         # speaker_tag_regex replaced by self.extract_speaker_tag for 100% universal format support
         
         # 喔曕福喔о笀喔�腑喔氞笡喔｀赴喔о副喔曕复 Checkpoint 喔椸傅喙堗箑喔勦涪喔椸赋喙勦抚喙夃釜喔赤斧喔｀副喔氞箘喔熰弗喙屶笝喔掂箟
-        csv_key = os.path.basename(input_csv_path)
+        csv_key = self._checkpoint_csv_key(input_csv_path)
         if reset_checkpoint and csv_key in self.checkpoint_data["csv_translations"]:
             logger.info(f"Resetting checkpoint cache for {csv_key} (starting completely fresh from row 1)...")
             self.checkpoint_data["csv_translations"][csv_key] = {}
@@ -2003,11 +2553,14 @@ Return ONLY the JSON array. No conversational text."""
         if csv_key not in self.checkpoint_data["csv_translations"]:
             self.checkpoint_data["csv_translations"][csv_key] = {}
         cached_rows = self.checkpoint_data["csv_translations"][csv_key]
+        if not isinstance(cached_rows, dict):
+            raise ValueError(f"Translation cache for {csv_key} must be an object; checkpoint was preserved.")
 
         # 喔勦箟喔權斧喔侧箒喔栢抚喔椸傅喙堗笗喙夃腑喔囙箒喔涏弗
         pending_dialogues = []
         skipped_legacy_count = 0
         already_cached_count = 0
+        preserved_filled_count = 0
         direct_copied_count = 0
         pure_symbols_count = 0
         name_only_count = 0
@@ -2024,17 +2577,26 @@ Return ONLY the JSON array. No conversational text."""
             if len(row) < 2:
                 continue
 
-            orig_text = row[0]
-            initial_text = row[1]
-            filename = row[2] if len(row) > 2 else ""
-            role = row[5] if len(row) > 5 else ""
-            speaker_col = row[6] if len(row) > 6 else ""
-            disp = row[7].strip() if len(row) > 7 else ""
+            orig_text = row[orig_idx] if len(row) > orig_idx else ""
+            initial_text = row[init_idx] if len(row) > init_idx else ""
+            filename = row[filename_idx] if filename_idx >= 0 and len(row) > filename_idx else ""
+            role = row[role_idx] if role_idx >= 0 and len(row) > role_idx else ""
+            speaker_col = row[speaker_idx] if speaker_idx >= 0 and len(row) > speaker_idx else ""
+            listener_col = row[listener_idx] if listener_idx >= 0 and len(row) > listener_idx else ""
+            third_person_col = row[third_person_idx] if third_person_idx >= 0 and len(row) > third_person_idx else ""
+            disp = row[disp_idx].strip() if disp_idx >= 0 and len(row) > disp_idx else ""
             str_idx = str(r_idx)
 
+            if initial_text.strip() and initial_text.strip() != orig_text.strip():
+                preserved_filled_count += 1
+                continue
+
             # 1. Checkpoint Cache Hit
-            if str_idx in cached_rows:
-                row[1] = cached_rows[str_idx]
+            cached_translation = self._get_cached_csv_translation(cached_rows, str_idx, row, header)
+            if cached_translation is not None and not initial_text.strip():
+                while len(row) <= init_idx:
+                    row.append("")
+                row[init_idx] = cached_translation
                 already_cached_count += 1
                 continue
 
@@ -2047,30 +2609,23 @@ Return ONLY the JSON array. No conversational text."""
             # 3. Check D_TEXT Plugin Command (e.g. D_TEXT 1日目 夕方 32)
             is_dtext, dt_prefix, dt_inner, dt_suffix = self.displayable_engine.parse_d_text(orig_text)
             if is_dtext:
-                det_th = self.displayable_engine.translate_d_text_determinstic(dt_inner)
-                if det_th:
-                    combined_initial = f"{dt_prefix}{det_th}{dt_suffix}"
-                    row[1] = combined_initial
-                    cached_rows[str_idx] = combined_initial
-                    if len(row) > 4 and not row[4].strip():
-                        row[4] = "[D_TEXT: Visual Title]"
-                    direct_copied_count += 1
-                    continue
-                else:
-                    # Queue inner text of D_TEXT for translation
-                    pending_dialogues.append({
-                        "row_idx": r_idx,
-                        "prefix": dt_prefix,
-                        "suffix": dt_suffix,
-                        "is_d_text": True,
-                        "translated_prefix": dt_prefix,
-                        "speaker": "",
-                        "role": "Plugin Dialogue",
-                        "id": str(r_idx),
-                        "text": dt_inner,
-                        "file": filename
-                    })
-                    continue
+                # Queue inner text of D_TEXT for translation
+                pending_dialogues.append({
+                    "row_idx": r_idx,
+                    "prefix": dt_prefix,
+                    "suffix": dt_suffix,
+                    "is_d_text": True,
+                    "translated_prefix": dt_prefix,
+                    "speaker": speaker_col.strip(),
+                    "listener": listener_col.strip(),
+                    "third_person": third_person_col.strip() or "None",
+                    "role": "Plugin Dialogue",
+                    "id": str(r_idx),
+                    "text": dt_inner,
+                    "file": filename,
+                    "init_col_idx": init_idx
+                })
+                continue
 
             # 4. Displayable / Translatable Evaluation (Game Data JSON + Strict Heuristics)
             is_disp, det_role, disp_reason = self.displayable_engine.evaluate_displayable(
@@ -2081,15 +2636,17 @@ Return ONLY the JSON array. No conversational text."""
             )
             if not is_disp:
                 if not initial_text or not initial_text.strip():
-                    row[1] = orig_text
-                    cached_rows[str_idx] = orig_text
+                    while len(row) <= init_idx:
+                        row.append("")
+                    row[init_idx] = orig_text
+                    self._store_csv_translation(cached_rows, str_idx, row, orig_text, header)
                     if len(row) > 4 and not row[4].strip():
                         row[4] = f"[Non-Displayable: {det_role}]"
                     direct_copied_count += 1
                 continue
 
             # Extract speaker tags universally
-            has_tag, prefix, spk_extracted, pure_text = self.extract_speaker_tag(orig_text)
+            has_tag, prefix, spk_extracted, pure_text = self.extract_speaker_tag(orig_text, row_speaker=speaker_col)
             if has_tag:
                 speaker = spk_extracted
                 translated_prefix = self.glossary_scanner.translate_speaker_tag(prefix)
@@ -2100,35 +2657,51 @@ Return ONLY the JSON array. No conversational text."""
                 translated_prefix = ""
 
             if not pure_text:
-                row[1] = orig_text
-                cached_rows[str_idx] = orig_text
+                while len(row) <= init_idx:
+                    row.append("")
+                row[init_idx] = orig_text
+                self._store_csv_translation(cached_rows, str_idx, row, orig_text, header)
                 continue
 
             # Auto-resolve pure symbols / pauses (Zero Token)
             if self.is_pure_symbol_dialogue(pure_text):
                 combined_initial = f"{translated_prefix}{pure_text}"
-                row[1] = combined_initial
-                cached_rows[str_idx] = combined_initial
+                while len(row) <= init_idx:
+                    row.append("")
+                row[init_idx] = combined_initial
+                self._store_csv_translation(cached_rows, str_idx, row, combined_initial, header)
                 pure_symbols_count += 1
                 continue
 
             # Auto-resolve name-only lines (strictly English names without Japanese)
             if self.is_name_only_dialogue(pure_text):
                 combined_initial = f"{translated_prefix}{pure_text}"
-                row[1] = combined_initial
-                cached_rows[str_idx] = combined_initial
+                while len(row) <= init_idx:
+                    row.append("")
+                row[init_idx] = combined_initial
+                self._store_csv_translation(cached_rows, str_idx, row, combined_initial, header)
                 name_only_count += 1
                 continue
+
+            scene_id = "General_Scene"
+            if hasattr(self, "scene_manager"):
+                scene_id = self.scene_manager.find_scene_for_row(
+                    r_idx, orig_text, file_name=filename, csv_rows=rows
+                )
 
             pending_dialogues.append({
                 "row_idx": r_idx,
                 "prefix": prefix,
                 "translated_prefix": translated_prefix,
                 "speaker": speaker,
+                "listener": listener_col.strip(),
+                "third_person": third_person_col.strip() or "None",
                 "role": role if role else "Dialogue/Story",
                 "id": str(r_idx),
                 "text": pure_text,
-                "file": filename
+                "file": filename,
+                "scene_id": scene_id,
+                "init_col_idx": init_idx
             })
 
             if limit is not None and len(pending_dialogues) >= limit:
@@ -2137,6 +2710,7 @@ Return ONLY the JSON array. No conversational text."""
         logger.info(f"CSV Analysis Summary:")
         logger.info(f"  - Total Rows: {len(rows)}")
         logger.info(f"  - Skipped TH_Legacy (Already Thai): {skipped_legacy_count}")
+        logger.info(f"  - Preserved Existing Non-Empty Targets: {preserved_filled_count}")
         logger.info(f"  - Already from Checkpoint: {already_cached_count}")
         logger.info(f"  - Direct-Copied Internal/System Data (Original -> Initial): {direct_copied_count}")
         logger.info(f"  - Auto-Resolved Pure Symbols / Pauses / No-Word: {pure_symbols_count}")
@@ -2150,11 +2724,7 @@ Return ONLY the JSON array. No conversational text."""
 
         # 喔氞副喔權笚喔多竵喔�笘喔侧笝喔班箑喔｀复喙堗浮喔曕箟喔權弗喔囙箘喔熰弗喙� output_csv_path 喔椸副喔權笚喔�
         # 喙€喔炧阜喙堗腑喙冟斧喙夃箒喔栢抚喔椸傅喙堗箘喔∴箞喙冟笂喙� Displayable = Yes (喔栢腹喔佮箒喔椸笝喔勦箞喔侧笖喙夃抚喔� Original) 喙佮弗喔班箒喔栢抚喔椸傅喙� Auto-resolved 喙勦笖喙夃福喔编笟喔佮覆喔｀笟喔编笝喔椸付喔佮笚喔编笝喔椸傅 100%
-        temp_output = output_csv_path + ".tmp"
-        with open(temp_output, "w", encoding="utf-8", newline="") as out_f:
-            writer = csv.writer(out_f)
-            writer.writerows(rows)
-        os.replace(temp_output, output_csv_path)
+        self._atomic_write_csv_rows(output_csv_path, rows)
         logger.info(f"Initialized output CSV with direct-copied non-displayable and auto-resolved items at {output_csv_path}")
 
         if not pending_dialogues:
@@ -2181,7 +2751,8 @@ Return ONLY the JSON array. No conversational text."""
                 # 喔�箒喔佮笝 Glossary 喙佮弗喔� Profiles 喔�赋喔�福喔编笟 Batch 喔權傅喙夃箒喔氞笟 Dynamic (Characters, Items, Places, System)
                 batch_texts = [it.get("text", "") for it in batch]
                 speakers = list(set(it["speaker"] for it in batch if it.get("speaker")))
-                matched_glossary = self.glossary_scanner.scan_dialogue_batch(batch_texts, speakers=speakers)
+                listeners = list(set(it["listener"] for it in batch if it.get("listener")))
+                matched_glossary = self.glossary_scanner.scan_dialogue_batch(batch_texts, speakers=speakers, listeners=listeners)
                 glossary_context = self.glossary_scanner.format_glossary_for_prompt(matched_glossary)
 
                 # 喔�竵喔编笖 Scene Context (Scene Overview, Mood, Tone, Character Dynamics) 喔堗覆喔� rpgm_scenes_v5.json 喙佮弗喔� extractions_v4
@@ -2228,10 +2799,10 @@ Return ONLY the JSON array. No conversational text."""
                     while len(rows[r_idx]) <= init_target_idx:
                         rows[r_idx].append("")
                     rows[r_idx][init_target_idx] = combined_initial
-                    cached_rows[str(r_idx)] = combined_initial
+                    self._store_csv_translation(cached_rows, r_idx, rows[r_idx], combined_initial, header)
 
                     # Record Listener in Note Column (Column 4)
-                    lis = self.last_listeners_map.get(r_id) or self.last_listeners_map.get(str(r_id)) or ""
+                    lis = self.last_listeners_map.get(r_id) or self.last_listeners_map.get(str(r_id)) or str(it.get("listener") or "").strip()
                     if lis and len(rows[r_idx]) > 4:
                         cur_note = rows[r_idx][4].strip()
                         cur_note = re.sub(r'\s*\|\s*Listener:[^|]*', '', cur_note).strip()
@@ -2248,14 +2819,9 @@ Return ONLY the JSON array. No conversational text."""
                 # 喔氞副喔權笚喔多竵 Checkpoint
                 self.checkpoint_data["csv_translations"][csv_key] = cached_rows
                 self.checkpoint_data["total_batches_done"] += 1
-                self._save_checkpoint()
 
                 # 喔氞副喔權笚喔多竵喔ム竾喙勦笩喔ム箤 CSV 喔溹弗喔ム副喔炧笜喙屶箒喔氞笟 Incremental 喔椸副喔權笚喔掂笚喔膏竵 Batch (喔涏箟喔�竾喔佮副喔權競喙夃腑喔∴腹喔ム釜喔灌笉喔�覆喔� 100%)
-                temp_output = output_csv_path + ".tmp"
-                with open(temp_output, "w", encoding="utf-8", newline="") as out_f:
-                    writer = csv.writer(out_f)
-                    writer.writerows(rows)
-                os.replace(temp_output, output_csv_path)
+                self._atomic_write_csv_rows(output_csv_path, rows)
                 logger.info(f"Saved CSV progress to {output_csv_path}")
 
             total_done_for_csv = len(cached_rows)
@@ -2296,16 +2862,25 @@ Return ONLY the JSON array. No conversational text."""
         # 喔�箞喔侧笝 Target CSV 喔椸副喙夃竾喔�浮喔�
         with open(target_csv_path, "r", encoding="utf-8", errors="ignore") as f:
             reader = csv.reader(f)
-            rows = list(reader)
+            rows = _unprotect_csv_rows(list(reader))
 
-        csv_key = os.path.basename(target_csv_path)
+        csv_key = self._checkpoint_csv_key(target_csv_path)
         cached_rows = self.checkpoint_data.setdefault("csv_translations", {}).setdefault(csv_key, {})
+        if not isinstance(cached_rows, dict):
+            raise ValueError(f"Translation cache for {csv_key} must be an object; checkpoint was preserved.")
+        header = rows[0] if rows else []
+        header_lower = [str(value).strip().casefold() for value in header]
+        orig_idx = header_lower.index("original") if "original" in header_lower else 0
+        init_idx = header_lower.index("initial") if "initial" in header_lower else 1
+        disp_idx = header_lower.index("displayable") if "displayable" in header_lower else (7 if len(header) > 7 else -1)
+        role_idx = header_lower.index("role") if "role" in header_lower else -1
+        speaker_idx = header_lower.index("speaker") if "speaker" in header_lower else -1
+        listener_idx = header_lower.index("listener") if "listener" in header_lower else -1
+        third_person_idx = header_lower.index("third_person") if "third_person" in header_lower else -1
+        filename_idx = header_lower.index("filename") if "filename" in header_lower else -1
 
         # 喔｀抚喔∴笡喔｀赴喔о副喔曕复喔勦赋喙佮笡喔ム笀喔侧竵喔椸父喔� key 喙冟笝 checkpoint (喔涏箟喔�竾喔佮副喔權笡喔编笉喔�覆喔娻阜喙堗腑喙勦笩喔ム箤喙勦浮喙堗笗喔｀竾喔佮副喔�)
-        all_cached = {}
-        for k, v in self.checkpoint_data.get("csv_translations", {}).items():
-            if isinstance(v, dict):
-                all_cached.update(v)
+        # Cache entries are scoped to this path and source fingerprint; never merge row indexes across files.
 
         # 喙傕斧喔ム笖 locked terms 喙佮弗喔班笂喔粪箞喔�笗喔编抚喔ム赴喔勦福喔椸副喙夃竾喔�浮喔斷釜喔赤斧喔｀副喔� auto-resolve 喔堗覆喔� GlossaryScanner 喙佮笟喔� Dynamic 100% (Universal)
         locked_terms = self._build_english_locked_terms()
@@ -2337,21 +2912,65 @@ Return ONLY the JSON array. No conversational text."""
             if r_idx < 0 or r_idx >= len(rows):
                 continue
 
-            orig_text = it["original"]
-            speaker = it.get("speaker", "")
-            role = it.get("role", "Dialogue/Story")
-            filename = it.get("file", "") or it.get("filename", "")
+            queued_original = it.get("original")
+            csv_original = rows[r_idx][orig_idx] if len(rows[r_idx]) > orig_idx else ""
+            if queued_original is None:
+                raise ValueError(f"Queue item at CSV row {r_idx + 1} has no original source text; refusing positional translation.")
+            if str(queued_original) != str(csv_original):
+                raise ValueError(
+                    f"Stale queue source at CSV row {r_idx + 1}: queue text no longer matches the CSV. "
+                    "Rebuild the queue from the current CSV before translating."
+                )
+            current_initial = rows[r_idx][init_idx] if len(rows[r_idx]) > init_idx else ""
+            if str(current_initial).strip():
+                skipped_already_translated += 1
+                continue
+            orig_text = str(csv_original)
+            speaker = (
+                str(rows[r_idx][speaker_idx] or "").strip()
+                if speaker_idx >= 0 and len(rows[r_idx]) > speaker_idx
+                else str(it.get("speaker") or "").strip()
+            )
+            listener = (
+                str(rows[r_idx][listener_idx] or "").strip()
+                if listener_idx >= 0 and len(rows[r_idx]) > listener_idx
+                else str(it.get("listener") or "").strip()
+            )
+            third_person = (
+                str(rows[r_idx][third_person_idx] or "").strip()
+                if third_person_idx >= 0 and len(rows[r_idx]) > third_person_idx
+                else str(it.get("third_person") or "").strip()
+            ) or "None"
+            role = (
+                str(rows[r_idx][role_idx] or "").strip()
+                if role_idx >= 0 and len(rows[r_idx]) > role_idx
+                else str(it.get("role") or "").strip()
+            ) or "Dialogue/Story"
+            filename = (
+                str(rows[r_idx][filename_idx] or "").strip()
+                if filename_idx >= 0 and len(rows[r_idx]) > filename_idx
+                else str(it.get("file") or it.get("filename") or "").strip()
+            )
+            raw_candidate_listeners = it.get("candidate_listeners")
+            if listener_idx >= 0:
+                candidate_listeners = [listener] if listener and listener.lower() != "none" else []
+            elif isinstance(raw_candidate_listeners, list):
+                candidate_listeners = [str(value).strip() for value in raw_candidate_listeners if str(value).strip()]
+            else:
+                candidate_listeners = [listener] if listener and listener.lower() != "none" else []
 
             # 喔曕福喔о笀喔堗副喔氞笗喔编抚喙€喔ム競喙€喔囙复喔�/喔勦箞喔侧福喔班笟喔氞釜喔侧竵喔� (喙€喔娻箞喔� 18G, 20G, 48G): Auto-fill 喔椸副喔權笚喔� 喙勦浮喙堗釜喙堗竾喙勦笡 LLM
             clean_num = re.sub(r"\\[A-Za-z]+(?:\[\d+\])?|\\[\.\|\!\^\>\<]", "", orig_text).strip()
             if re.match(r"^\d+\s*G?$", clean_num, flags=re.IGNORECASE):
-                rows[r_idx][1] = orig_text
-                cached_rows[str(r_idx)] = orig_text
+                while len(rows[r_idx]) <= init_idx:
+                    rows[r_idx].append("")
+                rows[r_idx][init_idx] = orig_text
+                self._store_csv_translation(cached_rows, r_idx, rows[r_idx], orig_text, header)
                 skipped_pure_symbols += 1
                 continue
 
             # 喔�竵喔编笖 speaker tag 喔堗覆喔� orig_text 喔�覆喔佮浮喔�
-            has_tag, prefix, parsed_speaker, pure_text = self.extract_speaker_tag(orig_text)
+            has_tag, prefix, parsed_speaker, pure_text = self.extract_speaker_tag(orig_text, row_speaker=speaker)
             if has_tag:
                 final_speaker = parsed_speaker
                 final_text = pure_text
@@ -2368,8 +2987,10 @@ Return ONLY the JSON array. No conversational text."""
             content_to_check = final_text.strip()
             if self.is_single_name_with_symbols(content_to_check, locked_terms, current_speaker=final_speaker):
                 auto_initial = f"{translated_prefix}{final_text}"
-                rows[r_idx][1] = auto_initial
-                cached_rows[str(r_idx)] = auto_initial
+                while len(rows[r_idx]) <= init_idx:
+                    rows[r_idx].append("")
+                rows[r_idx][init_idx] = auto_initial
+                self._store_csv_translation(cached_rows, r_idx, rows[r_idx], auto_initial, header)
                 skipped_pure_symbols += 1
                 continue
 
@@ -2377,9 +2998,9 @@ Return ONLY the JSON array. No conversational text."""
             if not surr_ctx:
                 ctx_before = []
                 for b_i in range(max(1, r_idx - 2), r_idx):
-                    b_orig = re.sub(r"[\r\n]+", " ", rows[b_i][0] if len(rows[b_i]) > 0 else "").strip()
-                    b_init = re.sub(r"[\r\n]+", " ", rows[b_i][1] if len(rows[b_i]) > 1 else "").strip()
-                    b_disp = rows[b_i][7].strip().lower() if len(rows[b_i]) > 7 else ""
+                    b_orig = re.sub(r"[\r\n]+", " ", rows[b_i][orig_idx] if len(rows[b_i]) > orig_idx else "").strip()
+                    b_init = re.sub(r"[\r\n]+", " ", rows[b_i][init_idx] if len(rows[b_i]) > init_idx else "").strip()
+                    b_disp = rows[b_i][disp_idx].strip().lower() if disp_idx >= 0 and len(rows[b_i]) > disp_idx else "yes"
                     if b_disp == "yes" and b_orig:
                         has_th = any('\u0e00' <= ch <= '\u0e7f' for ch in b_init)
                         if has_th and b_init != b_orig:
@@ -2388,9 +3009,9 @@ Return ONLY the JSON array. No conversational text."""
                             ctx_before.append(b_orig)
                 ctx_after = []
                 for a_i in range(r_idx + 1, min(len(rows), r_idx + 3)):
-                    a_orig = re.sub(r"[\r\n]+", " ", rows[a_i][0] if len(rows[a_i]) > 0 else "").strip()
-                    a_init = re.sub(r"[\r\n]+", " ", rows[a_i][1] if len(rows[a_i]) > 1 else "").strip()
-                    a_disp = rows[a_i][7].strip().lower() if len(rows[a_i]) > 7 else ""
+                    a_orig = re.sub(r"[\r\n]+", " ", rows[a_i][orig_idx] if len(rows[a_i]) > orig_idx else "").strip()
+                    a_init = re.sub(r"[\r\n]+", " ", rows[a_i][init_idx] if len(rows[a_i]) > init_idx else "").strip()
+                    a_disp = rows[a_i][disp_idx].strip().lower() if disp_idx >= 0 and len(rows[a_i]) > disp_idx else "yes"
                     if a_disp == "yes" and a_orig:
                         has_th = any('\u0e00' <= ch <= '\u0e7f' for ch in a_init)
                         if has_th and a_init != a_orig:
@@ -2413,7 +3034,11 @@ Return ONLY the JSON array. No conversational text."""
                 "row_idx": r_idx,
                 "prefix": prefix,
                 "translated_prefix": translated_prefix,
-                "speaker": final_speaker,
+                "speaker": self._canonical_name(final_speaker),
+                "listener": self._canonical_name(listener),
+                "third_person": self._canonical_name(third_person),
+                "triad_extras": extras_for_row(self.triad_extras, r_idx, orig_text),
+                "candidate_listeners": candidate_listeners,
                 "role": role if role else "Dialogue/Story",
                 "id": str(r_idx),
                 "text": final_text,
@@ -2429,9 +3054,7 @@ Return ONLY the JSON array. No conversational text."""
         logger.info(f"  鈥� Remaining Pending Items for LLM: {len(pending_dialogues):,}")
         if not pending_dialogues:
             logger.info("All queue items are already translated in checkpoint! Writing CSV...")
-            with open(target_csv_path, "w", encoding="utf-8", newline="") as out_f:
-                writer = csv.writer(out_f)
-                writer.writerows(rows)
+            self._atomic_write_csv_rows(target_csv_path, rows)
             return target_csv_path
 
         # -------------------------------------------------------------
@@ -2452,36 +3075,13 @@ Return ONLY the JSON array. No conversational text."""
         # 1. 喔堗副喔斷竵喔侧福 Track A Batches (喔｀抚喔∴竵喙夃腑喔權箖喔�笉喙� 35-40 items/batch)
         mapinfos_items = [it for it in track_a_items if it.get("scene_id") == "Mapinfos_Database"]
         other_db_items = [it for it in track_a_items if it.get("scene_id") != "Mapinfos_Database"]
-        max_dlg_chars = max(8000, self.max_prompt_chars - 24000)
+        item_budget = max(4000, self.max_prompt_tokens - PROMPT_RESERVE_TOKENS)  # งบ token ของรายการ
         track_a_cap = max(35, max_items_per_batch)
-        batches.extend(self._chunk_items_by_budget(mapinfos_items, track_a_cap, max_dlg_chars))
-        batches.extend(self._chunk_items_by_budget(other_db_items, track_a_cap, max_dlg_chars))
+        batches.extend(self._chunk_items_by_budget(mapinfos_items, track_a_cap, item_budget))
+        batches.extend(self._chunk_items_by_budget(other_db_items, track_a_cap, item_budget))
 
-        # 2. Track B Batches (Narrative Scenes with Same-Map + Char-Budget Packing)
-        scenes_map = {}
-        for it in track_b_items:
-            sc_id = it.get("scene_id", "General_Scene")
-            if sc_id not in scenes_map:
-                scenes_map[sc_id] = []
-            scenes_map[sc_id].append(it)
-
-        small_scenes_pool = []
-        for sc_id, items in scenes_map.items():
-            if len(items) > max_items_per_batch or sum(len(str(x.get("text", ""))) + 60 for x in items) > max_dlg_chars:
-                batches.extend(self._chunk_items_by_budget(items, max_items_per_batch, max_dlg_chars))
-            else:
-                small_scenes_pool.extend(items)
-
-        small_by_map = {}
-        for it in small_scenes_pool:
-            fn = it.get("file", "") or it.get("scene_id", "").split("_")[0]
-            prefix = fn.split("_")[0] if fn else "Misc"
-            if prefix not in small_by_map:
-                small_by_map[prefix] = []
-            small_by_map[prefix].append(it)
-
-        for prefix, p_items in small_by_map.items():
-            batches.extend(self._chunk_items_by_budget(p_items, max_items_per_batch, max_dlg_chars))
+        # 2. Track B: รวมฉากทั้งฉากเรียงตามลำดับ CSV จนเต็มงบ (บรรทัด/ตัวอักษร) — ฉากใหญ่เกินงบเท่านั้นที่ถูกแบ่ง
+        batches.extend(self.pack_into_scene_batches(track_b_items, max_items_per_batch=max_items_per_batch, budget_tokens=item_budget))
 
         logger.info(f"馃摝 Dual-Track Batch Packing: Grouped {len(pending_dialogues)} items into {len(batches)} batches (Track A: {len(track_a_items)} items, Track B: {len(track_b_items)} items)")
 
@@ -2500,20 +3100,12 @@ Return ONLY the JSON array. No conversational text."""
 
                 batch_texts = [it.get("text", "") for it in batch]
                 speakers = list(set(it["speaker"] for it in batch if it.get("speaker")))
-                matched_glossary = self.glossary_scanner.scan_dialogue_batch(batch_texts, speakers=speakers)
+                listeners = list(set(it["listener"] for it in batch if it.get("listener")))
+                matched_glossary = self.glossary_scanner.scan_dialogue_batch(batch_texts, speakers=speakers, listeners=listeners)
                 glossary_context = self.glossary_scanner.format_glossary_for_prompt(matched_glossary)
 
                 # 喔�竵喔编笖 Scene Narrative Overview, Mood, Tone, Character Dynamics 喔堗覆喔� extractions_v4
-                scene_context = ""
-                if hasattr(self, "scene_manager"):
-                    try:
-                        scene_context = self.scene_manager.get_scene_context_by_id(
-                            sc_id,
-                            fallback_speakers=speakers,
-                            fallback_filename=batch[0].get("file", "")
-                        )
-                    except Exception as sc_err:
-                        logger.warning(f"Scene context extraction notice: {sc_err}")
+                scene_context = ""  # translate_batch เติมบริบทฉากเอง (สรุปแยกตามป้ายฉาก S1/S2…) — ห้ามใช้ฉากแรกแทนทั้ง batch
 
                 # 喔�竵喔编笖 Scene Dialogue Flow (喔氞笚喔�笝喔椸笝喔侧箒喔о笖喔ム箟喔�浮喔炧福喙夃腑喔∴竸喔赤箒喔涏弗喙勦笚喔⑧箑喔斷复喔∴箖喔� CSV)
                 scene_flow = ""
@@ -2545,6 +3137,8 @@ Return ONLY the JSON array. No conversational text."""
                 missing_items = []
                 for it in batch:
                     r_id = it["id"]
+                    if str(r_id) in self.refused_ids:
+                        continue
                     val = results.get(r_id) or results.get(str(r_id))
                     if not val or re.search(r'[\u3041-\u3096\u30a1-\u30fa\u3400-\u4dbf\u4e00-\u9fff]', str(val)):
                         missing_items.append(it)
@@ -2568,6 +3162,8 @@ Return ONLY the JSON array. No conversational text."""
                     if translated_prefix is None:
                         translated_prefix = self.glossary_scanner.translate_speaker_tag(it.get("prefix", "")) if it.get("prefix") else ""
 
+                    if str(r_id) in self.refused_ids:
+                        continue
                     raw_dialogue = results.get(r_id) or results.get(str(r_id))
                     if not raw_dialogue:
                         raw_dialogue = self.offline_safe_literary_translation(it.get("text", ""), it.get("speaker", ""))
@@ -2582,24 +3178,22 @@ Return ONLY the JSON array. No conversational text."""
                     is_ui_line = (it.get("role") in ["UI/Plugin", "System Message", "System Term", "Choices Option", "Choice Branch"])
                     orig_full_text = f"{it.get('prefix', '')}{it.get('text', '')}"
                     combined_initial = self.normalize_text_newlines(orig_full_text, combined_initial, is_ui=is_ui_line)
-                    rows[r_idx][1] = combined_initial
-                    cached_rows[str(r_idx)] = combined_initial
+                    init_target_idx = it.get("init_col_idx", init_idx)
+                    while len(rows[r_idx]) <= init_target_idx:
+                        rows[r_idx].append("")
+                    rows[r_idx][init_target_idx] = combined_initial
+                    self._store_csv_translation(cached_rows, r_idx, rows[r_idx], combined_initial, header)
                     speaker_label = it.get('speaker') or it.get('role', 'Narration')
                     logger.info(f"Row {r_idx + 1} [{speaker_label}]: {combined_initial[:60]}...")
 
                 # 喔氞副喔權笚喔多竵 Checkpoint
                 self.checkpoint_data["csv_translations"][csv_key] = cached_rows
-                self.checkpoint_data["csv_translations"].setdefault("SSPV034v1.35 - Trans - Processed_v3.csv", {}).update(cached_rows)
                 self.checkpoint_data["total_batches_done"] += 1
-                self._save_checkpoint()
 
                 # 喔氞副喔權笚喔多竵喔ム竾 Target CSV 喔椸副喔權笚喔掂笚喔膏竵 Batch
-                temp_output = target_csv_path + ".tmp"
-                with open(temp_output, "w", encoding="utf-8", newline="") as out_f:
-                    writer = csv.writer(out_f)
-                    writer.writerows(rows)
-                os.replace(temp_output, target_csv_path)
+                self._atomic_write_csv_rows(target_csv_path, rows)
                 logger.info(f"Saved Queue progress to {target_csv_path}")
+                self._save_checkpoint()
 
                 # 3. 喔曕副喔斷福喔侧涪喔佮覆喔｀箖喔� Batch 喔權傅喙夃腑喔�竵喔堗覆喔� Queue 喔氞笝喔斷复喔�竵喙屶笚喔编笝喔椸傅 (Atomic Write Queue Pruning)
                 completed_batch_indices = set(it["row_idx"] for it in batch)
@@ -2642,7 +3236,7 @@ Return ONLY the JSON array. No conversational text."""
         logger.info(f"馃搨 Scanning target CSV directly for EMPTY rows: {target_csv_path}")
         with open(target_csv_path, "r", encoding="utf-8-sig", errors="ignore") as f:
             reader = csv.reader(f)
-            rows = list(reader)
+            rows = _unprotect_csv_rows(list(reader))
 
         if not rows:
             logger.warning("Target CSV is empty!")
@@ -2662,6 +3256,11 @@ Return ONLY the JSON array. No conversational text."""
 
         pending_empty_items = []
         skipped_non_displayable = 0
+        skipped_refused = 0
+        refused_before = set()
+        if self.refused_rows_path and os.path.exists(self.refused_rows_path):
+            with open(self.refused_rows_path, encoding="utf-8") as rf:
+                refused_before = {json.loads(ln).get("row") for ln in rf if ln.strip()}
         direct_copied_non_disp = 0
         auto_resolved_symbols = 0
         already_filled_count = 0
@@ -2676,6 +3275,7 @@ Return ONLY the JSON array. No conversational text."""
         role_idx = header_lower.index("role") if "role" in header_lower else (3 if len(header_lower) == 10 else (5 if len(header_lower) > 5 else -1))
         speaker_idx = header_lower.index("speaker") if "speaker" in header_lower else (4 if len(header_lower) == 10 else (6 if len(header_lower) > 6 else -1))
         listener_idx = header_lower.index("listener") if "listener" in header_lower else (5 if len(header_lower) == 10 else -1)
+        third_person_idx = header_lower.index("third_person") if "third_person" in header_lower else -1
         filename_idx = header_lower.index("filename") if "filename" in header_lower else (7 if len(header_lower) == 10 else (2 if len(header_lower) > 2 else -1))
         row_id_idx = header_lower.index("row") if "row" in header_lower else (8 if len(header_lower) == 10 else (3 if len(header_lower) > 3 else -1))
 
@@ -2691,6 +3291,7 @@ Return ONLY the JSON array. No conversational text."""
             role = row[role_idx] if role_idx != -1 and len(row) > role_idx else ""
             speaker_col = row[speaker_idx] if speaker_idx != -1 and len(row) > speaker_idx else ""
             listener_col = row[listener_idx] if listener_idx != -1 and len(row) > listener_idx else ""
+            third_person_col = row[third_person_idx] if third_person_idx != -1 and len(row) > third_person_idx else ""
 
             # Dynamic Displayable check: If column exists, use it; if no column, default to "yes"
             if disp_idx != -1 and len(row) > disp_idx:
@@ -2731,6 +3332,10 @@ Return ONLY the JSON array. No conversational text."""
 
             if not is_untranslated:
                 already_filled_count += 1
+                if role != "System" and hasattr(self, "scene_manager"):  # บริบทให้ส่วนที่เหลือของฉากที่แปลไปแล้วบางส่วน
+                    self._remember_scene_line(
+                        filename, self.scene_manager.find_scene_for_row(r_idx, orig_text, file_name=filename, csv_rows=rows),
+                        r_idx, speaker_col.strip(), orig_text, init_text)
                 continue
 
             if not orig_text.strip():
@@ -2744,12 +3349,16 @@ Return ONLY the JSON array. No conversational text."""
                 auto_resolved_symbols += 1
                 continue
 
-            has_tag, prefix, parsed_speaker, pure_text = self.extract_speaker_tag(orig_text)
+            if r_idx + 1 in refused_before:
+                skipped_refused += 1
+                continue
+
+            has_tag, prefix, parsed_speaker, pure_text = self.extract_speaker_tag(orig_text, row_speaker=speaker_col)
             if has_tag:
                 final_speaker = parsed_speaker
                 final_text = pure_text
             else:
-                final_speaker = speaker_col.strip() if speaker_col else "Narrator"
+                final_speaker = speaker_col.strip()
                 final_text = orig_text.strip()
                 prefix = ""
 
@@ -2791,8 +3400,10 @@ Return ONLY the JSON array. No conversational text."""
                 "row_idx": r_idx,
                 "prefix": prefix,
                 "translated_prefix": translated_prefix,
-                "speaker": final_speaker,
-                "listener": listener_col,
+                "speaker": self._canonical_name(final_speaker),
+                "listener": self._canonical_name(listener_col),
+                "third_person": self._canonical_name(third_person_col),
+                "triad_extras": extras_for_row(self.triad_extras, r_idx, orig_text),
                 "role": role if role else "Dialogue/Story",
                 "id": str(r_idx),
                 "text": final_text,
@@ -2807,14 +3418,12 @@ Return ONLY the JSON array. No conversational text."""
         logger.info(f"  鈥� Non-Displayable Handled: {skipped_non_displayable:,} (Direct copied: {direct_copied_non_disp:,})")
         logger.info(f"  鈥� Auto-Resolved Symbols/Currency: {auto_resolved_symbols:,}")
         logger.info(f"  鈥� Empty Target Rows Requiring LLM Translation: {len(pending_empty_items):,}")
+        if skipped_refused:
+            logger.warning(f"  🚫 ข้าม {skipped_refused:,} แถวที่ ChatGPT เคยปฏิเสธเนื้อหา (ดู {self.refused_rows_path}; ลบไฟล์นี้ถ้าต้องการส่งใหม่)")
 
         # 喔氞副喔權笚喔多竵喔�笘喔侧笝喔班箑喔｀复喙堗浮喔曕箟喔權競喔�竾 auto-filled 喔椸副喔權笚喔掂斧喔侧竵喔∴傅喔佮覆喔｀箑喔涏弗喔掂箞喔⑧笝喙佮笡喔ム竾
         if direct_copied_non_disp > 0 or auto_resolved_symbols > 0:
-            temp_output = target_csv_path + ".tmp"
-            with open(temp_output, "w", encoding="utf-8", newline="") as out_f:
-                writer = csv.writer(out_f)
-                writer.writerows(rows)
-            os.replace(temp_output, target_csv_path)
+            self._atomic_write_csv_rows(target_csv_path, rows)
             logger.info(f"Saved auto-resolved non-displayable/symbol items to {target_csv_path}")
 
         if not pending_empty_items:
@@ -2848,36 +3457,17 @@ Return ONLY the JSON array. No conversational text."""
         # 1. 喔堗副喔斷竵喔侧福 Track A Batches (喔｀抚喔∴竵喙夃腑喔權箖喔�笉喙� 35-40 items/batch)
         mapinfos_items = [it for it in track_a_items if it.get("scene_id") == "Mapinfos_Database"]
         other_db_items = [it for it in track_a_items if it.get("scene_id") != "Mapinfos_Database"]
-        max_dlg_chars = max(8000, self.max_prompt_chars - 24000)
+        item_budget = max(4000, self.max_prompt_tokens - PROMPT_RESERVE_TOKENS)  # งบ token ของรายการ
         track_a_cap = max(35, max_items_per_batch)
-        batches.extend(self._chunk_items_by_budget(mapinfos_items, track_a_cap, max_dlg_chars))
-        batches.extend(self._chunk_items_by_budget(other_db_items, track_a_cap, max_dlg_chars))
+        batches.extend(self._chunk_items_by_budget(mapinfos_items, track_a_cap, item_budget))
+        batches.extend(self._chunk_items_by_budget(other_db_items, track_a_cap, item_budget))
 
-        # 2. Track B Batches (Narrative Scenes with Same-Map + Char-Budget Packing)
-        scenes_map = {}
-        for it in track_b_items:
-            sc_id = it.get("scene_id", "General_Scene")
-            if sc_id not in scenes_map:
-                scenes_map[sc_id] = []
-            scenes_map[sc_id].append(it)
+        # 2. Track B: รวมฉากทั้งฉากเรียงตามลำดับ CSV จนเต็มงบ (บรรทัด/ตัวอักษร) — ฉากใหญ่เกินงบเท่านั้นที่ถูกแบ่ง
+        batches.extend(self.pack_into_scene_batches(track_b_items, max_items_per_batch=max_items_per_batch, budget_tokens=item_budget))
 
-        small_scenes_pool = []
-        for sc_id, items in scenes_map.items():
-            if len(items) > max_items_per_batch or sum(len(str(x.get("text", ""))) + 60 for x in items) > max_dlg_chars:
-                batches.extend(self._chunk_items_by_budget(items, max_items_per_batch, max_dlg_chars))
-            else:
-                small_scenes_pool.extend(items)
-
-        small_by_map = {}
-        for it in small_scenes_pool:
-            fn = it.get("file", "") or it.get("scene_id", "").split("_")[0]
-            prefix = fn.split("_")[0] if fn else "Misc"
-            if prefix not in small_by_map:
-                small_by_map[prefix] = []
-            small_by_map[prefix].append(it)
-
-        for prefix, p_items in small_by_map.items():
-            batches.extend(self._chunk_items_by_budget(p_items, max_items_per_batch, max_dlg_chars))
+        self.scene_pending_lines = {}
+        for d in pending_empty_items:
+            self.scene_pending_lines.setdefault((str(d.get("file") or "").strip(), d.get("scene_id")), {})[d.get("row_idx", 0)] = (d.get("speaker", ""), d.get("text", ""))
 
         logger.info(f"馃摝 Dual-Track Batch Packing: Grouped {len(pending_empty_items)} empty items into {len(batches)} batches (Track A: {len(track_a_items)} items, Track B: {len(track_b_items)} items)")
 
@@ -2904,7 +3494,8 @@ Return ONLY the JSON array. No conversational text."""
 
                 batch_texts = [it.get("text", "") for it in batch]
                 speakers = list(set(it["speaker"] for it in batch if it.get("speaker")))
-                matched_glossary = self.glossary_scanner.scan_dialogue_batch(batch_texts, speakers=speakers)
+                listeners = list(set(it["listener"] for it in batch if it.get("listener")))
+                matched_glossary = self.glossary_scanner.scan_dialogue_batch(batch_texts, speakers=speakers, listeners=listeners)
                 glossary_context = self.glossary_scanner.format_glossary_for_prompt(matched_glossary)
 
                 context_blocks = []
@@ -2922,16 +3513,7 @@ Return ONLY the JSON array. No conversational text."""
                         context_blocks.append(glossary_context)
                 else:
                     # 喔�竵喔编笖 Scene Narrative Overview, Mood, Tone 喔堗覆喔� extractions_v4
-                    scene_context = ""
-                    if hasattr(self, "scene_manager"):
-                        try:
-                            scene_context = self.scene_manager.get_scene_context_by_id(
-                                sc_id,
-                                fallback_speakers=speakers,
-                                fallback_filename=batch[0].get("file", "")
-                            )
-                        except Exception as sc_err:
-                            logger.warning(f"Scene context extraction notice: {sc_err}")
+                    scene_context = ""  # translate_batch เติมบริบทฉากเอง (สรุปแยกตามป้ายฉาก S1/S2…) — ห้ามใช้ฉากแรกแทนทั้ง batch
 
                     # 喔�竵喔编笖 Scene Dialogue Flow (喔氞笚喔�笝喔椸笝喔侧箒喔о笖喔ム箟喔�浮喔炧福喙夃腑喔∴竸喔赤箒喔涏弗喙勦笚喔⑧箑喔斷复喔∴箖喔� CSV)
                     scene_flow = ""
@@ -2962,6 +3544,8 @@ Return ONLY the JSON array. No conversational text."""
                 missing_items = []
                 for it in batch:
                     r_id = it["id"]
+                    if str(r_id) in self.refused_ids:
+                        continue
                     val = results.get(r_id) or results.get(str(r_id))
                     if not val or re.search(r'[\u3041-\u3096\u30a1-\u30fa\u3400-\u4dbf\u4e00-\u9fff]', str(val)):
                         missing_items.append(it)
@@ -2985,6 +3569,8 @@ Return ONLY the JSON array. No conversational text."""
                     if translated_prefix is None:
                         translated_prefix = self.glossary_scanner.translate_speaker_tag(it.get("prefix", "")) if it.get("prefix") else ""
 
+                    if str(r_id) in self.refused_ids:
+                        continue
                     raw_dialogue = results.get(r_id) or results.get(str(r_id))
                     if not raw_dialogue:
                         raw_dialogue = self.offline_safe_literary_translation(it.get("text", ""), it.get("speaker", ""))
@@ -2999,23 +3585,86 @@ Return ONLY the JSON array. No conversational text."""
                     is_ui_line = (it.get("role") in ["UI/Plugin", "System Message", "System Term", "Choices Option", "Choice Branch"])
                     orig_full_text = f"{it.get('prefix', '')}{it.get('text', '')}"
                     combined_initial = self.normalize_text_newlines(orig_full_text, combined_initial, is_ui=is_ui_line)
-                    rows[r_idx][1] = combined_initial
+                    init_target_idx = it.get("init_col_idx", init_idx)
+                    while len(rows[r_idx]) <= init_target_idx:
+                        rows[r_idx].append("")
+                    rows[r_idx][init_target_idx] = combined_initial
                     speaker_label = it.get('speaker') or it.get('role', 'Narration')
                     logger.info(f"Row {r_idx + 1} [{speaker_label}]: {combined_initial[:60]}...")
 
                 # 喔氞副喔權笚喔多竵喔ム竾 Target CSV 喔椸副喔權笚喔掂笚喔膏竵 Batch (Atomic Write)
-                temp_output = target_csv_path + ".tmp"
-                with open(temp_output, "w", encoding="utf-8", newline="") as out_f:
-                    writer = csv.writer(out_f)
-                    writer.writerows(rows)
-                os.replace(temp_output, target_csv_path)
+                self._atomic_write_csv_rows(target_csv_path, rows)
                 logger.info(f"馃捑 Saved Progress to CSV ({b_idx + 1}/{len(batches)} batches done) -> {target_csv_path}")
 
             logger.info(f"馃帀 All empty row batches completed! Processed {len(batches)} batches.")
         finally:
             self.restore_system_sleep()
 
+        # Post-Translate Self-Check: ตรวจซ้ำทันทีหลังแปลจบว่ามีแถว Displayable ว่างหรือ FATAL LQA หลงเหลือหรือไม่
+        try:
+            with open(target_csv_path, "r", encoding="utf-8-sig", errors="ignore") as f:
+                chk_rows = _unprotect_csv_rows(list(csv.reader(f)))
+            if len(chk_rows) > 1:
+                chdr = [c.strip().lower() for c in chk_rows[0]]
+                co = chdr.index("original") if "original" in chdr else 0
+                ci = chdr.index("initial") if "initial" in chdr else 1
+                cd = chdr.index("displayable") if "displayable" in chdr else -1
+                cs = chdr.index("speaker") if "speaker" in chdr else -1
+                cl = chdr.index("listener") if "listener" in chdr else -1
+                rem_empty = pron_f = ortho_f = 0
+                fatal_rows = []
+                dic_rows = []
+                for idx_c, cr in enumerate(chk_rows[1:], start=1):
+                    if len(cr) <= max(co, ci):
+                        continue
+                    if cd != -1 and len(cr) > cd and cr[cd].strip().lower() == "no":
+                        continue
+                    o_s = cr[co].strip()
+                    i_s = cr[ci].strip()
+                    if o_s and not i_s:
+                        rem_empty += 1
+                        continue
+                    if o_s and i_s:
+                        sp_s = cr[cs].strip() if cs != -1 and len(cr) > cs else ""
+                        li_s = cr[cl].strip() if cl != -1 and len(cr) > cl else ""
+                        ares = self.auditor.audit(o_s, i_s, row_id=str(idx_c), speaker=sp_s, listener=li_s,
+                                                  extras=extras_for_row(self.triad_extras, idx_c, o_s))
+                        for av in ares.violations:
+                            if av.dimension == "DIC":
+                                dic_rows.append(idx_c + 1)
+                            if av.severity == "FATAL":
+                                fatal_rows.append(idx_c + 1)
+                                if av.dimension == "PRONOUN":
+                                    pron_f += 1
+                                elif av.dimension == "ORTHOGRAPHY":
+                                    ortho_f += 1
+                if rem_empty == 0 and pron_f == 0 and ortho_f == 0:
+                    print("✅ [Post-Translate Self-Check] ผ่านครบทุกเกณฑ์ (Empty=0 | PRONOUN_FATAL=0 | ORTHOGRAPHY_FATAL=0)")
+                else:
+                    print(f"⚠️ [Post-Translate Self-Check] ยังเหลือ: Empty={rem_empty:,} | PRONOUN_FATAL={pron_f:,} | ORTHOGRAPHY_FATAL={ortho_f:,}")
+                    if fatal_rows:
+                        print(f"   แถวที่ยังผิด (CSV row): {sorted(set(fatal_rows))[:50]}")
+                if dic_rows:
+                    print(f"⚠️ [Post-Translate Self-Check] ไม่ได้ใช้คำตาม dic {len(set(dic_rows)):,} แถว (อาจถูก AI เซ็นเซอร์/เลี่ยงคำ): {sorted(set(dic_rows))[:50]}")
+        except Exception as chk_err:
+            logger.debug(f"Post-Translate self-check notice: {chk_err}")
+
         return target_csv_path
+
+    def _canonical_name(self, name):
+        """ชื่อแฝงที่ยืนยันแล้ว (alias_mapping.json เช่น ฉายา+ชื่อ / คานะแทนคันจิ) -> ชื่อหลัก
+        ใช้หาโปรไฟล์/สรรพนามของตัวละคร — ป้ายชื่อในข้อความยังแปลตาม alias เดิม"""
+        amap = getattr(self, "_alias_canon_map", None)
+        if amap is None:
+            amap = {}
+            chars = getattr(getattr(self, "glossary_scanner", None), "characters", None) or {}
+            for canon, cinfo in chars.items():
+                for al in (cinfo.get("aliases") or []) if isinstance(cinfo, dict) else []:
+                    al_name = al.get("name") if isinstance(al, dict) else al
+                    if isinstance(al_name, str) and al_name.strip() and al_name.strip() not in chars:
+                        amap[al_name.strip()] = canon
+            self._alias_canon_map = amap
+        return amap.get((name or "").strip(), name)
 
     def translate_plugins_csv(self, plugins_csv_path="data/plugins_texts.csv", max_items_per_batch=15, batch_limit=None):
         """
@@ -3043,6 +3692,8 @@ Return ONLY the JSON array. No conversational text."""
         disp_idx = header_lower.index("displayable") if "displayable" in header_lower else -1
         speaker_idx = header_lower.index("speaker") if "speaker" in header_lower else -1
         role_idx = header_lower.index("role") if "role" in header_lower else -1
+        listener_idx = header_lower.index("listener") if "listener" in header_lower else -1
+        third_person_idx = header_lower.index("third_person") if "third_person" in header_lower else -1
 
         untranslated = []
         for idx, row in enumerate(data_rows):
@@ -3064,6 +3715,8 @@ Return ONLY the JSON array. No conversational text."""
             if is_untrans:
                 spk = row[speaker_idx] if speaker_idx != -1 and len(row) > speaker_idx and row[speaker_idx] else "UI/Plugin"
                 rle = row[role_idx] if role_idx != -1 and len(row) > role_idx and row[role_idx] else "UI/Plugin"
+                lis = row[listener_idx] if listener_idx != -1 and len(row) > listener_idx else ""
+                third = row[third_person_idx] if third_person_idx != -1 and len(row) > third_person_idx else ""
                 is_json_note = False
                 clean_for_trans = orig_text
                 orig_s = orig_text.strip()
@@ -3080,6 +3733,9 @@ Return ONLY the JSON array. No conversational text."""
                     "row_idx": idx,
                     "id": f"PLUG_{idx + 1}",
                     "speaker": spk,
+                    "listener": lis,
+                    "third_person": third or "None",
+                    "candidate_listeners": [lis] if lis and lis.strip().lower() != "none" else [],
                     "role": rle,
                     "text": clean_for_trans,
                     "raw_orig": orig_text,
@@ -3110,7 +3766,9 @@ Return ONLY the JSON array. No conversational text."""
                     "### UI & PLUGIN TRANSLATION DIRECTIVE (CRITICAL):\n"
                     "- Game UI strings (menu items, buttons, system notices, plugin parameters).\n"
                     "- STRICT ZERO-NEWLINE INVARIANT: If original text has NO newline, the Thai translation MUST be a single line with ZERO newlines (\\n). NEVER insert newlines into button labels, configs, or menu names.\n"
-                    "- High Spatial Economy: Keep translations concise and natural, and strictly follow [RELEVANT GLOSSARY] terms and character/location names."
+                    "- High Spatial Economy: Keep translations concise and natural, and strictly follow [RELEVANT GLOSSARY] terms and character/location names.\n"
+                    "- PLACEHOLDERS: Copy every placeholder ($1, $2, {n}, %1, \\HC[...], \\C[n]) exactly once, unchanged; reorder them only if Thai word order needs it.\n"
+                    "- LISTS: If the original is a list joined by | or , keep the same separator and the same number of parts; translate only the human-readable parts (leave ids such as icon_bag as is)."
                 )
                 batch_texts = [it.get("text", "") for it in batch]
                 batch_speakers = [it.get("speaker", "") for it in batch if it.get("speaker") and it.get("speaker") != "UI/Plugin"]
@@ -3134,30 +3792,25 @@ Return ONLY the JSON array. No conversational text."""
                         trans_text = self.normalize_text_newlines(orig_val, trans_text, is_ui=True)
                         if it.get("is_json_note"):
                             trans_text = json.dumps(trans_text, ensure_ascii=False)
-                        while len(data_rows[r_idx]) < 2:
+                        while len(data_rows[r_idx]) <= init_idx:
                             data_rows[r_idx].append("")
-                        data_rows[r_idx][1] = trans_text
+                        data_rows[r_idx][init_idx] = trans_text
                         logger.info(f"  鈥� {r_id} [{it['speaker']}]: {repr(trans_text[:50])}")
 
                         # Auto-propagate translation to any matching duplicate rows in data_rows
                         raw_orig_val = it.get("raw_orig", orig_val).strip()
                         if raw_orig_val:
                             for dup_row in data_rows:
-                                if len(dup_row) > 0 and dup_row[0].strip() == raw_orig_val:
-                                    if len(dup_row) < 2 or not dup_row[1].strip():
-                                        while len(dup_row) < 2:
+                                if len(dup_row) > orig_idx and dup_row[orig_idx].strip() == raw_orig_val:
+                                    if len(dup_row) <= init_idx or not dup_row[init_idx].strip():
+                                        while len(dup_row) <= init_idx:
                                             dup_row.append("")
-                                        dup_row[1] = trans_text
+                                        dup_row[init_idx] = trans_text
                     else:
                         logger.warning(f"  鈿狅笍 No translation found for {r_id} ({repr(it['text'][:30])})")
 
                 # Atomic Save to plugins_texts.csv every batch
-                temp_output = plugins_csv_path + ".tmp"
-                with open(temp_output, "w", encoding="utf-8", newline="") as out_f:
-                    writer = csv.writer(out_f)
-                    writer.writerow(header)
-                    writer.writerows(data_rows)
-                os.replace(temp_output, plugins_csv_path)
+                self._atomic_write_csv_rows(plugins_csv_path, [header] + data_rows, protect=False)
                 logger.info(f"Saved Plugin translation progress ({b_idx + 1}/{len(batches)} batches) to {plugins_csv_path}")
 
             logger.info(f"馃帀 Plugin Translation completed successfully! Processed {len(batches)} batches.")
@@ -3242,6 +3895,18 @@ Return ONLY the JSON array. No conversational text."""
         else:
             logger.error(f"鉂� Target CSV file not found: {csv_file}")
 
+        # คำ UI/ชื่อเดียวกันต้องแปลเหมือนกันทุกที่: ใช้ dic/glossary ก่อน ไม่มีก็เลือกแบบที่พบบ่อยแล้วบันทึกลง dic
+        try:
+            from atf.core.term_consistency import sync_dic_with_glossary, unify_terms
+            out_tlas = self.manifest.get("output_tlas_dir") or ""
+            dic_path = os.path.join(out_tlas, "dic_glossary.json") if out_tlas else None
+            for ja, old_th, new_th in sync_dic_with_glossary(dic_path, self.manifest.get("output_glossary_json")):
+                logger.info(f"🔗 dic synced to glossary: {ja}: {old_th} -> {new_th}")
+            for o, t, variants, src in unify_terms([plugins_file, csv_file], dic_path, self.manifest.get("output_glossary_json")):
+                logger.info(f"🔗 Term unified ({'dic/glossary' if src == 'dic' else 'new dic entry'}): {o} -> {t} (was {variants})")
+        except Exception as e:
+            logger.warning(f"Term consistency step skipped: {e}")
+
         logger.info("=" * 80)
         logger.info("馃帀 ALL TRANSLATION QUEUES (PLUGINS + DIALOGUES) COMPLETED 100%!")
         logger.info("=" * 80)
@@ -3259,8 +3924,10 @@ if __name__ == "__main__":
     parser.add_argument("--batches", type=int, default=None, help="Number of batches to run in this session")
     parser.add_argument("--tokens", type=int, default=DEFAULT_MAX_TOKENS, help=f"Token budget per batch (default: {DEFAULT_MAX_TOKENS})")
     parser.add_argument("--max-items", type=int, default=DEFAULT_MAX_ITEMS, help=f"Max dialogues per batch (default: {DEFAULT_MAX_ITEMS})")
-    parser.add_argument("--max-prompt-chars", type=int, default=DEFAULT_MAX_PROMPT_CHARS, help=f"Hard pre-send prompt character cap to prevent ChatGPT Web 'message too long' errors (default: {DEFAULT_MAX_PROMPT_CHARS})")
+    parser.add_argument("--max-prompt-tokens", type=int, default=DEFAULT_MAX_PROMPT_TOKENS, help=f"เพดาน token ต่อข้อความที่ส่ง ChatGPT Web นับด้วย tiktoken ก่อนส่ง (default: {DEFAULT_MAX_PROMPT_TOKENS})")
     parser.add_argument("--empty-only", action="store_true", help="Scan target CSV directly and translate ONLY empty rows (Initial == '') where Displayable == 'Yes'")
+    parser.add_argument("--repair-pronouns", action="store_true", help="Audit translated CSV with LQA Pairwise Pronoun Matrix, clear offending rows, and re-translate ONLY those rows")
+    parser.add_argument("--retranslate-triad-changes", action="store_true", help="แปลใหม่เฉพาะแถวที่ Triad เปลี่ยนป้าย (tlas/triad_changed_rows.json; รัน build-table ก่อนเพื่อให้ CSV ได้ป้ายใหม่)")
     parser.add_argument("--manifest", type=str, default=None, help="Path to project_manifest.json")
     parser.add_argument("--fresh", action="store_true", help="Reset checkpoint and start fresh")
     parser.add_argument("--pace-min", type=float, default=8.0, help="Min human delay between batches in seconds (default: 8.0)")
@@ -3273,7 +3940,7 @@ if __name__ == "__main__":
         manifest_path=args.manifest,
         pace_min=args.pace_min,
         pace_max=args.pace_max,
-        max_prompt_chars=args.max_prompt_chars
+        max_prompt_tokens=args.max_prompt_tokens
     )
 
     if args.dry_run:
@@ -3372,7 +4039,7 @@ if __name__ == "__main__":
         sys.exit(0)
 
     # 喔�覆喔佮釜喔编箞喔� --unified 喔�福喔粪腑喔｀副喔權箑喔｀复喙堗浮喔曕箟喔權箓喔斷涪喙勦浮喙堗福喔班笟喔� file 喙€喔夃笧喔侧赴喙€喔堗覆喔班笀喔� 喙冟斧喙夃笚喔� Unified All-in-One
-    if args.unified and not args.queue and not args.file and not args.empty_only:
+    if args.unified and not args.queue and not args.file and not args.empty_only and not args.repair_pronouns and not args.retranslate_triad_changes:
         print("馃殌 Launching Unified All-in-One Translation Pipeline (Plugins -> Dialogues)...")
         runner.run_unified_all(
             csv_file=args.file,
@@ -3384,7 +4051,7 @@ if __name__ == "__main__":
         sys.exit(0)
 
     # 喙€喔ム阜喔�竵喙勦笩喔ム箤喙€喔涏箟喔侧斧喔∴覆喔�: 喔曕福喔о笀喔�覆喔堗覆喔� Manifest 喔佮箞喔�笝 喙佮弗喙夃抚喔堗付喔囙笖喔� candidate paths
-    csv_file = args.file or runner.manifest.get("output_processed_csv")
+    csv_file = args.file or runner.manifest.get("output_enriched_csv") or runner.manifest.get("output_processed_csv")  # CSV ที่มีป้าย Triad + คำแปล (เหมือน run_unified_all)
     if not csv_file:
         candidate_paths = [
             "Example RPGM Game/SSPV034v1.35 - Trans - 喔娻傅喔�1 - Reset wrong legacy.csv",
@@ -3401,6 +4068,80 @@ if __name__ == "__main__":
     if not csv_file or not os.path.exists(csv_file):
         print(f"鉂� CSV file not found: {csv_file}")
         sys.exit(1)
+
+    if args.repair_pronouns or args.retranslate_triad_changes:
+        out_tlas_dir = runner.manifest.get("output_tlas_dir") or ""
+        changed_path = os.path.join(out_tlas_dir, "triad_changed_rows.json")
+        triad_changed = set()
+        if args.retranslate_triad_changes:
+            try:
+                with open(changed_path, encoding="utf-8") as f:
+                    triad_changed = {str(x) for x in json.load(f)}
+            except (OSError, ValueError):
+                print(f"ℹ️ ไม่มีแถวที่ Triad เปลี่ยนป้าย ({changed_path})")
+        with open(csv_file, "r", encoding="utf-8-sig", errors="ignore") as f:
+            r_rows = _unprotect_csv_rows(list(csv.reader(f)))
+        if len(r_rows) > 1:
+            hdr = [c.strip().lower() for c in r_rows[0]]
+            o_i = hdr.index("original") if "original" in hdr else 0
+            i_i = hdr.index("initial") if "initial" in hdr else 1
+            d_i = hdr.index("displayable") if "displayable" in hdr else -1
+            s_i = hdr.index("speaker") if "speaker" in hdr else -1
+            l_i = hdr.index("listener") if "listener" in hdr else -1
+            cleared = 0
+            cleared_by_cat: Dict[str, int] = {}
+            cleared_samples: List[str] = []
+            for idx_r, row in enumerate(r_rows[1:], start=1):
+                if len(row) <= max(o_i, i_i):
+                    continue
+                if d_i != -1 and len(row) > d_i and row[d_i].strip().lower() == "no":
+                    continue
+                orig_s = row[o_i].strip()
+                init_s = row[i_i].strip()
+                if not orig_s or not init_s or init_s == orig_s:
+                    continue
+                spk_s = row[s_i].strip() if s_i != -1 and len(row) > s_i else ""
+                lis_s = row[l_i].strip() if l_i != -1 and len(row) > l_i else ""
+                fatal_hits = []
+                if str(idx_r + 1) in triad_changed:
+                    fatal_hits = [SimpleNamespace(dimension="TRIAD_CHANGED", message=f"ป้าย Triad เปลี่ยน (เดิมแปลว่า: {init_s[:40]})")]
+                elif args.repair_pronouns:
+                    res_a = runner.auditor.audit(orig_s, init_s, row_id=str(idx_r), speaker=spk_s, listener=lis_s,
+                                                 extras=extras_for_row(runner.triad_extras, idx_r, orig_s))
+                    fatal_hits = [
+                        v for v in res_a.violations
+                        if v.dimension in ("PRONOUN", "ORTHOGRAPHY") and v.severity == "FATAL"
+                    ]
+                if fatal_hits:
+                    row[i_i] = ""
+                    cleared += 1
+                    cat_key = f"{fatal_hits[0].dimension}:{spk_s or '(no-speaker)'}"
+                    cleared_by_cat[cat_key] = cleared_by_cat.get(cat_key, 0) + 1
+                    if len(cleared_samples) < 8:
+                        cleared_samples.append(f"  - Row {idx_r + 1} [{spk_s}->{lis_s}]: {fatal_hits[0].message}")
+            print(f"🔎 [LQA Pronoun & Orthography Repair] ตรวจพบแถวที่ต้องซ่อมเฉพาะจุด: {cleared:,} แถว")
+            if cleared_by_cat:
+                summary_str = ", ".join(f"{k}={v}" for k, v in sorted(cleared_by_cat.items(), key=lambda x: -x[1]))
+                print(f"   📊 จำแนกตามกลุ่ม: {summary_str}")
+                for sm in cleared_samples:
+                    print(sm)
+            if cleared > 0:
+                bak_p = csv_file + ".pre_pronoun_repair.bak"
+                shutil.copy2(csv_file, bak_p)
+                tmp_p = csv_file + ".tmp"
+                with open(tmp_p, "w", encoding="utf-8", newline="") as f:
+                    _write_protected_csv(csv.writer(f), r_rows)
+                os.replace(tmp_p, csv_file)
+                runner.translate_empty_rows(
+                    target_csv_path=csv_file,
+                    max_tokens=args.tokens,
+                    max_items_per_batch=args.max_items,
+                    batch_limit=batch_limit,
+                )
+            if triad_changed and cleared > 0 and os.path.exists(changed_path):
+                os.replace(changed_path, changed_path + ".done")  # แปลใหม่ครบแล้ว: ไม่ล้างซ้ำรอบหน้า
+        report_command_finish(status="completed", command="translate")
+        sys.exit(0)
 
     if args.empty_only:
         print(f"馃殌 Running Direct Empty-Row Translation on: {csv_file}")

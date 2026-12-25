@@ -36,10 +36,11 @@ elif sys.stdout and hasattr(sys.stdout, "buffer"):
         pass
 
 ROOT_DIR = os.path.abspath(os.path.dirname(__file__))
-if ROOT_DIR not in sys.path:
-    sys.path.insert(0, ROOT_DIR)
+_SRC = os.path.join(ROOT_DIR, "src")
+if _SRC not in sys.path:
+    sys.path.insert(0, _SRC)
 
-from src.atf.renpy.prep_engine import find_renpy_game_dir, run_renpy_prep
+from atf.renpy.prep_engine import find_renpy_game_dir, run_renpy_prep
 
 
 def main():

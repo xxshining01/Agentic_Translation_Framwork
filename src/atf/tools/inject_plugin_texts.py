@@ -19,6 +19,11 @@ import io
 import time
 from typing import List, Dict, Tuple, Optional, Any, Set, Union
 
+_SRC = os.path.abspath(os.path.join(os.path.dirname(__file__), "../.."))
+if _SRC not in sys.path:
+    sys.path.insert(0, _SRC)
+from atf.tools.extract_plugin_texts import PluginASTParser as _ExtractParser  # ตัวอ่าน plugins.js ตัวเดียวกับขาสกัด
+
 # ป้องกันปัญหา UnicodeEncodeError และบัฟเฟอร์ค้างบน Windows คอนโซล
 if hasattr(sys.stdout, "reconfigure"):
     try:
@@ -50,15 +55,7 @@ class PluginASTParser:
 
     @classmethod
     def parse_plugins_file(cls, file_path: str) -> List[Dict[str, Any]]:
-        with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
-            content = f.read()
-
-        match = re.search(r"var\s+\$plugins\s*=\s*(\[[\s\S]*\])\s*;?", content)
-        if not match:
-            raise ValueError(f"Could not locate var $plugins array in {file_path}")
-
-        raw_json = match.group(1)
-        return json.loads(raw_json)
+        return _ExtractParser.parse_plugins_file(file_path)
 
     @classmethod
     def serialize_plugins_file(cls, plugins_data: List[Dict[str, Any]]) -> str:

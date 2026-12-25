@@ -1,5 +1,7 @@
 # Software Architecture Document (SAD)
 
+> **สถานะการใช้งานจริง (ตรวจ 2026-12-16):** `tools/chatgpt_translator_runner.py` (`atf.py translate`, `--empty-only`); `translation_runner.py` / `sync_checkpoint_to_csv.py` / `diagnose_untranslated_discrepancy.py` ไม่มีแล้ว — ดู [Doc–Code Drift Register](../ARCHITECTURE_INDEX.md)
+
 **หมายเลขเอกสาร:** SAD-012  
 **ชื่อระบบ:** Fault-Tolerant Translation Runner and State Synchronization Architecture  
 **สถานะ:** Approved Architecture  
@@ -218,3 +220,17 @@ sequenceDiagram
 | **[ADR-016](../adr/ADR-016-Smart-Line-Splitting-and-Strict-Invariant-Restoration.md)** | Smart Line Splitting & Strict Invariant Restoration | กฎการตัดคำและ Invariant Postcondition ที่ Stage 6 ต้องเรียกใช้ขณะ Sync ข้อมูล |
 | **[SAD-010](SAD-010-TLAS-Global-Relational-Architecture.md)** | TLAS Global-Relational Localization Architecture (v4.0) | สถาปัตยกรรมหลักชั้นบนที่ส่งมอบคำแปลเข้าสู่ Translation Runtime |
 | **[ARCHITECTURE_INDEX](../ARCHITECTURE_INDEX.md)** | ATF Master Architectural Index | แผนที่แสดงผังรวมท่อส่งข้อมูล (Pipeline Map Layer 1-5) ทั้งหมดของ ATF |
+
+---
+
+## 8. Translation Resume Integrity Addendum (ADR-037)
+
+The Stage 6 runner now enforces a source-bound resume contract. Basename and row number alone do not identify a translation: CSV entries are keyed by normalized full path and checked against a versioned hash of source/context columns and manifest languages; chunk entries are checked against the current source text, speaker, scene/file identity, and manifest languages. Legacy entries without matching fingerprints are preserved but ignored.
+
+Before translating a positional queue item, the runner verifies that the queue's `original` equals the current CSV row and leaves any nonempty target cell intact. A mismatch is an explicit stale-queue error. Malformed checkpoints fail closed. CSV and checkpoint writes use timestamped session backups, unique temporary files, `flush`/`fsync`, and atomic replacement; the CSV is committed before the checkpoint.
+
+See [ADR-037](../adr/ADR-037-Universal-RenPy-Evidence-Flow-and-Triad-Safe-Resume.md) for the implementation decision and limitations. Runtime verification remains pending.
+
+The shared runner item builders for CSV, queue, plugin, chunk, and empty-row translation also preserve available `Speaker`, `Listener`, and `Third_Person` values through the common translation and repair contract. Chunk cache fingerprints cover the same triad fields and scene identity. When a CSV has triad columns, current row values take precedence over queue copies. Direct CSV cache restoration fills blank targets only and never replaces a nonempty target that differs from source. Queue batches commit the CSV before updating the checkpoint; no checkpoint-only progress is recorded ahead of the source table.
+
+Ren'Py's character resolver may preserve an unrecognized say identifier as a raw string for diagnosis. Scene-packet generation must keep that value as a clue, not promote it to an authoritative speaker. It marks only explicit literal names, known Character/string variables, resolved cast names, and locked Python evidence as authoritative. Packets carry the raw identifier, source reference, and `speaker_locked` flag; explicit `false` prevents the post-triad guardrail from overriding the AI result. Conflicting locked evidence stays unresolved, and changes to this contract invalidate prior triad fingerprints. The current DaisyBet packet file predates this field and must be refreshed before deciding whether a triad/table resume is needed.

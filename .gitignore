@@ -156,3 +156,7 @@ data/tlas/scene_packets.json
 data/tlas/sfx_glossary.json
 !data/tlas/sfx_glossary.template.json
 
+
+# Machine-local ATF state (absolute paths of local games; never publish)
+data/manifests/
+data/ui_state.json

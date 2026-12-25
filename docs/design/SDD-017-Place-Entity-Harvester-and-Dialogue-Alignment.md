@@ -1,5 +1,7 @@
 # SDD-017: Place Entity Harvester and Dialogue Alignment Engine Specification
 
+> **สถานะการใช้งานจริง (ตรวจ 2026-12-16):** **ยังไม่มีโค้ดรองรับ** — `harvest_places.py` และคลาส `PlaceEntityHarvester` / `SeedSanitizer` ถูกลบใน commit `f7a29ee` — ดู [Doc–Code Drift Register](../ARCHITECTURE_INDEX.md)
+
 ## 1. System Objective
 เอกสารนี้กำหนดรายละเอียดทางวิศวกรรมและการออกแบบอัลกอริทึมสำหรับ **`PlaceEntityHarvester`** เพื่อรองรับข้อกำหนดตาม [ADR-023](../adr/ADR-023-Dialogue-Corroborated-Place-Entity-Extraction.md) โดยมีเป้าหมายในการสกัดชื่อสถานที่แท้จริงที่ถูกพูดถึงในบทสนทนา (Corroborated Spoken Places) และกำจัดชื่อแผนที่ทางเทคนิค (Technical Map Artifacts) ออกจากระบบ TLAS Glossary 100%
 

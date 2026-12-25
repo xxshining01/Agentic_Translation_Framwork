@@ -96,7 +96,7 @@ graph TD
 ### 0.4 คำสั่งเปิด Bridge Server (รันแยกไว้ 1 Terminal ตลอดการทำงาน):
 - **PowerShell / CMD:**
   ```powershell
-  python "src\atf\tools\chatgpt_bridge_server.py"
+  python atf.py bridge
   ```
 - **สถานะที่พร้อมใช้งาน:** เปิดเบราว์เซอร์ไปที่ `https://chatgpt.com` ตรวจสอบผ่าน `curl http://127.0.0.1:8765/bridge/status` ต้องแสดง `"userscript_connected": true`
 
@@ -104,141 +104,75 @@ graph TD
 
 ## 🟢 หมวดที่ 3: CASE A — New Game Clean Slate (เกมใหม่จากศูนย์)
 
-### Stage A1: Raw Dialogue & Plugin Text Extraction
-- **เป้าหมาย:** สกัดข้อความบทสนทนา (Dialogues), คำบรรยาย, และตัวเลือก (Choices) จากไฟล์เกม
-- **คำสั่งรัน:**
-  ```powershell
-  python "scripts\extract_game_dialogues.py" --input-dir "<DataDir>" --output-csv "<TargetCSV>"
-  python "testing files\extract_plugin_texts.py" --plugins-js "<PluginsJs>" --output-csv "<PluginsCSV>"
-  ```
-- **ผลลัพธ์:** 
-  - CSV บทสนทนา 8 คอลัมน์: `Original, Initial, Filename, Row, Note, Role, Speaker, Displayable`
-  - `data/plugins_texts.csv` (ตารางข้อความ UI เมนู)
-- **เกณฑ์ตรวจรับ (Verification Gate):** คอลัมน์ `Displayable` ต้องมีค่า `Yes` หรือ `No` ครบ 100%
+> ปรับให้ตรงกับโค้ดปัจจุบันเมื่อ 2026-12-16 — คำสั่งทั้งหมดเรียกผ่าน `atf.py` (รายละเอียดแต่ละคำสั่ง: [USER_MANUAL.md](USER_MANUAL.md))
 
-### Stage A2: Entity Harvesting & Master Glossary Bootstrapping
-- **เป้าหมาย:** สกัดไอเทม อาวุธ ชุดเกราะ ศัพท์ระบบ และชื่อสถานที่ผ่านการเทียบเคียงบทสนทนาจริง (Dialogue Corroboration ADR-023)
-- **คำสั่งรัน:**
+### Stage A1: Raw Text Extraction (นอก ATF)
+- **RPG Maker:** ATF ไม่สกัดบทสนทนาจาก `www/data/*.json` เอง — ใช้ CSV 5 คอลัมน์ `Original, Initial, Filename, Row, Note` จาก Translator++ แล้วระบุเป็น `raw_pre_csv` ใน `setup`
+- **UI ปลั๊กอิน (RPGM):**
   ```powershell
-  python "src\atf\tools\harvest_database_terms.py"
-  python "src\atf\tools\harvest_spoken_places.py"
+  python extract_game_plugins.py          # plugins.js + js/plugins/*.js -> plugins_texts.csv
+  python atf.py plugins --extract         # หรือเฉพาะ plugins.js
   ```
-- **ผลลัพธ์:** ตารางคำศัพท์ให้มนุษย์ตรวจทาน $\to$ นำเข้าสู่ `tlas_glossary.json` จัดหมวด 5 กลุ่ม: `Characters`, `Places`, `Items`, `Skills`, `System`
-- **เกณฑ์ตรวจรับ:** ทุกตัวละครหลักต้องระบุ `analysis_target: True` เพื่อนำไปวิเคราะห์ใน Stage A4
+- **Ren'Py:** `python atf.py snapshot` และ `python atf.py prepare-audit` ก่อนสั่ง SDK Generate Translations
+- จากนั้น: `python atf.py setup`
 
-### Stage A3: Game Scene Boundary Tracing
-- **เป้าหมาย:** สกัดขอบเขตฉากเนื้อเรื่อง (Narrative Scenes) โดยจำลองการประมวลผลของเอนจินเกม (State Emulation)
-- **คำสั่งรัน:**
-  ```powershell
-  python "src\atf\tools\trace_game_scenes.py"
-  ```
-- **ผลลัพธ์:** `data/tlas/rpgm_scenes_v5.json` รวมบทสนทนาเป็นฉากเนื้อเรื่องที่ต่อเนื่องกันสมบูรณ์
-
-### Stage A4: Full TLAS Analysis & Character Profiling (หัวใจของระบบ)
-- **เป้าหมาย:** สกัด Macro Features และสังเคราะห์โปรไฟล์ตัวละคร
-- **คำสั่งรัน:**
-  ```powershell
-  # 1. Smart Scene Packing & Feature Extraction
-  python "src\atf\tools\tlas_analyzer_v4.py"
-  # 2. Consensus Engine & Pronoun Mapping
-  python "src\atf\tools\tlas_consensus_engine.py"
-  ```
-- **ผลลัพธ์:** `data/tlas/profiles/{Character}.json` และ `data/tlas/global_pronoun_matrix.json`
+### Stage A2–A4: เตรียมข้อมูลทั้งหมด
+```powershell
+python atf.py prepare-all
+```
+ลำดับภายใน: `prepare-scenes` (3a) → `prepare-glossary` (3b) → `prepare-whitelist` (3c) → `prepare-taxonomy` (3h, ต้องมาก่อนโปรไฟล์) → `prepare-triad` (3d-1) → `prepare-profiles` (3d-2) → `prepare-matrix` (3e) → `prepare-sfx-dic` (3f) → `prepare-table` (3g)
+- คำสั่งเสริมที่ `prepare-all` ไม่ได้รัน: `translate-glossary`, `prepare-aliases` (ส่วน `enrich-profiles` ถูกต่อท้าย `prepare-profiles` อัตโนมัติ เว้นแต่ระบุ `--skip-bio`)
+- **Triad + โปรไฟล์ (ADR-039):** `prepare-triad` เก็บข้อสังเกตตัวละคร (`cast`) มาในคำตอบเดียวกัน แล้ว `prepare-profiles` รวมผลโดยไม่เรียก AI อีก; ถ้าผล Triad ทำไว้ก่อนมีระบบนี้จะใช้ AI pass รายฉากแบบเดิม (`--ai-pass` บังคับได้)
+- **ผลลัพธ์ (ใน `output_tlas_dir`):** `rpgm_scenes_v5.json` (ชื่อตาม `output_scenes_json`), `tlas_glossary.json`, `character_whitelist.json`, `profiles/*.json`, `global_pronoun_matrix.json`, `taxonomy.json` และตาราง 10 คอลัมน์ (`output_enriched_csv`)
+- **Displayable / Role:** RPGM ใช้ตำแหน่งจริงใน `game_data_directory/*.json` (`src/atf/rpgm/data_layer.py` + `tlas/rpgm_display_rules.json`) เมื่อ (Filename, Row, Original) ตรงกับเกม; แถวที่จับคู่ไม่ได้จึงใช้ `core/game_displayable_engine.py` ที่เทียบด้วยตัวข้อความ
 
 ### Stage A5: Translation Execution
-- **เป้าหมาย:** ส่งแปลผ่าน ChatGPT Web Bridge
-- **คำสั่งรัน:**
-  ```powershell
-  python "src\atf\tools\chatgpt_translator_runner.py" --plugins
-  python "src\atf\tools\chatgpt_translator_runner.py" --all
-  ```
+```powershell
+python atf.py bridge                 # Terminal แยก
+python atf.py translate --plugins    # UI ปลั๊กอิน
+python atf.py translate              # บทสนทนาทั้งหมด (resume จาก checkpoint อัตโนมัติ)
+```
 
 ---
 
 ## 🟡 หมวดที่ 4: CASE B — Patch Version Update (อัปเดตแพตช์เกมเดิม)
 
-### Stage B1: Differential CSV Alignment & Delta Identification
-- **เป้าหมาย:** เปรียบเทียบไฟล์เกมเวอร์ชันเดิมกับเวอร์ชันใหม่ เพื่อแยกของเก่ากับของใหม่ออกจากกัน
-- **กระบวนการ:**
-  1. นำ Raw CSV ของแพตช์ใหม่มาประกบกับคำแปลเดิม
-  2. แถวเดิมที่เคยแปลแล้ว: Preserve คำแปลเดิมไว้ 100% ห้ามแปลซ้ำ
-  3. แถวที่ไม่แสดงผล (`Displayable == 'No'`): Auto-copy ข้อความต้นฉบับลงช่องแปล
-  4. แถวใหม่ที่ยังไม่มีคำแปล (`Displayable == 'Yes'` และ `Initial == ""`): ระบุเป็น **Untranslated Delta Queue** (เช่น 14,908 แถว)
-- **ผลลัพธ์:** `processed_dialogues_v3.csv` และ `plugins_texts_v035.csv`
+ATF ไม่มีขั้น Delta แยก (สคริปต์ `extract_glossary.py`, `harvest_places.py`, `import_glossary.py`, `trace_scenes.py`, `tlas_consensus_engine.py` ไม่มีในโค้ดปัจจุบัน) — ใช้คำสั่งเดิมบน CSV เวอร์ชันใหม่:
 
-### Stage B2: Delta Glossary Calibration
-- **เป้าหมาย:** สกัดเฉพาะไอเทม อุปกรณ์ และสถานที่ที่เพิ่มเข้ามาใหม่ในแพตช์
-- **คำสั่งรัน:**
-  ```powershell
-  python extract_glossary.py
-  python harvest_places.py
-  # มนุษย์ตรวจทานและแปลใน spreadsheet -> รันนำเข้า:
-  python import_glossary.py
-  ```
-- **ผลลัพธ์:** `tlas_glossary.json` ปลายทางได้รับการอัปเดตคำศัพท์ใหม่ครบถ้วน
-
-### Stage B3: Scene Boundary Re-Tracing บนแผนที่เวอร์ชันใหม่
-- **เป้าหมาย:** สกัดขอบเขตฉากเนื้อเรื่องใหม่จากโฟลเดอร์เกมเวอร์ชันล่าสุด
-- **คำสั่งรัน:**
-  ```powershell
-  python trace_scenes.py
-  ```
-- **ผลลัพธ์:** `rpgm_scenes_v5.json` ประจำเวอร์ชันใหม่ใน Target Workspace
-
-### Stage B4: Delta-Scene Filtering & Targeted Character Profiling (หัวใจสำคัญ!)
-- **เป้าหมาย:** วิเคราะห์โปรไฟล์ตัวละครเฉพาะส่วนที่เปลี่ยนแปลงหรือเพิ่มใหม่ในแพตช์
-- **กระบวนการทำงาน:**
-  1. **Delta Speaker Scan:** สแกนรายชื่อผู้พูดในบทสนทนาใหม่ 14,908 แถว เพื่อหาตัวละครใหม่ (New Characters) ที่ยังไม่มี Profile
-  2. **Delta Scene Matching:** กรองจับคู่เฉพาะ Scene ใน `rpgm_scenes_v5.json` ที่มีบทสนทนาใหม่ 14,908 แถวบรรจุอยู่ (ข้าม Scene เก่าที่แปลเสร็จแล้วเพื่อประหยัด Token)
-  3. **Targeted Feature Extraction:** ส่งเฉพาะ Scene ที่มีบทสนทนาใหม่ ให้ LLM วิเคราะห์บุคลิกภาพและความสัมพันธ์คู่สนทนาของตัวละครใหม่/ตัวละครเดิมที่มีบทพูดใหม่ บันทึกลง `extractions_v4/{scene_id}.json`
-  4. **Profile Consensus Update:** รัน `tlas_consensus_engine.py` สังเคราะห์ผลการสกัด อัปเดตไฟล์ `profiles/{Character}.json` และ `global_pronoun_matrix.json` ประจำแพตช์ใหม่
-
-### Stage B5: Single-Source Empty-Row Translation
-- **เป้าหมาย:** แปลเฉพาะข้อความใหม่โดยดึงข้อมูลบริบทฉากและโปรไฟล์ตัวละครที่อัปเดตแล้ว
-- **คำสั่งรัน:**
-  ```powershell
-  # แปลข้อความ UI เมนูส่วนที่ยังว่าง
-  python translate.py --plugins
-  # แปลเฉพาะบทสนทนาใหม่ (Empty Rows) ต่อเนื่องจนจบ 100%
-  python translate.py --empty-only
-  ```
+1. นำคำแปลเดิมใส่ช่อง `Initial` ของ CSV แพตช์ใหม่ (ใน Translator++) แล้ว `python atf.py setup` ชี้ไปที่ไฟล์ใหม่
+2. `python atf.py prepare-scenes`, `prepare-glossary`, `translate-glossary`
+3. `python atf.py prepare-whitelist`, `prepare-triad`, `prepare-profiles`, `prepare-matrix`
+4. `python atf.py prepare-table`
+5. `python atf.py translate --plugins` แล้ว `python atf.py translate --empty-only` (แปลเฉพาะแถวที่ `Initial` ว่าง)
 
 ---
 
 ## 🏁 หมวดที่ 5: Convergence Phases (การตรวจสอบคุณภาพและนำเข้าเกม)
 
-### Phase 6: 4D LQA Quality & Integrity Audit
-- **เป้าหมาย:** ตรวจสอบคุณภาพบทแปล 4 มิติผ่าน `src/atf/core/lqa_translation_auditor.py`
-  - ตรวจรหัส XML (`<color>`, `<pause_second/>`, `<wait_input/>`) ว่าอยู่ครบและไม่เสียหาย
-  - ตรวจสอบสรรพนามตรงตาม Character Profiles
-  - ตรวจสอบคำศัพท์เฉพาะต้องตรงกับ Glossary 100%
-  - กรองขจัด Form Feed `\x0c` และข้อความหลอน
+### Phase 6: LQA Quality & Integrity Audit
+```powershell
+python atf.py verify
+python atf.py translate --repair-pronouns   # แปลซ่อมแถวที่ตรวจพบปัญหา
+```
+ตรวจผ่าน `core/lqa_translation_auditor.py`: รหัสควบคุม, สรรพนามตาม Profile, คำศัพท์ตาม Glossary, ข้อความหลอน
 
-### Phase 7: Smart Line Splitting & Box Overflow Formatting
-- **เป้าหมาย:** ตัดแบ่งบรรทัดภาษาไทย (~40-48 ตัวอักษรต่อบรรทัด) เพื่อป้องกันข้อความล้นกล่องในเกม
-- **คำสั่งรัน:**
-  ```powershell
-  python "testing files\smart_line_splitter.py"
-  ```
+### Phase 7–8: Line Splitting & Checkpoint Sync
+ทำอัตโนมัติภายใน `atf.py translate` (Unmask → LQA → `SmartLineSplitter` → เขียน CSV + checkpoint) — ซ่อมย้อนหลัง:
+```powershell
+python src\atf\core\smart_line_splitter.py --file "<CSV>" --checkpoint "<checkpoint.json>" --dry-run
+```
 
-### Phase 8: Atomic Checkpoint Synchronization
-- **เป้าหมาย:** ซิงค์ข้อมูลคำแปลทั้งหมดจาก Checkpoint เขียนทับลงคอลัมน์ `Initial` ของ CSV หลักอย่างสมบูรณ์แบบ Atomic Write
-- **คำสั่งรัน:**
-  ```powershell
-  python "testing files\sync_checkpoint_to_csv.py"
-  ```
-
-### Phase 9: Plugin AST Injection & Final Game Deployment
-- **เป้าหมาย:** ฉีดคำแปลกลับเข้าสู่ตัวเกมจริงและทดสอบเล่น
-- **คำสั่งรัน:**
-  ```powershell
-  # 1. ฉีดคำแปล UI เมนูกลับเข้า plugins.js ของเกมจริง
-  python "testing files\inject_plugin_texts.py"
-  ```
-- **Playability Verification:** เปิดเกมจริง ตรวจสอบหน้า Title, Options, Menu, Quests, และบทสนทนาในฉากจริงว่าแสดงผลภาษาไทยถูกต้องสวยงาม 100%
+### Phase 9: Injection & Final Game Deployment
+```powershell
+python atf.py plugins --inject   # UI ปลั๊กอิน -> plugins.js (มี backup อัตโนมัติ)
+python atf.py export             # RPGM: เขียนคำแปลกลับลง raw_pre_csv แล้ว Inject ผ่าน Translator++
+python atf.py rpgm inject        # หรือ: เขียน www/data/*.json ที่แปลแล้วลง <output>\patch\www\data (ไม่ต้องใช้ Translator++)
+python atf.py rpgm export-lang   # เกมที่มีระบบเปลี่ยนภาษาในตัว (MveeLang): th.json + ATF_ThaiSupport.js + plugins.js ใน <output>\patch\www
+```
+- **ติดตั้งแพตช์:** คัดลอก `<output>\patch\www` ทับ `www` ของเกม (สำรอง `www\js\plugins.js` เดิมก่อน) — ATF ไม่เขียนลงโฟลเดอร์เกมเอง
+- **Playability Verification:** เปิดเกมจริง ตรวจหน้า Title, Options, Menu และบทสนทนาในฉากจริง
 
 ---
-
 ## 🖼️ หมวดที่ 6: การแปลภาพกราฟิกในเกม (Image Localization Manual: Photoshop Hybrid Workflow)
 
 มาตรฐานการแปลภาพกราฟิกของ ATF (อ้างอิงตาม ADR-026 ถึง ADR-034) ใช้แนวคิด **Photoshop Hybrid Workflow** โดยแบ่งหน้าที่ระหว่าง **AI Automation** (ทำหน้าที่สแกน คัดกรอง แกะข้อความ ทำตาราง และเข้ารหัสเข้าเกม) ร่วมกับ **Human Artistry** (ผู้ใช้แต่งภาพ จัดวาง Typography และแสงเงาใน Adobe Photoshop อย่างอิสระ 100%)
@@ -263,18 +197,18 @@ data/images/ (หรือ <output_dir>/images/)
 1. **ถอดรหัสภาพจากเกม (.rpgmvp -> .png):**
    - **PowerShell / CMD:**
      ```bash
-     python localize_images.py decrypt --folder pictures
+     python src\atf\tools\image_chat_localizer.py decrypt --folder pictures
      ```
 2. **สแกนและคัดแยกเฉพาะภาพที่มี Text:**
    - **PowerShell / CMD:**
      ```bash
-     python localize_images.py scan --decrypt
+     python src\atf\tools\image_chat_localizer.py scan --decrypt
      ```
 3. **ตรวจสอบและลบภาพที่ไม่ต้องการแปล:**
    - ผู้ใช้สามารถเปิดโฟลเดอร์ `raw/` ดูพรีวิว หากมีภาพไหนที่ไม่ต้องการแปล สามารถกดลบไฟล์ `.png` นั้นทิ้งได้ทันที
    - จากนั้นสั่ง Sync เพื่ออัปเดตตารางให้ตรงกับไฟล์ที่เหลืออยู่บนดิสก์จริง:
      ```bash
-     python localize_images.py sync
+     python src\atf\tools\image_chat_localizer.py sync
      ```
 
 ---
@@ -285,17 +219,17 @@ data/images/ (หรือ <output_dir>/images/)
 1. **สกัดข้อความจากภาพทั้งหมดลงตาราง (Catalog):**
    - **PowerShell / CMD:**
      ```bash
-     python localize_images.py catalog --rebuild
+     python src\atf\tools\image_chat_localizer.py catalog --rebuild
      ```
 2. **ซ่อมแซมคำผิด Homoglyphs และจัดช่องว่างวรรคตอนอัตโนมัติ (Repair):**
    - **PowerShell / CMD:**
      ```bash
-     python localize_images.py repair
+     python src\atf\tools\image_chat_localizer.py repair
      ```
 3. **ยุบรวมข้อความซ้ำเป็น Unique Spreadsheet (Dedupe):**
    - คำสั่งนี้จะสกัดข้อความที่ไม่ซ้ำกันออกมาเป็น `unique_dialogues.csv`:
      ```bash
-     python localize_images.py dedupe
+     python src\atf\tools\image_chat_localizer.py dedupe
      ```
 4. **เปิดแปลและ Copy-Paste ข้อความ:**
    - เปิดไฟล์ `unique_dialogues.csv` ด้วย Excel หรือโปรแกรม Spreadsheet
@@ -303,7 +237,7 @@ data/images/ (หรือ <output_dir>/images/)
 5. **กระจายคำแปลกลับสู่ทุกภาพที่ซ้ำกัน (Propagate):**
    - **PowerShell / CMD:**
      ```bash
-     python localize_images.py propagate
+     python src\atf\tools\image_chat_localizer.py propagate
      ```
 6. **ตกแต่งภาพใน Adobe Photoshop (Human Artistry):**
    - เปิดไฟล์ภาพต้นฉบับจากโฟลเดอร์ `raw/` ใน Adobe Photoshop
@@ -319,7 +253,7 @@ data/images/ (หรือ <output_dir>/images/)
 - **คำสั่งเข้ารหัสและฉีดเข้าเกม (Encrypt & Inject):**
   - **PowerShell / CMD:**
     ```bash
-    python localize_images.py encrypt --folder pictures
+    python src\atf\tools\image_chat_localizer.py encrypt --folder pictures
     ```
 - **Playability Verification:** เปิดเกมจริงเพื่อตรวจสอบภาพที่แปลแล้วในฉากจริง
 
@@ -333,5 +267,5 @@ data/images/ (หรือ <output_dir>/images/)
 | **AI แปลงชื่อภาษาอังกฤษเป็นคำอ่านไทย** | หลุดกฎ No-Transliteration | ตรวจสอบคำสั่งใน System Prompt และใช้ Auto-Repair Engine ซ่อมแซมคำศัพท์ตาม Glossary ทันที |
 | **Control Codes ในเกมเพี้ยน / ตัวหนังสือหลุดสี** | AI เผลอแปลหรือลบ In-line Code | ตรวจสอบผ่าน `MessageCodeMasker` ต้องแปลงเป็น Semantic XML Tags ก่อนส่ง AI เสมอ |
 | **Web Bridge หลุดการเชื่อมต่อ** | เบราว์เซอร์ค้างหรือหน้าเว็บ ChatGPT ปิด | ตรวจสอบผ่าน `/bridge/status` หาก userscript หลุด ให้ระบบหยุดรอ (No Timeout) จนกว่าจะต่อติด |
-| **ตรวจพบตัวละครใหม่กลางคัน** | ผู้พูดตกสำรวจจาก Glossary | หยุดการแปลชั่วคราว ดึงเข้า Stage B4 สกัด Profile และลงทะเบียน Glossary ก่อนรันต่อ |
+| **ตรวจพบตัวละครใหม่กลางคัน** | ผู้พูดตกสำรวจจาก Glossary | หยุดการแปลชั่วคราว รัน `prepare-glossary` / `prepare-whitelist` / `prepare-profiles` / `prepare-matrix` แล้วจึงรันต่อ |
 | **ภาพในเกมไม่แสดงเป็นภาษาไทยหลังฉีด** | ชื่อไฟล์ใน `translated/` สะกดไม่ตรงกับต้นฉบับ หรือ Encryption Key ผิด | ตรวจสอบชื่อไฟล์ `.png` ว่าตรงกับภาพต้นฉบับทุกตัวอักษร และตรวจว่า `System.json` มี Encryption Key ครบถ้วน |

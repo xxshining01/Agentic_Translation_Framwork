@@ -1,6 +1,6 @@
 {
-  "version": "3.5",
-  "description": "TLAS 4D Relationship Matrix - Universal Extended Edition",
+  "version": "4.1",
+  "description": "TLAS Pronoun Space - multi-dimensional pronoun selection (observable tags -> vectors -> pronoun prototypes)",
   "categories": {
     "GND": {
       "name": "Gender",
@@ -69,7 +69,8 @@
       "ป๋า",
       "เฮีย",
       "เจ๊",
-      "ข้าพเจ้า"
+      "ข้าพเจ้า",
+      "เค้า"
     ],
     "target": [
       "คุณ",
@@ -93,7 +94,9 @@
       "มัน",
       "ท่าน",
       "หล่อน",
-      "พวกเขา"
+      "พวกเขา",
+      "หมอนั่น",
+      "ยัยนั่น"
     ],
     "ending": [
       "ครับ",
@@ -114,176 +117,6 @@
       ""
     ]
   },
-  "formality_levels": {
-    "1": {
-      "level": 1,
-      "name": "Intimate / Vulgar / Slang",
-      "description": "สนิทสนมขั้นสุด หรือหยาบคาย/กันเองมาก เช่น เพื่อนซี้, อันธพาล, คุยกับสัตว์เลี้ยง/ศัตรู (กู/มึง, ข้า/เอ็ง, วะ/โว้ย, ไม่มีหางเสียง)",
-      "typical_self": ["กู", "ข้า", "เรา", "ฉัน"],
-      "typical_target": ["มึง", "เอ็ง", "แก"],
-      "typical_third": ["มัน", "แก", "พวกเขา"],
-      "ending_particles": ["วะ", "โว้ย", ""]
-    },
-    "2": {
-      "level": 2,
-      "name": "Casual / Informal / Familiar",
-      "description": "ไม่เป็นทางการ เป็นกันเอง สนทนาในครอบครัวหรือคนใกล้ชิด เช่น สามี-ภรรยา, พี่น้อง, เพื่อนสนิท (ฉัน/เธอ/นาย, เค้า/ตัวเอง, จ้ะ/นะ/สิ หรือไม่มีหางเสียง)",
-      "typical_self": ["ฉัน", "เค้า", "เรา", "ผม", "หนู"],
-      "typical_target": ["เธอ", "นาย", "ตัวเอง", "แก", "พี่", "น้อง"],
-      "typical_third": ["เขา", "เธอ", "มัน"],
-      "ending_particles": ["จ้ะ", "จ๊ะ", "นะ", "สิ", ""]
-    },
-    "3": {
-      "level": 3,
-      "name": "Neutral / Everyday Standard",
-      "description": "กลางๆ สุภาพทั่วไป สนทนาระหว่างคนรู้จักทั่วไป, เพื่อนร่วมงานระดับเดียวกัน, คนแปลกหน้า (ผม/ฉัน/คุณ, ครับ/ค่ะ ทั่วไป)",
-      "typical_self": ["ผม", "ฉัน", "เรา"],
-      "typical_target": ["คุณ", "เธอ", "นาย"],
-      "typical_third": ["เขา", "เธอ"],
-      "ending_particles": ["ครับ", "ค่ะ", "นะ"]
-    },
-    "4": {
-      "level": 4,
-      "name": "Formal / Respectful / Hierarchy",
-      "description": "ทางการ ให้เกียรติ สนทนากับผู้ใหญ่, ครูอาจารย์, ลูกค้า, หรือหัวหน้างานตามลำดับขั้น (ผม/ดิฉัน/คุณ/ท่าน, ครับ/ค่ะ เสมอ ห้ามมีคำสแลง)",
-      "typical_self": ["ผม", "ดิฉัน", "กระผม"],
-      "typical_target": ["คุณ", "ท่าน", "อาจารย์"],
-      "typical_third": ["ท่าน", "เขา"],
-      "ending_particles": ["ครับ", "ค่ะ"]
-    },
-    "5": {
-      "level": 5,
-      "name": "Honorific / Ceremonial / Ultra-Formal",
-      "description": "ทางการขั้นสูงสุด พิธีการ ขุนนาง ข้าราชบริพาร หรือเจ้านายชั้นสูง (กระผม/ข้าพเจ้า/ท่าน/ใต้เท้า, ขอรับ/เจ้าค่ะ/พ่ะย่ะค่ะ)",
-      "typical_self": ["กระผม", "ข้าพเจ้า", "ข้าน้อย"],
-      "typical_target": ["ท่าน", "ใต้เท้า", "นายท่าน", "ฝ่าบาท"],
-      "typical_third": ["ท่าน", "พระองค์"],
-      "ending_particles": ["ขอรับ", "เจ้าค่ะ", "พ่ะย่ะค่ะ", "เพคะ"]
-    }
-  },
-  "pronoun_mapping_rules": [
-    {
-      "rule_id": "TIER0_DYNAMIC_SEDUCTIVE_LUST",
-      "priority_score": 98,
-      "conditions": {
-        "dynamic_tags": {
-          "emotion": "EMO_AROUSED",
-          "tone": "TON_SEDUCTIVE"
-        }
-      },
-      "pronouns": {
-        "self": "ฉัน/เค้า",
-        "target": "เธอ/ตัวเอง",
-        "ending": "จ๊ะ/จ๋า"
-      },
-      "notes": "Override: สถานการณ์ยั่วยวน/บรรยากาศพาไป บังคับใช้สรรพนามออดอ้อนและเสียงอ่อน"
-    },
-    {
-      "rule_id": "TIER1_LOVE_HATE_TSUNDERE",
-      "priority_score": 90,
-      "conditions": {
-        "relation": {
-          "roles": [
-            "ROLE_CON_RIVAL",
-            "ROLE_SOC_PEER"
-          ],
-          "affinity": "AFF_CONFLICTED",
-          "power_dynamic": "DYN_EQUAL"
-        }
-      },
-      "pronouns": {
-        "self": "ฉัน",
-        "target": "นาย",
-        "ending": "ย่ะ/ยะ"
-      },
-      "notes": "คู่กัด/ปากไม่ตรงกับใจ (หากอารมณ์เปลี่ยนเป็น TON_HESITANT จะถูก Override ให้เสียงอ่อนลง)"
-    },
-    {
-      "rule_id": "TIER1_PREDATORY_HARASSMENT",
-      "priority_score": 95,
-      "conditions": {
-        "relation": {
-          "roles": [
-            "ROLE_SOC_VIP",
-            "ROLE_AUTH_MASTER"
-          ],
-          "affinity": "AFF_PREDATORY",
-          "power_dynamic": "DYN_DOMINANT"
-        },
-        "dynamic_tags": {
-          "tone": "TON_PLAYFUL"
-        }
-      },
-      "pronouns": {
-        "self": "ป๋า/พี่/ฉัน",
-        "target": "หนู/เธอ",
-        "ending": "จ๊ะ/คร้าบ"
-      },
-      "notes": "การคุกคามทางเพศจากผู้มีอำนาจ (ทำตัวตีสนิทแบบน่าขนลุก)"
-    },
-    {
-      "rule_id": "TIER1_OBSESSIVE_YANDERE",
-      "priority_score": 96,
-      "conditions": {
-        "relation": {
-          "roles": [
-            "ROLE_ROM_OFFICIAL",
-            "ROLE_ROM_ILLICIT"
-          ],
-          "affinity": "AFF_OBSESSIVE",
-          "power_dynamic": "DYN_DOMINANT"
-        },
-        "dynamic_tags": {
-          "tone": "TON_COLD"
-        }
-      },
-      "pronouns": {
-        "self": "ฉัน/พี่",
-        "target": "เธอ/หนู",
-        "ending": ""
-      },
-      "notes": "คลั่งรัก/หึงหวงรุนแรง (น้ำเสียงเย็นชาบังคับข่มขู่ แต่อ้างความรัก)"
-    },
-    {
-      "rule_id": "TIER2_MASTER_TO_OUTCAST",
-      "priority_score": 85,
-      "conditions": {
-        "relation": {
-          "roles": [
-            "ROLE_SOC_OUTCAST"
-          ],
-          "affinity": "AFF_HOSTILE"
-        },
-        "speaker_base": {
-          "power_dynamic": "DYN_DOMINANT"
-        }
-      },
-      "pronouns": {
-        "self": "ข้า/ฉัน",
-        "target": "เอ็ง/แก",
-        "ending": "วะ/เว้ย"
-      },
-      "notes": "คุยกับทาส/เชลย/ผู้ถูกตัดทิ้งจากสังคม ด้วยความเหยียดหยาม"
-    },
-    {
-      "rule_id": "TIER2_ROLE_AUTH_SUBMISSIVE_FANTASY",
-      "priority_score": 80,
-      "conditions": {
-        "relation": {
-          "roles": [
-            "ROLE_AUTH_MASTER"
-          ],
-          "power_dynamic": "DYN_SUBMISSIVE"
-        }
-      },
-      "pronouns": {
-        "self": "ข้าน้อย/กระหม่อม",
-        "target": "นายท่าน/ฝ่าบาท",
-        "ending": "ขอรับ/พ่ะย่ะค่ะ"
-      },
-      "notes": "หากเซ็ตอัปโลกเป็นยุคกลาง/จอมยุทธ์ ใช้ Rule นี้แทนกระผม/ครับ"
-    }
-  ],
   "tags": {
     "ROLE_KIN_ELDER": {
       "desc": "ญาติผู้ใหญ่/ผู้ปกครอง"
@@ -413,6 +246,1050 @@
     },
     "TON_GENTLE": {
       "desc": "นุ่มนวล/ปลอบประโลม"
+    }
+  },
+  "ending_registers": {
+    "_doc": "ระดับคำลงท้าย: ระบบล็อกเฉพาะ 'ระดับ' (สุภาพ/ไม่สุภาพ) ไม่ล็อกคำลงท้ายเชิงอารมณ์ (นะ/สิ/เถอะ/ล่ะ) ซึ่งให้ผู้แปลเลือกตามจังหวะประโยค",
+    "polite": [
+      "ครับ",
+      "ค่ะ",
+      "คะ",
+      "ขอรับ",
+      "เจ้าค่ะ",
+      "พ่ะย่ะค่ะ",
+      "เพคะ",
+      "ฮะ",
+      "คร้าบ"
+    ],
+    "polite_by_gender": {
+      "MALE": "ครับ",
+      "FEMALE": "ค่ะ"
+    }
+  },
+  "setting": "modern",
+  "pronoun_space": {
+    "_doc": "ทุกคู่ (ผู้พูด->ผู้ฟัง) ถูกแทนด้วยเวกเตอร์ 4 มิติ (-2..+2) ที่ได้จากแท็กสังเกตได้ซึ่ง AI เลือกรายฉาก แล้วรวมด้วยค่ามัธยฐานแยกตามบริบท; สรรพนามแต่ละคำมี 'พื้นที่' (regions: c=ศูนย์กลาง, w=ความกว้างต่อมิติ) ได้หลายก้อน คะแนน = max(weight*exp(-0.5*sum(((x-c)/w)^2))) เฉพาะมิติที่มีหลักฐาน × ตัวคูณ gate/prefer; คำที่ได้คะแนน >= option_ratio ของอันดับหนึ่งเป็นตัวเลือกสำรอง. setting (modern/historical/fantasy) เปิดปิดคำยุคเก่า. ระดับภาษาวรรณกรรม: กู/มึง เฉพาะหยาบขั้นสุด (politeness และ attitude ใกล้ -2 ทั้งคู่), หยาบทั่วไปใช้ ฉัน/แก, มัน ใช้กับสิ่งที่ไม่ใช่คน",
+    "option_ratio": 0.6,
+    "max_options": 3,
+    "plural_prefix": "พวก",
+    "dimensions": {
+      "politeness": {
+        "POL_VULGAR": -2,
+        "POL_BLUNT": -1,
+        "POL_PLAIN": 0,
+        "POL_POLITE": 1,
+        "POL_HONORIFIC": 2
+      },
+      "closeness": {
+        "CLO_STRANGER": -2,
+        "CLO_DISTANT": -1,
+        "CLO_ACQUAINTED": 0,
+        "CLO_FAMILIAR": 1,
+        "CLO_INTIMATE": 2
+      },
+      "power": {
+        "PWR_FAR_LOWER": -2,
+        "PWR_LOWER": -1,
+        "PWR_EQUAL": 0,
+        "PWR_HIGHER": 1,
+        "PWR_FAR_HIGHER": 2
+      },
+      "attitude": {
+        "ATT_HOSTILE": -2,
+        "ATT_COLD": -1,
+        "ATT_NEUTRAL": 0,
+        "ATT_WARM": 1,
+        "ATT_AFFECTIONATE": 2
+      }
+    },
+    "criteria": {
+      "politeness": "VULGAR=curses/slurs/crude insults; BLUNT=rough plain speech, commands, no softeners; PLAIN=ordinary casual-neutral speech; POLITE=polite verb forms, please/sir, softened requests; HONORIFIC=honorific/humble forms, ceremonial address",
+      "closeness": "STRANGER=first meeting or no familiarity; DISTANT=formal acquaintance; ACQUAINTED=knows each other casually (customer, neighbor); FAMILIAR=friends, coworkers, regulars; INTIMATE=spouse, lover, family, sexual partner",
+      "power": "speaker's standing vs listener in THIS scene: FAR_LOWER=servant to lord, child to adult stranger; LOWER=employee to boss, junior to senior, staff to customer; EQUAL; HIGHER=boss to employee, senior to junior; FAR_HIGHER=lord to servant",
+      "attitude": "HOSTILE=threat, contempt, aggression; COLD=irritated, dismissive; NEUTRAL; WARM=friendly, kind; AFFECTIONATE=loving, doting, flirting"
+    },
+    "contexts": {
+      "CTX_PUBLIC": "others present / work / service",
+      "CTX_PRIVATE": "one-on-one everyday talk",
+      "CTX_INTIMATE": "romantic or sexual moment",
+      "CTX_CONFLICT": "argument, threat, confrontation"
+    },
+    "legacy_tag_vectors": {
+      "_doc": "แปลงแท็กรุ่นเก่า (formality 1-5, AFF_/INT_/DYN_/ROLE_) เป็นเวกเตอร์ เพื่อใช้ checkpoint เดิมกับ --resynthesize-only และกฎ demographic",
+      "AFF_LOVING": {
+        "attitude": 2
+      },
+      "AFF_DEVOTED": {
+        "attitude": 2
+      },
+      "AFF_FOND": {
+        "attitude": 1
+      },
+      "AFF_FRIENDLY": {
+        "attitude": 1
+      },
+      "AFF_INTRIGUED": {
+        "attitude": 0.5
+      },
+      "AFF_NEUTRAL": {
+        "attitude": 0
+      },
+      "AFF_DISLIKE": {
+        "attitude": -1
+      },
+      "AFF_HOSTILE": {
+        "attitude": -2
+      },
+      "AFF_PREDATORY": {
+        "attitude": -1,
+        "closeness": -1
+      },
+      "INT_INTIMATE": {
+        "closeness": 2
+      },
+      "INT_CONFIDANT": {
+        "closeness": 1.5
+      },
+      "INT_CLOSE": {
+        "closeness": 1
+      },
+      "INT_FAMILIAR": {
+        "closeness": 1
+      },
+      "INT_CASUAL": {
+        "closeness": 0
+      },
+      "INT_DISTANT": {
+        "closeness": -1
+      },
+      "INT_ESTRANGED": {
+        "closeness": -2
+      },
+      "DYN_DOMINANT": {
+        "power": 1
+      },
+      "DYN_EQUAL": {
+        "power": 0
+      },
+      "DYN_SUBMISSIVE": {
+        "power": -1
+      },
+      "ROLE_CON_ENEMY": {
+        "attitude": -2
+      },
+      "ROLE_CON_RIVAL": {
+        "attitude": -1
+      },
+      "ROLE_AUTH_MASTER": {
+        "power": 1.5
+      },
+      "ROLE_AUTH_SERVANT": {
+        "power": -1.5
+      },
+      "FORMALITY_1": {
+        "politeness": -1.5
+      },
+      "FORMALITY_2": {
+        "politeness": -0.3
+      },
+      "FORMALITY_3": {
+        "politeness": 0.5
+      },
+      "FORMALITY_4": {
+        "politeness": 1.2
+      },
+      "FORMALITY_5": {
+        "politeness": 2
+      }
+    },
+    "min_mode_count": 2,
+    "register_switch_cues": {
+      "_doc": "สัญญาณว่าต้นฉบับเปลี่ยนระดับภาษาเองกลางฉาก: จาก pattern ที่ตรง ขั้นแปลย้ายไปใช้โหมดอื่นของคู่ที่มีอยู่จริงและเข้าเกณฑ์ bounds จนกว่าจะเจอ pattern ที่ bounds ว่าง (กลับเป็นปกติ) หรือจบฉาก; ตรวจตามลำดับ รายการแรกที่ตรงชนะ",
+      "ja": [
+        {
+          "pattern": "てめえ|テメエ|てめぇ|貴様",
+          "bounds": {
+            "politeness": {
+              "max": -1
+            }
+          }
+        },
+        {
+          "pattern": "お前|おまえ|オマエ",
+          "bounds": {
+            "politeness": {
+              "max": -0.5
+            }
+          }
+        },
+        {
+          "pattern": "です|ます|ました|ません|ください",
+          "bounds": {}
+        }
+      ],
+      "en": [
+        {
+          "pattern": "(?i)\\byou (bastard|bitch|asshole|scum)\\b",
+          "bounds": {
+            "politeness": {
+              "max": -1
+            }
+          }
+        },
+        {
+          "pattern": "(?i)\\b(sir|ma'am|madam|please)\\b",
+          "bounds": {}
+        }
+      ]
+    },
+    "audit_words": [
+      "ฉัน",
+      "กู",
+      "มึง",
+      "แก",
+      "เธอ"
+    ],
+    "audit_words_third": [
+      "แก",
+      "เธอ"
+    ],
+    "evidence_cues": {
+      "_doc": "ตัวยึดหลักฐานที่นับด้วยโค้ด (ทำซ้ำได้ผลเดิมทุกครั้ง): เมื่อสัดส่วนบรรทัดของคู่นั้นที่ตรง pattern >= min_ratio จะบีบค่ามิติให้อยู่ในช่วง min/max; ใช้ทุกภาษาพร้อมกัน (pattern ของแต่ละภาษาไม่ตรงข้ามภาษา) ไม่มีตารางของภาษาใดก็ยังทำงานได้",
+      "ja": [
+        {
+          "pattern": "てめえ|テメエ|てめぇ|貴様|ぶっ殺|殺すぞ|クソが",
+          "min_ratio": 0.1,
+          "bounds": {
+            "politeness": {
+              "max": -1.5
+            },
+            "attitude": {
+              "max": -1
+            }
+          }
+        },
+        {
+          "pattern": "お前|おまえ|オマエ|お主",
+          "min_ratio": 0.15,
+          "bounds": {
+            "politeness": {
+              "max": -0.5
+            }
+          }
+        },
+        {
+          "pattern": "でございます|いらっしゃ|申し訳ござ|恐れ入|恐縮|おっしゃ",
+          "min_ratio": 0.15,
+          "bounds": {
+            "politeness": {
+              "min": 1.2
+            }
+          }
+        },
+        {
+          "pattern": "です|ます|ください|でしょう",
+          "min_ratio": 0.5,
+          "bounds": {
+            "politeness": {
+              "min": 0.5
+            }
+          }
+        }
+      ],
+      "en": [
+        {
+          "pattern": "(?i)\\b(fuck\\w*|bitch|bastard|asshole|cunt)\\b",
+          "min_ratio": 0.1,
+          "bounds": {
+            "politeness": {
+              "max": -1.5
+            }
+          }
+        },
+        {
+          "pattern": "(?i)\\byour (highness|majesty|grace|excellency)\\b",
+          "min_ratio": 0.1,
+          "bounds": {
+            "politeness": {
+              "min": 1.8
+            },
+            "power": {
+              "max": -1.5
+            }
+          }
+        },
+        {
+          "pattern": "(?i)\\b(sir|ma'am|madam)\\b",
+          "min_ratio": 0.15,
+          "bounds": {
+            "politeness": {
+              "min": 0.8
+            },
+            "power": {
+              "max": -0.5
+            }
+          }
+        },
+        {
+          "pattern": "(?i)\\b(babe|baby|honey|sweetie|darling|sweetheart)\\b",
+          "min_ratio": 0.1,
+          "bounds": {
+            "closeness": {
+              "min": 1.5
+            },
+            "attitude": {
+              "min": 1
+            }
+          }
+        }
+      ]
+    },
+    "ending": {
+      "POLITE": {
+        "regions": [
+          {
+            "c": {
+              "politeness": 1
+            },
+            "w": {
+              "politeness": 0.8
+            },
+            "weight": 1.0
+          },
+          {
+            "c": {
+              "power": -1.5,
+              "politeness": 0
+            },
+            "w": {
+              "power": 0.8,
+              "politeness": 1.2
+            },
+            "weight": 0.7
+          }
+        ]
+      },
+      "NONE": {
+        "regions": [
+          {
+            "c": {
+              "politeness": -1
+            },
+            "w": {
+              "politeness": 1.0
+            },
+            "weight": 1.0
+          },
+          {
+            "c": {
+              "closeness": 1.8
+            },
+            "w": {
+              "closeness": 0.9
+            },
+            "weight": 0.7
+          }
+        ]
+      }
+    },
+    "prototypes": {
+      "self": {
+        "กู": {
+          "regions": [
+            {
+              "c": {
+                "politeness": -2,
+                "attitude": -2
+              },
+              "w": {
+                "politeness": 0.3,
+                "attitude": 0.4
+              },
+              "weight": 0.8
+            }
+          ],
+          "gate": {
+            "speaker_age": [
+              "TEEN",
+              "ADULT",
+              "ELDER",
+              "UNKNOWN"
+            ]
+          }
+        },
+        "ฉัน": {
+          "regions": [
+            {
+              "c": {
+                "politeness": 0,
+                "closeness": 0,
+                "attitude": 0
+              },
+              "w": {
+                "politeness": 1.5,
+                "closeness": 2.8,
+                "attitude": 2.8,
+                "power": 2.8
+              },
+              "weight": 1.0
+            },
+            {
+              "c": {
+                "politeness": -1.3,
+                "attitude": -1
+              },
+              "w": {
+                "politeness": 0.8,
+                "attitude": 1.4
+              },
+              "weight": 1.0
+            }
+          ],
+          "prefer": {
+            "speaker_gender": {
+              "MALE": 0.75
+            }
+          }
+        },
+        "ผม": {
+          "regions": [
+            {
+              "c": {
+                "politeness": 0.5
+              },
+              "w": {
+                "politeness": 1.2,
+                "closeness": 2.5,
+                "attitude": 2.5,
+                "power": 2.5
+              },
+              "weight": 1.0
+            }
+          ],
+          "gate": {
+            "speaker_gender": [
+              "MALE"
+            ]
+          }
+        },
+        "ดิฉัน": {
+          "regions": [
+            {
+              "c": {
+                "politeness": 1.8,
+                "closeness": -1
+              },
+              "w": {
+                "politeness": 0.6,
+                "closeness": 1.5
+              },
+              "weight": 1.0
+            }
+          ],
+          "gate": {
+            "speaker_gender": [
+              "FEMALE"
+            ]
+          }
+        },
+        "กระผม": {
+          "regions": [
+            {
+              "c": {
+                "politeness": 2,
+                "power": -1.5
+              },
+              "w": {
+                "politeness": 0.5,
+                "power": 0.8
+              },
+              "weight": 0.7
+            }
+          ],
+          "gate": {
+            "speaker_gender": [
+              "MALE"
+            ]
+          }
+        },
+        "เรา": {
+          "regions": [
+            {
+              "c": {
+                "politeness": -0.5,
+                "closeness": 1,
+                "attitude": 1
+              },
+              "w": {
+                "politeness": 1.0,
+                "closeness": 1.0,
+                "attitude": 1.2
+              },
+              "weight": 0.6
+            }
+          ]
+        },
+        "หนู": {
+          "regions": [
+            {
+              "c": {
+                "power": -1.5,
+                "attitude": 1,
+                "politeness": 0.5
+              },
+              "w": {
+                "power": 0.8,
+                "attitude": 1.5,
+                "politeness": 1.0
+              },
+              "weight": 0.8
+            }
+          ],
+          "gate": {
+            "speaker_age": [
+              "CHILD",
+              "TEEN"
+            ]
+          },
+          "prefer": {
+            "speaker_gender": {
+              "MALE": 0.5
+            }
+          }
+        },
+        "เค้า": {
+          "regions": [
+            {
+              "c": {
+                "closeness": 2,
+                "attitude": 2,
+                "politeness": -0.5
+              },
+              "w": {
+                "closeness": 0.6,
+                "attitude": 0.6,
+                "politeness": 0.8
+              },
+              "weight": 0.5
+            }
+          ]
+        },
+        "ข้า": {
+          "regions": [
+            {
+              "c": {
+                "politeness": -1,
+                "power": 0.5
+              },
+              "w": {
+                "politeness": 1.0,
+                "power": 1.5
+              },
+              "weight": 1.0
+            }
+          ],
+          "gate": {
+            "setting": [
+              "historical",
+              "fantasy"
+            ]
+          }
+        },
+        "ข้าน้อย": {
+          "regions": [
+            {
+              "c": {
+                "politeness": 1.5,
+                "power": -1.5
+              },
+              "w": {
+                "politeness": 0.8,
+                "power": 0.8
+              },
+              "weight": 1.0
+            }
+          ],
+          "gate": {
+            "setting": [
+              "historical",
+              "fantasy"
+            ]
+          }
+        },
+        "ข้าพเจ้า": {
+          "regions": [
+            {
+              "c": {
+                "politeness": 2,
+                "closeness": -2
+              },
+              "w": {
+                "politeness": 0.4,
+                "closeness": 0.8
+              },
+              "weight": 0.4
+            }
+          ]
+        }
+      },
+      "target": {
+        "มึง": {
+          "regions": [
+            {
+              "c": {
+                "politeness": -2,
+                "attitude": -2
+              },
+              "w": {
+                "politeness": 0.3,
+                "attitude": 0.4
+              },
+              "weight": 0.8
+            }
+          ],
+          "gate": {
+            "speaker_age": [
+              "TEEN",
+              "ADULT",
+              "ELDER",
+              "UNKNOWN"
+            ]
+          }
+        },
+        "แก": {
+          "regions": [
+            {
+              "c": {
+                "politeness": -1.3,
+                "attitude": -1
+              },
+              "w": {
+                "politeness": 0.7,
+                "attitude": 1.4
+              },
+              "weight": 1.0
+            },
+            {
+              "c": {
+                "politeness": -1,
+                "closeness": 1.5,
+                "attitude": 0
+              },
+              "w": {
+                "politeness": 0.8,
+                "closeness": 0.9,
+                "attitude": 1.2
+              },
+              "weight": 0.5
+            }
+          ]
+        },
+        "นาย": {
+          "regions": [
+            {
+              "c": {
+                "politeness": -0.5,
+                "closeness": 0.5,
+                "power": 0,
+                "attitude": 0
+              },
+              "w": {
+                "politeness": 0.8,
+                "closeness": 1.0,
+                "power": 1.2,
+                "attitude": 1.5
+              },
+              "weight": 0.8
+            },
+            {
+              "c": {
+                "politeness": -0.3,
+                "power": 1.0
+              },
+              "w": {
+                "politeness": 1.0,
+                "power": 0.8
+              },
+              "weight": 0.8
+            }
+          ],
+          "gate": {
+            "target_gender": [
+              "MALE"
+            ]
+          }
+        },
+        "เธอ": {
+          "regions": [
+            {
+              "c": {
+                "politeness": -0.3,
+                "closeness": 0.8,
+                "attitude": 0.5
+              },
+              "w": {
+                "politeness": 1.0,
+                "closeness": 1.5,
+                "attitude": 1.5
+              },
+              "weight": 1.0
+            }
+          ],
+          "prefer": {
+            "target_gender": {
+              "MALE": 0.5
+            },
+            "target_age": {
+              "ELDER": 0.1
+            }
+          }
+        },
+        "คุณ": {
+          "regions": [
+            {
+              "c": {
+                "politeness": 0.8,
+                "closeness": -0.5,
+                "power": -0.5
+              },
+              "w": {
+                "politeness": 1.0,
+                "closeness": 1.5,
+                "power": 1.0
+              },
+              "weight": 1.0
+            },
+            {
+              "c": {
+                "closeness": 2,
+                "politeness": 0.3,
+                "attitude": 1.5
+              },
+              "w": {
+                "closeness": 0.6,
+                "politeness": 0.8,
+                "attitude": 1.0
+              },
+              "weight": 0.6
+            }
+          ]
+        },
+        "ท่าน": {
+          "regions": [
+            {
+              "c": {
+                "politeness": 2,
+                "power": -1.5
+              },
+              "w": {
+                "politeness": 0.6,
+                "power": 0.8
+              },
+              "weight": 0.8
+            }
+          ]
+        },
+        "ตัวเอง": {
+          "regions": [
+            {
+              "c": {
+                "closeness": 2,
+                "attitude": 2,
+                "politeness": 0
+              },
+              "w": {
+                "closeness": 0.5,
+                "attitude": 0.7,
+                "politeness": 0.6
+              },
+              "weight": 0.35
+            }
+          ]
+        },
+        "หนู": {
+          "regions": [
+            {
+              "c": {
+                "power": 1,
+                "attitude": 1
+              },
+              "w": {
+                "power": 1.0,
+                "attitude": 1.2
+              },
+              "weight": 0.8
+            }
+          ],
+          "gate": {
+            "target_age": [
+              "CHILD",
+              "TEEN"
+            ]
+          }
+        },
+        "เอ็ง": {
+          "regions": [
+            {
+              "c": {
+                "politeness": -1,
+                "power": 1
+              },
+              "w": {
+                "politeness": 0.8,
+                "power": 1.2
+              },
+              "weight": 0.8
+            }
+          ],
+          "gate": {
+            "setting": [
+              "historical",
+              "fantasy"
+            ]
+          }
+        },
+        "เจ้า": {
+          "regions": [
+            {
+              "c": {
+                "politeness": -0.5,
+                "power": 1
+              },
+              "w": {
+                "politeness": 1.0,
+                "power": 1.0
+              },
+              "weight": 1.0
+            }
+          ],
+          "gate": {
+            "setting": [
+              "historical",
+              "fantasy"
+            ]
+          }
+        },
+        "นายท่าน": {
+          "regions": [
+            {
+              "c": {
+                "politeness": 1.5,
+                "power": -2
+              },
+              "w": {
+                "politeness": 0.8,
+                "power": 0.6
+              },
+              "weight": 1.0
+            }
+          ],
+          "gate": {
+            "setting": [
+              "historical",
+              "fantasy"
+            ]
+          }
+        },
+        "ฝ่าบาท": {
+          "regions": [
+            {
+              "c": {
+                "politeness": 2,
+                "power": -2
+              },
+              "w": {
+                "politeness": 0.4,
+                "power": 0.4
+              },
+              "weight": 1.0
+            }
+          ],
+          "gate": {
+            "setting": [
+              "historical",
+              "fantasy"
+            ]
+          }
+        }
+      },
+      "third_person": {
+        "เขา": {
+          "regions": [
+            {
+              "c": {},
+              "w": {},
+              "weight": 1.0
+            }
+          ],
+          "prefer": {
+            "target_gender": {
+              "FEMALE": 0.7
+            }
+          }
+        },
+        "เธอ": {
+          "regions": [
+            {
+              "c": {
+                "attitude": 0
+              },
+              "w": {
+                "attitude": 2.5
+              },
+              "weight": 1.1
+            }
+          ],
+          "gate": {
+            "target_gender": [
+              "FEMALE"
+            ]
+          }
+        },
+        "มัน": {
+          "regions": [
+            {
+              "c": {},
+              "w": {},
+              "weight": 1.2
+            },
+            {
+              "c": {
+                "politeness": -2,
+                "attitude": -2
+              },
+              "w": {
+                "politeness": 0.4,
+                "attitude": 0.5
+              },
+              "weight": 3.0
+            }
+          ],
+          "gate": {
+            "target_species": [
+              "NON_HUMAN",
+              "ANIMAL",
+              "OBJECT",
+              "MONSTER",
+              "HUMAN"
+            ]
+          },
+          "_doc": "สัตว์/สิ่งของ/สิ่งที่ไม่ใช่คนเป็นหลัก; กับคน (HUMAN x0.25) เป็นได้แค่ตัวเลือกเมื่อดูถูกขั้นสุด; ไม่รู้ชนิด = x0.3",
+          "prefer": {
+            "target_species": {
+              "HUMAN": 0.25
+            }
+          }
+        },
+        "ท่าน": {
+          "regions": [
+            {
+              "c": {
+                "politeness": 1.5,
+                "power": -1.5
+              },
+              "w": {
+                "politeness": 0.6,
+                "power": 0.8
+              },
+              "weight": 1.2
+            }
+          ]
+        },
+        "หล่อน": {
+          "regions": [
+            {
+              "c": {
+                "attitude": -1,
+                "politeness": 0
+              },
+              "w": {
+                "attitude": 0.8,
+                "politeness": 1.0
+              },
+              "weight": 0.5
+            }
+          ],
+          "gate": {
+            "target_gender": [
+              "FEMALE"
+            ]
+          }
+        },
+        "หมอนั่น": {
+          "regions": [
+            {
+              "c": {
+                "attitude": -1.3,
+                "politeness": -0.8
+              },
+              "w": {
+                "attitude": 0.8,
+                "politeness": 1.0
+              },
+              "weight": 0.9
+            }
+          ],
+          "gate": {
+            "target_gender": [
+              "MALE",
+              "UNKNOWN"
+            ]
+          }
+        },
+        "ยัยนั่น": {
+          "regions": [
+            {
+              "c": {
+                "attitude": -1.3,
+                "politeness": -0.8
+              },
+              "w": {
+                "attitude": 0.8,
+                "politeness": 1.0
+              },
+              "weight": 0.9
+            }
+          ],
+          "gate": {
+            "target_gender": [
+              "FEMALE"
+            ]
+          }
+        }
+      }
+    },
+    "group_stances": {
+      "_doc": "ADR-040: เวกเตอร์ของท่าทีผู้พูดต่อ 'กลุ่ม' (Triad ตอบ group.stance) -> สรรพนามพหูพจน์ผ่าน pronoun_space เดียวกัน + plural_prefix; respect=ยกย่อง (ปราศรัย), polite=สุภาพทั่วไป (ไอดอล-ผู้ชม), senior=ผู้ใหญ่/ครู-ผู้น้อย, close=เพื่อนสนิท, rough=ดูแคลน/หยาบ",
+      "respect": {
+        "politeness": 2,
+        "closeness": -1,
+        "power": -1,
+        "attitude": 1
+      },
+      "polite": {
+        "politeness": 1,
+        "closeness": -1,
+        "power": 0,
+        "attitude": 1
+      },
+      "senior": {
+        "politeness": 0,
+        "closeness": 0,
+        "power": 1,
+        "attitude": 1
+      },
+      "close": {
+        "politeness": -1,
+        "closeness": 1,
+        "power": 0,
+        "attitude": 0
+      },
+      "rough": {
+        "politeness": -1,
+        "closeness": 0,
+        "power": 1,
+        "attitude": -1
+      }
     }
   }
 }

@@ -8,26 +8,22 @@ ATF Universal Ren'Py UI Image-Button Localizer
 โดยไม่แตะต้องไฟล์ภาพต้นฉบับภาษาอังกฤษ)
 """
 
+import argparse
+import csv
 import json
 import os
+import re
 import sys
 from typing import Dict, Optional, Tuple
 
 from PIL import Image, ImageDraw, ImageFont
 
 WORKSPACE_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../.."))
-MANIFEST_PATH = os.path.join(WORKSPACE_ROOT, "data", "project_manifest.json")
-
-DEFAULT_BUTTON_LABELS: Dict[str, str] = {
-    "changelocation": "เปลี่ยนสถานที่",
-    "bathrooms": "ห้องน้ำ",
-    "classroom": "ห้องเรียน",
-    "rooftop": "ดาดฟ้า",
-    "outside": "ข้างนอก",
-    "hallway": "โถงทางเดิน",
-    "leave": "ออกไป",
-    "goinside": "เข้าไปข้างใน",
-}
+SRC_DIR = os.path.join(WORKSPACE_ROOT, "src")
+if SRC_DIR not in sys.path:
+    sys.path.insert(0, SRC_DIR)
+from atf.core.manifest_loader import get_manifest_path
+MANIFEST_PATH = get_manifest_path(WORKSPACE_ROOT)
 
 
 def _find_thai_font(tl_dir: str) -> str:
@@ -105,15 +101,79 @@ def localize_button_pair(
     img.save(dst_path, "PNG")
 
 
+def auto_discover_button_labels(game_dir: str, csv_path: str = "", glossary_path: str = "") -> Dict[str, str]:
+    """
+    ค้นหาคู่ปุ่มภาพ `*_idle.png` / `*_hover.png` ใน game/images/ แบบอัตโนมัติด้วย OCR (ImageTextDetector)
+    และจับคู่คำแปลภาษาไทยจาก CSV / Master Glossary โดยไม่ต้องฮาร์ดโค้ดชื่อปุ่ม
+    """
+    from atf.core.image_text_detector import ImageTextDetector
+
+    trans_lookup: Dict[str, str] = {}
+    if glossary_path and os.path.exists(glossary_path):
+        try:
+            with open(glossary_path, "r", encoding="utf-8") as gf:
+                gdoc = json.load(gf)
+            for sec in ("Characters", "Places", "Items", "Terms"):
+                for k, v in (gdoc.get(sec) or {}).items():
+                    if isinstance(v, dict) and v.get("th"):
+                        trans_lookup[k.strip().lower()] = str(v["th"]).strip()
+        except Exception:
+            pass
+
+    if csv_path and os.path.exists(csv_path):
+        try:
+            with open(csv_path, "r", encoding="utf-8-sig", errors="ignore") as cf:
+                rows = list(csv.reader(cf))
+            if len(rows) > 1:
+                hdr = [c.strip().lower() for c in rows[0]]
+                o_i = hdr.index("original") if "original" in hdr else 0
+                t_i = hdr.index("initial") if "initial" in hdr else 1
+                for r in rows[1:]:
+                    if len(r) > max(o_i, t_i):
+                        o_s, t_s = r[o_i].strip(), r[t_i].strip()
+                        if o_s and t_s and o_s != t_s:
+                            trans_lookup[o_s.lower()] = t_s
+        except Exception:
+            pass
+
+    src_images_dir = os.path.join(game_dir, "images")
+    if not os.path.isdir(src_images_dir):
+        return {}
+
+    discovered: Dict[str, str] = {}
+    for fn in sorted(os.listdir(src_images_dir)):
+        if not fn.lower().endswith("_idle.png"):
+            continue
+        key = fn[:-len("_idle.png")]
+        hover_p = os.path.join(src_images_dir, f"{key}_hover.png")
+        idle_p = os.path.join(src_images_dir, fn)
+        if not os.path.exists(hover_p):
+            continue
+        ocr_res = ImageTextDetector.detect_text(idle_p, min_score=0.6, engine="auto")
+        lines = [ln.get("text", "").strip() for ln in (ocr_res.get("lines") or []) if ln.get("text", "").strip()]
+        ocr_txt = " ".join(lines).strip()
+        if not ocr_txt:
+            continue
+        th_hit = trans_lookup.get(ocr_txt.lower()) or trans_lookup.get(key.lower())
+        if th_hit:
+            discovered[key] = th_hit
+    return discovered
+
+
 def run_localize_buttons(
     game_dir: str,
     tl_dir: str,
     labels: Optional[Dict[str, str]] = None,
+    csv_path: str = "",
+    glossary_path: str = "",
 ) -> int:
     src_images_dir = os.path.join(game_dir, "images")
     dst_images_dir = os.path.join(tl_dir, "images")
     font_path = _find_thai_font(tl_dir)
-    mapping = labels or DEFAULT_BUTTON_LABELS
+    mapping = labels or auto_discover_button_labels(game_dir, csv_path=csv_path, glossary_path=glossary_path)
+    if not mapping:
+        print("ℹ️ [UI Button] ไม่พบปุ่มคู่ *_idle.png/*_hover.png ที่มีคำแปลตรงในคลัง (สามารถใช้ `python atf.py images --scan/--push` หรือระบุ `--labels-json`)")
+        return 0
 
     count = 0
     for key, thai_text in mapping.items():
@@ -136,9 +196,25 @@ def run_localize_buttons(
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="ATF Universal Ren'Py UI Image-Button Localizer")
+    parser.add_argument("--labels-json", type=str, default=None, help="ไฟล์ JSON จับคู่ชื่อปุ่ม -> คำแปลภาษาไทย")
+    args = parser.parse_args()
+
     with open(MANIFEST_PATH, "r", encoding="utf-8") as f:
         manifest = json.load(f)
     g_dir = manifest["renpy_game_dir"]
     t_dir = manifest["renpy_tl_dir"]
-    total = run_localize_buttons(g_dir, t_dir)
+    o_dir = manifest.get("output_dir", "")
+    json_path = args.labels_json or (os.path.join(o_dir, "ui_button_labels.json") if o_dir else "")
+    loaded_labels: Dict[str, str] = {}
+    if json_path and os.path.exists(json_path):
+        with open(json_path, "r", encoding="utf-8") as jf:
+            loaded_labels = json.load(jf)
+    total = run_localize_buttons(
+        g_dir,
+        t_dir,
+        labels=loaded_labels,
+        csv_path=manifest.get("output_processed_csv", ""),
+        glossary_path=manifest.get("output_glossary_json", ""),
+    )
     print(f"🎉 สร้างปุ่ม UI ภาษาไทยสำเร็จทั้งหมด {total} ไฟล์ -> {os.path.join(t_dir, 'images')}")

@@ -354,7 +354,7 @@ def write_audit_report(profiles_dir: str, out_report_path: str) -> None:
         "",
     ]
     disc_total = 0
-    for fp in sorted(glob.glob(os.path.join(profiles_dir, "*.json"))):
+    for fp in sorted(glob.glob(os.path.join(glob.escape(profiles_dir), "*.json"))):
         d = load_json_safe(fp) or {}
         cname = d.get("name", os.path.splitext(os.path.basename(fp))[0])
         th_name = d.get("th_name", cname)
@@ -393,6 +393,71 @@ def write_audit_report(profiles_dir: str, out_report_path: str) -> None:
     print(f"📝 บันทึกรายงานเปรียบเทียบ Description vs Keys แล้วที่: {out_report_path} (พบจุดสังเกต {disc_total} รายการ)")
 
 
+class _BioBlockedError(RuntimeError):
+    """Raised when LLM repeatedly refuses/times out on dialogue evidence even after bisect."""
+
+
+def build_deterministic_keys_bio(pdata: Dict[str, Any]) -> Dict[str, Any]:
+    """สร้างคำอธิบายภาษาไทยจาก Structured Keys โดยตรงเมื่อ LLM ปฏิเสธ/ไม่ตอบสนอง"""
+    cname = pdata.get("name", "Unknown")
+    th_name = pdata.get("th_name", cname)
+    ident = pdata.get("identity", {})
+    bs = pdata.get("base_state", {})
+    per_tags = [p.get("tag", "") for p in bs.get("personality", []) if isinstance(p, dict) and p.get("tag")]
+    sp = pdata.get("base_speech_style") or bs.get("speech_style", {})
+    char_desc = (
+        f"{th_name} ({cname}) — เพศ: {ident.get('gender', 'UNKNOWN')}, "
+        f"ช่วงวัย: {ident.get('age', 'UNKNOWN')}, "
+        f"บุคลิก: {', '.join(per_tags) if per_tags else 'ไม่ระบุ'}, "
+        f"สรรพนามแทนตัว: '{'/'.join(sp.get('self_options') or [sp.get('self_pronoun', '')])}'"
+    )
+    rel_descs: Dict[str, str] = {}
+    for r in bs.get("relationships", []):
+        if not isinstance(r, dict):
+            continue
+        tname = r.get("target_name", "")
+        if not tname:
+            continue
+        rsp = r.get("speech_style", {})
+        roles = ", ".join(r.get("roles", [])) or "ไม่ระบุบทบาท"
+        contexts = ", ".join(m.get("context", "") for m in r.get("evidence_modes") or []) or "ไม่ระบุ"
+        rel_descs[tname] = (
+            f"บทบาท: {roles} | บริบทที่พบ: {contexts} "
+            f"(แทนตัว '{'/'.join(rsp.get('self_options') or [rsp.get('self_pronoun', '')])}', "
+            f"เรียกอีกฝ่าย '{'/'.join(rsp.get('target_options') or [rsp.get('target_pronoun', '')])}')"
+        )
+    return {
+        "character_description": char_desc,
+        "relationship_descriptions": rel_descs,
+        "key_discrepancies": [
+            "[LLM_SAFETY_BLOCKED] สรุปจาก Structured Keys อัตโนมัติเนื่องจาก LLM ไม่ตอบสนอง/ปฏิเสธการประมวลผลบทสนทนา (ควรตรวจทานด้วยตนเอง)"
+        ],
+    }
+
+
+def _fallback_keys_only_bio(pdata: Dict[str, Any], bridge_url: str = BRIDGE_URL) -> Dict[str, Any]:
+    """ลองสรุปจาก Structured Keys เพียงอย่างเดียว (ไม่ส่งบทสนทนาดิบ) หากไม่ผ่านให้ใช้ Deterministic Fallback"""
+    cname = pdata.get("name", "Unknown")
+    print(f"    🛡️ [Safety Fallback] กำลังลองสรุป Bio ของ {cname} จาก Structured Keys โดยไม่ส่งบทสนทนาดิบ...")
+    sys_prompt, usr_prompt = build_bio_prompt(
+        pdata,
+        "(Dialogue evidence omitted due to content-filter timeout; summarize strictly from CURRENT STRUCTURED KEYS above.)",
+        1,
+        1,
+    )
+    try:
+        trigger_new_chat(bridge_url)
+        raw = call_chatgpt_api(usr_prompt, system_prompt=sys_prompt, bridge_url=bridge_url, max_retries=1)
+        obj = extract_bio_json(raw)
+        discs = [str(x).strip() for x in obj.get("key_discrepancies", []) if str(x).strip()]
+        discs.append("[LLM_KEYS_ONLY_FALLBACK] สรุปจาก Structured Keys เนื่องจากบทสนทนาดิบถูกปฏิเสธ/หมดเวลา")
+        obj["key_discrepancies"] = discs
+        return obj
+    except Exception as ex:
+        print(f"    ⚠️ [Keys-Only Fallback Failed] {cname}: {ex} -> ใช้ Deterministic Keys Summary แทน")
+        return build_deterministic_keys_bio(pdata)
+
+
 def main():
     parser = argparse.ArgumentParser(description="ATF Universal Profile Bio & Relationship Description Enricher")
     parser.add_argument("--dry-run", action="store_true", help="ดูตัวอย่าง Prompt และจำนวนตัวละครโดยไม่เรียก Bridge")
@@ -415,7 +480,7 @@ def main():
         write_audit_report(profiles_dir, audit_report_path)
         return
 
-    profile_files = sorted(glob.glob(os.path.join(profiles_dir, "*.json")))
+    profile_files = sorted(glob.glob(os.path.join(glob.escape(profiles_dir), "*.json")))
     if not profile_files:
         print(f"❌ ไม่พบไฟล์โปรไฟล์ใน: {profiles_dir}")
         sys.exit(1)
@@ -500,12 +565,12 @@ def main():
             if total_calls == 0 or total_calls % 4 == 0:
                 trigger_new_chat(BRIDGE_URL)
 
-            max_attempts = 3
+            max_attempts = 2
             last_err = None
             raw = ""
             for attempt in range(1, max_attempts + 1):
                 try:
-                    raw = call_chatgpt_api(usr_prompt, system_prompt=sys_prompt, bridge_url=BRIDGE_URL)
+                    raw = call_chatgpt_api(usr_prompt, system_prompt=sys_prompt, bridge_url=BRIDGE_URL, max_retries=1)
                     obj = extract_bio_json(raw)
                     total_calls += 1
                     return obj
@@ -520,21 +585,24 @@ def main():
 
             # Adaptive Bisect (No-Skip Resilience)
             lines = chunk_text.splitlines()
-            if len(lines) > 30 and depth < 3:
+            if len(lines) > 30 and depth < 2:
                 mid = len(lines) // 2
                 print(f"    ✂️ [Adaptive Bisect] แบ่ง {cname} {label} ({len(lines)} บรรทัด) เป็น 2 ส่วน...")
                 s1 = _run_bio_chunk("\n".join(lines[:mid]), f"{label}a", cur_summary, depth + 1)
                 s2 = _run_bio_chunk("\n".join(lines[mid:]), f"{label}b", s1, depth + 1)
                 return s2
 
-            print(f"❌ [ABORT - NO SKIP] ไม่สามารถสรุป Bio ของ {cname} ({label}): {last_err}")
-            sys.exit(1)
+            raise _BioBlockedError(f"ไม่สามารถสรุป Bio ของ {cname} ({label}): {last_err}")
 
-        for b_idx in range(start_batch, len(batches)):
-            running_summary = _run_bio_chunk(batches[b_idx], f"Batch {b_idx+1}/{len(batches)}", running_summary)
-            char_progress[cname] = {"next_batch": b_idx + 1, "running_summary": running_summary}
-            _save_bio_checkpoint()
-            print(f"    ✅ Batch {b_idx+1}/{len(batches)} สำเร็จ")
+        try:
+            for b_idx in range(start_batch, len(batches)):
+                running_summary = _run_bio_chunk(batches[b_idx], f"Batch {b_idx+1}/{len(batches)}", running_summary)
+                char_progress[cname] = {"next_batch": b_idx + 1, "running_summary": running_summary}
+                _save_bio_checkpoint()
+                print(f"    ✅ Batch {b_idx+1}/{len(batches)} สำเร็จ")
+        except _BioBlockedError as be:
+            print(f"    ⚠️ [Blocked/Timeout] {be}")
+            running_summary = _fallback_keys_only_bio(pdata, bridge_url=BRIDGE_URL)
 
         char_desc = str((running_summary or {}).get("character_description", "")).strip()
         rel_descs = (running_summary or {}).get("relationship_descriptions", {})

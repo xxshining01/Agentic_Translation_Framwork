@@ -267,16 +267,268 @@ class ATFPluginCSVBridge:
                 writer.writerow([
                     entry["original"],
                     entry.get("initial", ""),
-                    "plugins.js",
-                    str(idx),
+                    entry.get("filename", "plugins.js"),
+                    entry.get("row", str(idx)),
                     entry["note"],
-                    "UI/Plugin",
+                    entry.get("role", "UI/Plugin"),
                     entry["speaker"],
-                    "Yes"
+                    entry.get("displayable", "Yes")
                 ])
 
 
-def extract_plugin_texts(plugins_js_path=DEFAULT_PLUGINS_JS, output_csv_path=DEFAULT_OUTPUT_CSV):
+# ---------------------------------------------------------------------------------------------
+# ข้อความที่เขียนไว้ในโค้ดของปลั๊กอินเอง (www/js/plugins/*.js) — ไม่ได้อยู่ใน parameters ของ plugins.js
+# ดึงทุก string literal ที่มีอักษร CJK ออกมา แล้วตัดสิน Displayable ตามตำแหน่งในโค้ด (ผู้ใช้ตรวจ/แก้ภายหลังได้)
+# คำแปลถูกใช้ผ่านตารางภาษาตอนวาดข้อความเท่านั้น (ไม่แก้ไฟล์ .js) จึงไม่กระทบตรรกะของเกม
+# ---------------------------------------------------------------------------------------------
+CJK_RE = re.compile(r"[　-ヿ㐀-鿿＀-￯]")
+_REGEX_PREV = set("(,=:[!&|?{};+-*%<>~^")
+_REGEX_KW = {"return", "typeof", "case", "do", "else", "in", "of", "void", "yield", "delete", "throw", "new"}
+_ESC = {"n": "\n", "t": "\t", "r": "\r", "b": "\b", "f": "\f", "v": "\v", "0": "\0"}
+
+
+def _js_unescape(body: str) -> str:
+    out, i = [], 0
+    while i < len(body):
+        c = body[i]
+        if c != "\\":
+            out.append(c)
+            i += 1
+            continue
+        n = body[i + 1] if i + 1 < len(body) else ""
+        try:
+            if n == "u" and body[i + 2:i + 3] == "{":
+                j = body.index("}", i)
+                out.append(chr(int(body[i + 3:j], 16)))
+                i = j + 1
+                continue
+            if n in "ux":
+                w = 4 if n == "u" else 2
+                out.append(chr(int(body[i + 2:i + 2 + w], 16)))
+                i += 2 + w
+                continue
+        except ValueError:
+            pass
+        if n != "\n":  # backslash-newline = ต่อบรรทัด
+            out.append(_ESC.get(n, n))
+        i += 2
+    return "".join(out)
+
+
+def js_string_literals(src: str) -> List[Tuple[int, str, bool, int, int]]:
+    """(บรรทัด, ข้อความ, เป็น template ที่มี ${...}, offset เริ่ม, offset จบ) ของทุก string literal
+    นอกคอมเมนต์และ regex literal"""
+    res: List[Tuple[int, str, bool, int, int]] = []
+    i, n, line, prev = 0, len(src), 1, ""
+    while i < n:
+        c = src[i]
+        if c == "\n":
+            line += 1
+            i += 1
+            continue
+        if c.isspace():
+            i += 1
+            continue
+        if src.startswith("//", i):
+            j = src.find("\n", i)
+            i = n if j < 0 else j
+            continue
+        if src.startswith("/*", i):
+            j = src.find("*/", i + 2)
+            j = n if j < 0 else j + 2
+            line += src.count("\n", i, j)
+            i = j
+            continue
+        if c in "'\"`":
+            j, start_line, has_expr = i + 1, line, False
+            while j < n:
+                d = src[j]
+                if d == "\\":
+                    j += 2
+                    continue
+                if c == "`" and src.startswith("${", j):
+                    has_expr, depth, j = True, 1, j + 2
+                    while j < n and depth:
+                        depth += {"{": 1, "}": -1}.get(src[j], 0)
+                        j += 1
+                    continue
+                if d == c or (d == "\n" and c != "`"):
+                    break
+                j += 1
+            body = src[i + 1:j]
+            line += body.count("\n")
+            res.append((start_line, body if has_expr else _js_unescape(body), has_expr, i, j + 1))
+            i, prev = j + 1, "x"
+            continue
+        if c == "/" and prev in _REGEX_PREV | {""}:  # regex literal: ข้ามทั้งก้อน (อาจมี ' " อยู่ข้างใน)
+            j, in_cls = i + 1, False
+            while j < n and src[j] != "\n":
+                d = src[j]
+                if d == "\\":
+                    j += 2
+                    continue
+                if d == "[":
+                    in_cls = True
+                elif d == "]":
+                    in_cls = False
+                elif d == "/" and not in_cls:
+                    break
+                j += 1
+            i = j + 1
+            while i < n and src[i].isalpha():
+                i += 1
+            prev = "x"
+            continue
+        if c.isalnum() or c in "_$":
+            m = re.match(r"[A-Za-z0-9_$]+", src[i:i + 64])
+            word = m.group(0) if m else c
+            prev = "(" if word in _REGEX_KW else "x"
+            i += len(word)
+            continue
+        prev = c
+        i += 1
+    return res
+
+
+_DEBUG_CALL_RE = re.compile(r"\b(?:console\.\w+|alert|throw|(?:new\s+)?\w*Error)\s*\(?[^;{}]*$")
+_READING_LIST_RE = re.compile(r"(?:[^:,]+:[぀-ゟー]+,?)+")
+
+
+def classify_js_literal(src: str, start: int, end: int, text: str) -> Tuple[bool, str]:
+    """(แสดงบนจอได้ไหม, เหตุผล) — ตัดเฉพาะกรณีที่มั่นใจว่าไม่ใช่ข้อความบนจอ ที่เหลือถือว่าแสดง"""
+    before, after = src[max(0, start - 160):start], src[end:end + 8]
+    stmt = re.split(r"[;{}]", before)[-1]
+    if _DEBUG_CALL_RE.search(stmt):
+        return False, "debug/error message"
+    if re.search(r"(?:[!=]==?|\bcase)\s*$", before) or re.match(r"\s*[!=]==?", after):
+        return False, "compared as a keyword"
+    if after.lstrip().startswith(":") and before.rstrip()[-1:] in ("{", ","):
+        return False, "object key"
+    if not re.search(r"[0-9A-Za-z぀-ヺー-ヿ㐀-鿿０-９Ａ-Ｚａ-ｚ]", text):
+        return False, "punctuation only"
+    if re.fullmatch(r"[぀-ヿー]", text):
+        return False, "single kana"
+    if _READING_LIST_RE.fullmatch(text):
+        return False, "text:reading table"
+    if re.fullmatch(r"[\w\-.]+(?:/[\w\-.]+)+", text):
+        return False, "file/resource path"
+    return True, "shown"
+
+
+def extract_js_source_texts(plugins_js_path: str, plugins_data: List[Dict[str, Any]],
+                            reference_strings: Set[str]) -> List[Dict[str, Any]]:
+    """ทุก string literal ที่มีอักษร CJK ในไฟล์ปลั๊กอินที่เกมโหลด (www/js/plugins/<name>.js)"""
+    enabled = {p.get("name"): bool(p.get("status")) for p in plugins_data}
+    plugin_dir = os.path.join(os.path.dirname(os.path.abspath(plugins_js_path)), "plugins")
+    found: Dict[str, Dict[str, Any]] = {}
+    for fname in sorted(os.listdir(plugin_dir)) if os.path.isdir(plugin_dir) else []:
+        if not fname.endswith(".js"):
+            continue
+        name = fname[:-3]
+        with open(os.path.join(plugin_dir, fname), "r", encoding="utf-8", errors="ignore") as f:
+            src = f.read()
+        for line, text, has_expr, start, end in js_string_literals(src):
+            if has_expr or not CJK_RE.search(text):
+                continue
+            shown, reason = classify_js_literal(src, start, end, text)
+            if not enabled.get(name, False):
+                shown, reason = False, "plugin not enabled in plugins.js"
+            if text in reference_strings:
+                shown, reason = True, reason + " (in reference lang table)"
+            prev = found.get(text)
+            if prev is None or (shown and prev["displayable"] == "No"):
+                found[text] = {"original": text, "initial": "", "filename": f"js/plugins/{fname}", "row": str(line),
+                               "note": f"js-literal: {reason}", "speaker": name, "role": "UI/Plugin",
+                               "displayable": "Yes" if shown else "No"}
+    return list(found.values())
+
+
+def pattern_display_form(regex: str) -> Optional[str]:
+    """'^(\\d+)日目、朝$' -> '$1日目、朝' ; คืน None ถ้ามีโครงสร้าง regex นอกกลุ่มที่แปลงเป็นข้อความไม่ได้"""
+    body = regex[1:] if regex.startswith("^") else regex
+    body = body[:-1] if body.endswith("$") and not body.endswith("\\$") else body
+    out, i, group = [], 0, 0
+    while i < len(body):
+        c = body[i]
+        if c == "\\":
+            nxt = body[i + 1:i + 2]
+            if not nxt or nxt.isalnum():
+                return None
+            out.append(nxt)
+            i += 2
+            continue
+        if c == "(":
+            if body[i + 1:i + 2] == "?":
+                return None
+            depth, j, in_cls = 1, i + 1, False
+            while j < len(body) and depth:
+                d = body[j]
+                if d == "\\":
+                    j += 2
+                    continue
+                if d == "[":
+                    in_cls = True
+                elif d == "]":
+                    in_cls = False
+                elif not in_cls:
+                    depth += {"(": 1, ")": -1}.get(d, 0)
+                j += 1
+            group += 1
+            out.append(f"${group}")
+            i = j
+            continue
+        if c in "[].*+?{}|^$":
+            return None
+        out.append(c)
+        i += 1
+    return "".join(out) if group else None
+
+
+def extract_lang_patterns(www_dir: str, target_lang: str) -> Tuple[List[Dict[str, Any]], Set[str]]:
+    """อ่านตารางภาษาที่เกมมีมาให้ (www/data/lang/*.json ยกเว้นของภาษาเป้าหมาย):
+    คืน (แถว pattern สำหรับแปล, ชุดคีย์ strings ไว้เทียบ) — ไม่ใช้คำแปลของภาษาอื่นเป็นต้นแบบ"""
+    lang_dir = os.path.join(www_dir, "data", "lang")
+    rows: Dict[str, Dict[str, Any]] = {}
+    keys: Set[str] = set()
+    for fname in sorted(os.listdir(lang_dir)) if os.path.isdir(lang_dir) else []:
+        if not fname.endswith(".json") or fname[:-5] == target_lang:
+            continue
+        try:
+            with open(os.path.join(lang_dir, fname), "r", encoding="utf-8-sig") as f:
+                table = json.load(f)
+        except Exception:
+            continue
+        keys.update(k for k in (table.get("strings") or {}) if isinstance(k, str))
+        for idx, pat in enumerate(table.get("patterns") or [], start=1):
+            if not (isinstance(pat, list) and pat and isinstance(pat[0], str)) or pat[0] in rows:
+                continue
+            shown = pattern_display_form(pat[0])
+            if shown and CJK_RE.search(shown):
+                rows[pat[0]] = {"original": shown, "initial": "", "filename": f"lang/{fname}", "row": str(idx),
+                                "note": pat[0], "speaker": "Pattern", "role": "UI/Pattern", "displayable": "Yes"}
+    return list(rows.values()), keys
+
+
+def merge_existing(entries: List[Dict[str, Any]], output_csv_path: str) -> int:
+    """คงคำแปล (และ Displayable ที่ผู้ใช้ตรวจแล้ว) จาก CSV เดิมตามข้อความต้นฉบับ — การสกัดซ้ำต้องไม่ลบงานแปล"""
+    if not os.path.exists(output_csv_path):
+        return 0
+    with open(output_csv_path, "r", encoding="utf-8-sig", newline="") as f:
+        old = {r.get("Original", ""): r for r in csv.DictReader(f)}
+    kept = 0
+    for e in entries:
+        r = old.get(e["original"])
+        if r is None:
+            continue
+        if (r.get("Initial") or "").strip():
+            e["initial"] = r["Initial"]
+            kept += 1
+        if r.get("Filename") == e.get("filename", "plugins.js") and r.get("Displayable"):
+            e["displayable"] = r["Displayable"]
+    return kept
+
+
+def extract_plugin_texts(plugins_js_path=DEFAULT_PLUGINS_JS, output_csv_path=DEFAULT_OUTPUT_CSV, target_lang="th"):
     start_t = time.time()
     print("=" * 80, flush=True)
     print("🧩 EXTRACTING RPG MAKER MV PLUGIN TEXTS (SDD-015 / SAD-013 COMPLIANT)", flush=True)
@@ -319,6 +571,18 @@ def extract_plugin_texts(plugins_js_path=DEFAULT_PLUGINS_JS, output_csv_path=DEF
             else:
                 skipped_count += 1
 
+    www_dir = os.path.dirname(os.path.dirname(os.path.abspath(plugins_js_path)))
+    pattern_rows, ref_strings = extract_lang_patterns(www_dir, target_lang)
+    seen = {e["original"] for e in extracted_entries}
+    js_rows = [e for e in extract_js_source_texts(plugins_js_path, plugins_data, ref_strings) if e["original"] not in seen]
+    extracted_entries += js_rows + pattern_rows
+    kept = merge_existing(extracted_entries, output_csv_path)
+    js_shown = sum(1 for e in js_rows if e["displayable"] == "Yes")
+    print(f"  • ข้อความในโค้ดปลั๊กอิน (www/js/plugins/*.js): {len(js_rows):,} ข้อความ "
+          f"(แสดงบนจอ {js_shown:,} / ไม่แสดง {len(js_rows) - js_shown:,} — ดูเหตุผลในคอลัมน์ Note)", flush=True)
+    print(f"  • pattern ข้อความที่มีตัวเลข/ตัวแปร จากตารางภาษาที่เกมมีมา: {len(pattern_rows):,} รายการ", flush=True)
+    print(f"  • คงคำแปลเดิมจาก CSV เดิม: {kept:,} แถว", flush=True)
+
     elapsed = time.time() - start_t
     print(f"\n📊 EXTRACTION SUMMARY (Completed in {elapsed:.2f}s):", flush=True)
     print(f"  • ข้อความ UI/Plugin ที่สกัดออกมาสำเร็จ: {len(extracted_entries):,} ข้อความ", flush=True)
@@ -336,7 +600,9 @@ def extract_plugin_texts(plugins_js_path=DEFAULT_PLUGINS_JS, output_csv_path=DEF
 
 if __name__ == "__main__":
     try:
-        manifest_path = os.path.join(BASE_DIR, "data", "project_manifest.json")
+        sys.path.insert(0, os.path.join(BASE_DIR, "src"))
+        from atf.core.manifest_loader import get_manifest_path
+        manifest_path = get_manifest_path(BASE_DIR)  # เดิมอ่าน data/project_manifest.json ตรงๆ: เขียนทับ output จริงแม้สั่งผ่าน manifest อื่น
         default_js = DEFAULT_PLUGINS_JS
         default_out = DEFAULT_OUTPUT_CSV
 
@@ -357,9 +623,10 @@ if __name__ == "__main__":
         parser = argparse.ArgumentParser(description="Extract RPG Maker MV Plugin UI Texts to ATF CSV")
         parser.add_argument("--js", "--plugins-js", dest="js", type=str, default=default_js, help="Path to plugins.js")
         parser.add_argument("--out", "--output-csv", dest="out", type=str, default=default_out, help="Path to output CSV")
+        parser.add_argument("--lang", default="th", help="ภาษาเป้าหมาย: ตารางภาษา www/data/lang/<lang>.json ของเกม (ถ้ามี) ไม่ถูกใช้เทียบ")
         args = parser.parse_args()
 
-        extract_plugin_texts(args.js, args.out)
+        extract_plugin_texts(args.js, args.out, args.lang)
     except Exception as e:
         import traceback
         print(f"\n❌ FATAL ERROR: {e}", file=sys.stderr, flush=True)

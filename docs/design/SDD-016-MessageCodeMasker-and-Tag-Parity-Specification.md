@@ -102,6 +102,20 @@ class MessageCodeMasker:
    - Pattern: `r"\\V\[(\d+)\]"` $\to$ `<var id="\1"/>`
    - Pattern: `r"\\N\[(\d+)\]"` $\to$ `<actor id="\1"/>`
 
+### 3.3 Universal Ren'Py Invariant Literal Masking & Structural Classification (D-001)
+สำหรับเอนจิน `renpy` ตัว `MessageCodeMasker` จะปกป้องรหัส/ตัวแปรที่ต้องคงรูป 1:1 ก่อนส่ง LLM โดยไม่ฮาร์ดโค้ดชื่อตัวแปรเฉพาะเกม:
+- **Pattern (`RENPY_LITERAL_PATTERN`):**
+  `r"(?<!\{)\{[^{}\r\n]*\}(?!\})|(?<!%)%(?:\([^)]+\))?[#0\-+]*(?:\d+|\*)?(?:\.(?:\d+|\*))?[hlL]?[diouxXeEfFgGcrsa]"`
+  - ข้าม `{{...}}` (escaped braces), ข้าม `%%` / `%%d` (escaped percent), และตัด space ออกจาก printf flags (`[#0\-+]*`) เพื่อไม่ให้ข้อความอย่าง `"100% de"` / `"50% off"` ถูกจับผิดพลาด
+- **Marker Format:** แปลงเป็นโทเคนคงรูป `⟦ATF_KEEP_0001⟧` พร้อมบันทึก `literal_kinds[marker]` แบบ Structural Zero-Hardcode:
+  1. `text_tag`: แท็กมาตรฐานของ Ren'Py (`RENPY_BUILTIN_TEXT_TAGS`), แท็กปิด `{/...}`, แท็ก disambiguation `{#...}`, หรือแท็กคู่ที่พบ `{/tag}` ในข้อความเดียวกัน
+  2. `format_specifier`: printf format slots (`%d`, `%+d`, `%s`, `%.1f`, `%(key)s`)
+  3. `runtime_placeholder`: `{...}` ที่ไม่ใช่แท็ก Ren'Py (เช่น `{tu}`, `{favorito}`, `{name}`, `{0}`) ซึ่งจะถูกแทนที่ด้วยค่า/ชื่อผู้เล่นตอนรันเกม
+- **Hard 1:1 Multiset Parity & Repair:**
+  - `unmask()` ตรวจทั้งความครบถ้วนของ `⟦ATF_KEEP_...⟧` และความเท่ากันแบบ Multiset 1:1 ของ literal หลังถอดหน้ากาก (ตรวจทั้ง missing/extra และ marker ตกค้าง)
+  - `chatgpt_translator_runner.py` ฝังกฎในทั้ง `MASTER_SYSTEM_INSTRUCTION` และ `MINI_SYSTEM_INVARIANT`, ส่ง `runtime_placeholders` แบบสากล, รัน Repair Pass เมื่อไม่ผ่าน parity และปฏิเสธ batch หากยังล้มเหลว (`No Skip`)
+  - `LQATranslationAuditor` และ `verify_localization_triad.py` (Dimension 9) บังคับตรวจ 1:1 multiset parity และบล็อก Spreadsheet Formula Error Tokens (`#ERROR!`, `#NAME?`, ฯลฯ) ระดับ FATAL
+
 ---
 
 ## 4. Resilience & Auto-Repair Logic

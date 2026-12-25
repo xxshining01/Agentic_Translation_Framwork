@@ -52,7 +52,8 @@ from atf.tools.watchdog_telemetry import (
     report_command_start,
 )
 
-MANIFEST_PATH = os.path.join(WORKSPACE_ROOT, "data", "project_manifest.json")
+from atf.core.manifest_loader import get_manifest_path
+MANIFEST_PATH = get_manifest_path(WORKSPACE_ROOT)
 
 # แมปชื่อสคริปต์ภายใน -> ชื่อคำสั่งมาตรฐานของ atf.py (Universal Command Detection)
 SCRIPT_TO_ATF_COMMAND: Dict[str, str] = {
@@ -80,14 +81,7 @@ SCRIPT_TO_ATF_COMMAND: Dict[str, str] = {
 DEFAULT_MATCH_PATTERNS: List[str] = ["atf.py"] + list(SCRIPT_TO_ATF_COMMAND.keys())
 
 
-def load_manifest() -> Dict[str, Any]:
-    if os.path.exists(MANIFEST_PATH):
-        try:
-            with open(MANIFEST_PATH, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except Exception:
-            pass
-    return {}
+from atf.core.manifest_loader import load_manifest
 
 
 def get_watchdog_log_path(manifest: Dict[str, Any]) -> str:
@@ -431,6 +425,7 @@ def _run_and_monitor_relaunch(
     poll_interval: int,
     progress_before: int,
     mtime_before: float,
+    echo_prefix: str = "  [Worker] ",
 ) -> Tuple[int, bool, str, str]:
     """
     สั่งรันคำสั่งเดิมซ้ำผ่าน Popen และเฝ้าดูแบบเรียลไทม์:
@@ -467,7 +462,7 @@ def _run_and_monitor_relaunch(
                         tail_lines.append(clean_line)
                         rf.write(clean_line + "\n")
                         rf.flush()
-                        print(f"  [Worker] {clean_line}", flush=True)
+                        print(f"{echo_prefix}{clean_line}", flush=True)
         except Exception:
             pass
 
@@ -726,6 +721,55 @@ def run_watchdog(
         write_log(log_path, "🛑 [CANCELLED] ผู้ใช้ยกเลิก Watchdog ด้วยตนเอง (ไม่มีการปิดเครื่อง)")
 
 
+def parse_step(text: str) -> List[str]:
+    """One step of --run: a JSON list (from the UI, paths with spaces stay whole) or a plain 'translate --batches 5'."""
+    text = (text or "").strip()
+    return [str(a) for a in json.loads(text)] if text.startswith("[") else text.split()
+
+
+def run_supervised(steps: List[List[str]], resume: bool, shutdown: bool, max_retries: int = 3,
+                   grace_seconds: int = 60, poll_interval: int = 15, dry_run: bool = False) -> int:
+    """Start the ATF commands itself, one after another, with two independent policies:
+    resume   - an API/Bridge crash relaunches the same command (it continues from its checkpoint), up to max_retries
+               failures in a row; a relaunch that saved new work resets the count.
+    shutdown - power off when the run ends (all steps done, or given up), so the machine does not stay on.
+    A later step starts only after the previous one completed (room for 'then run the next stage')."""
+    manifest = load_manifest()
+    log_path = get_watchdog_log_path(manifest)
+    write_log(log_path, f"🐕 [SUPERVISE] steps={[' '.join(s) for s in steps]} | resume={resume} | shutdown={shutdown}")
+    outcome, detail = "completed", "ทุกขั้นเสร็จ"
+    for step in steps:
+        name = step[0] if step else "unknown"
+        cmd = [sys.executable, os.path.join(WORKSPACE_ROOT, "atf.py"), *step]
+        failures, history = 0, []
+        while True:
+            tel = read_runtime_status(manifest)
+            code, progressed, tail, _ = _run_and_monitor_relaunch(
+                cmd, name, manifest, log_path, poll_interval,
+                int(tel.get("progress_batches_done") or 0), get_latest_activity_mtime(manifest), echo_prefix="")
+            tel = read_runtime_status(manifest)
+            reason, why = classify_stop_reason(exit_code=code, telemetry=tel, captured_tail=tail)
+            write_log(log_path, f"📊 [{name}] exit={code} progressed={progressed} reason={reason.upper()} | {why}")
+            if reason == "completed":
+                break
+            history.append({"timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "kind": reason,
+                            "exit_code": code, "error_detail": why, "last_response": tel.get("last_response", ""), "log_tail": tail})
+            failures = 1 if progressed else failures + 1
+            if resume and reason == "api_bridge_error" and failures < max_retries:
+                write_log(log_path, f"🛠️ [AUTO-RESUME {failures}/{max_retries}] รัน '{name}' ต่อจากจุดเดิมใน 5 วินาที...")
+                time.sleep(5.0)
+                continue
+            write_incident_report(manifest, name, reason.upper(), why, history, tel, log_path)
+            outcome, detail = reason, f"'{name}' หยุด: {why}"
+            break
+        if outcome != "completed":
+            break
+    write_log(log_path, f"🏁 [END] {outcome.upper()} | {detail}")
+    if shutdown:
+        execute_force_shutdown(grace_seconds, detail, log_path, dry_run=dry_run)
+    return 0 if outcome == "completed" else 1
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="ATF Universal Intelligent Watchdog & Auto-Recovery Guard (Windows)")
     parser.add_argument(
@@ -770,7 +814,15 @@ if __name__ == "__main__":
         action="store_true",
         help="Detect running process and simulate shutdown trigger without actually shutting down Windows",
     )
+    parser.add_argument("--run", action="append", default=None,
+                        help="Start and supervise this ATF command (repeat for steps run in order); JSON list or plain text")
+    parser.add_argument("--resume", action="store_true", help="With --run: relaunch on API/Bridge crash to continue from the checkpoint")
+    parser.add_argument("--shutdown", action="store_true", help="With --run: power off when the run ends")
     args = parser.parse_args()
+
+    if args.run:
+        sys.exit(run_supervised([parse_step(r) for r in args.run], args.resume, args.shutdown, args.max_retries,
+                                args.grace, args.interval, args.dry_run))
 
     patterns = args.match if args.match else list(DEFAULT_MATCH_PATTERNS)
     run_watchdog(

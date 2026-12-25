@@ -11,16 +11,19 @@ glob: "*"
 - ต้องเขียนโค้ดให้ตรงตาม Structure/Schema ที่เอกสารระบุไว้โดยห้ามคิดเองหรืออนุมานเอาเองอย่างเด็ดขาด
 - หากพบว่ามีจุดที่ไม่สอดคล้องกันระหว่าง Code กับเอกสาร ต้องแจ้งผู้ใช้ก่อนเสมอ
 
-## 2. Mandatory Verification (ตรวจงานก่อนส่ง 100%)
-- **[RULE_MANDATORY_VERIFICATION]**: ก่อนจะแจ้งผลลัพธ์หรือแจ้งว่าดำเนินการเสร็จเรียบร้อยแล้ว จะต้องทำการตรวจสอบทุกรายละเอียดให้ครบถ้วน:
-  1. ตรวจสอบชื่อไฟล์จริงบน Disk (ห้ามเดาหรือพิมพ์ชื่อไฟล์ผิด เช่น `tlas_glossary.json` vs `glossary.json`)
-  2. ตรวจสอบ Data Structure / Schema ในไฟล์จริงเทียบกับโค้ดที่ดึงข้อมูล (ห้ามสมมติโครงสร้าง JSON เอาเอง)
-  3. ตรวจสอบ Logic และ Flow การทำงานทุกฟังก์ชันว่าเชื่อมต่อกันได้จริงโดยไม่มีจุดหลุด
-  4. ต้องรันสคริปต์ตรวจสอบหรือสร้างคำสั่งทดสอบที่ผ่านการ Verify ทุกจุดอย่างแท้จริง
+## 2. Mandatory Verification (ตรวจงานและพิสูจน์ผลลัพธ์เชิงเนื้อหาก่อนส่ง 100%)
+- **[RULE_MANDATORY_VERIFICATION]**: การรันผ่าน (Exit Code 0 / ไม่ Crash) **ไม่ถือว่าผ่านการตรวจสอบ** — ก่อนแจ้งผลลัพธ์หรือแจ้งให้ผู้ใช้รันงานจริง ต้องพิสูจน์ **"ความถูกต้องของผลลัพธ์จริงตามลอร์และโครงสร้างเกม"** ครบทุกมิติที่เกี่ยวข้องกับงานที่แก้:
+  1. **ไฟล์และ Schema จริงบน Disk:** ตรวจสอบชื่อไฟล์จริงและโครงสร้าง JSON/CSV จริง ห้ามเดาหรือสมมุติ
+  2. **Triad Fidelity (Speaker / Listener / Third_Person):** พิสูจน์ว่า `Speaker` ตรงตามต้นฉบับเกมจริง, `Listener` อยู่ในกลุ่ม Candidate ของซีนนั้นจริงและสอดคล้องกับเป้าหมายของประโยค (ไม่ซ้ำ `Speaker`/`Third_Person` และไม่หลุดเป็นค่าเทียมอย่าง `Protagonist` หรือ `System` ในบทสนทนา)
+  3. **Pronoun, Profile & Taxonomy Compliance:** พิสูจน์ว่าผลการใช้สรรพนาม (บุรุษที่ 1/2/3) และหางเสียงตรงตาม Character Profile, Pairwise Matrix และ `taxonomy.json` จริง
+  4. **Glossary & Dic Adherence:** พิสูจน์ว่าชื่อเฉพาะและคำศัพท์ใน `tlas_glossary.json` และ `dic_glossary.json` ถูกใช้ตรงตามที่กำหนด
+  5. **`_()` / `_atf_tr()` Injection Safety & Displayable Scope:** พิสูจน์ว่าการครอบข้อความลงไฟล์เกมไม่ทำให้ Syntax/AST พังจนเกมบั๊ก และทุกจุดที่ครอบเป็น Displayable Text จริง (หรือหากมีจุดที่ไม่ใช่ Displayable ระบบกรอง/ตั้ง `Displayable == 'No'` ข้ามการแปลได้ถูกต้อง)
+  6. **Scene Segmentation Parity:** พิสูจน์ว่า `scene_packets.json` แบ่งก้อนซีนตรงตามโครงสร้างซีน/Beat/Event ของตัวเกมจริง ไม่รวมข้ามซีนและไม่ทำข้อความหาย
 
 ## 3. Terminal Execution Protocol (ระเบียบการสั่งรันคำสั่งบนเทอร์มินัล)
-- **[RULE_USER_TERMINAL_ONLY]**: ในการทำงานจริง ห้ามรันโค้ดด้วยตนเอง ให้ส่งคำสั่งรันมาให้กับผู้ใช้เพื่อสั่งรันเองบน Terminal ทั้งแบบ **PowerShell** และ **CMD (Command Prompt)**
-- ต้องจัดรูปแบบคำสั่งให้ผู้ใช้ Copy-Paste ใช้งานได้ทันทีโดยไม่ต้องแก้ไข Path เพิ่มเติม
+- **[RULE_USER_TERMINAL_ONLY]**: แยกชัดเจนระหว่าง **"การรันงานจริง (Production Run)"** กับ **"การรันทดสอบจำลองเชิงผลลัพธ์ (Read-Only / Sandboxed Outcome Verification)"**:
+  1. **Production / Live Runs (ผู้ใช้สั่งรันเองเท่านั้น):** ห้าม Agent แอบรันคำสั่งผลิตงานจริงที่แก้ไขไฟล์ตัวเกม ไฟล์ผลลัพธ์จริง (`processed_dialogues_v3.csv`, `tl/`, `tlas/`) หรือยิงงานแปลจริงผ่าน ChatGPT Bridge ด้วยตนเอง ต้องจัดเตรียมคำสั่งทั้งแบบ **PowerShell** และ **CMD (Command Prompt)** ที่ Copy-Paste ใช้งานได้ทันทีส่งให้ผู้ใช้รันเองเสมอ
+  2. **Read-Only & Sandboxed Outcome Verification (บังคับให้ Agent รันพิสูจน์ผลลัพธ์จริงก่อนส่งงาน):** อนุญาตและ **บังคับ** ให้ Agent รันสคริปต์ตรวจแบบ Read-Only (`py_compile`, `check_zero_hardcode.py`, `audit_full_proof.py`, `verify`, Unit Tests) และ **จำลองรันบนสำเนาชั่วคราว (Temp Sandbox Copy + Mock Bridge)** เพื่อตรวจยืนยันถึง **"ผลลัพธ์จริงหลังทำงาน"** (Triad, สรรพนามตาม Profile/Taxonomy, Glossary/Dic, `_()` Safety/Displayable, และการแบ่งซีน) โดย **ห้ามแตะต้องหรือเขียนทับไฟล์จริงของโปรเจกต์/ตัวเกม** แล้วรายงานหลักฐานผลลัพธ์จริงก่อนส่งคำสั่งให้ผู้ใช้รันเสมอ
 
 ## 4. Fundamental System Principles (หลักการพื้นฐานของระบบ)
 1. **State Persistence (Checkpointing):** งานประเภท Long-running Task หรืองานประมวลผลข้อมูลแบบ Batch จะต้องมีระบบ Checkpoint (บันทึกความคืบหน้าลงฮาร์ดดิสก์เป็นระยะ) เสมอ! ห้ามเก็บข้อมูลที่ประมวลผลเป็นชั่วโมงๆ ไว้ใน RAM อย่างเดียวเด็ดขาด เพื่อป้องกันความเสียหายเมื่อระบบขัดข้องและให้สามารถรันต่อ (Resume) จากจุดเดิมได้ทันที
@@ -52,15 +55,19 @@ glob: "*"
   2. **Zero Modification of Game Internals:** ข้อมูลใดๆ ที่เป็นกลไกการควบคุมเกมเบื้องหลังที่ผู้เล่นมองไม่เห็น (`Displayable == 'No'`) เช่น โค้ดคำสั่ง (Script Code), ตัวแปร (Variables), สวิตช์ (Switches), ชื่อ Event ภายใน, พารามิเตอร์ระบบ หรือ Developer Comments ต้องคงสภาพต้นฉบับภาษาเดิม 100% ห้ามแปลเด็ดขาด เพื่อป้องกันปัญหาเกมแครช (Zero Game Crash)
   3. **Plugin Text Localization Scope:** สำหรับปลั๊กอิน (Plugin Texts / Parameters) ให้สกัดและแปลเฉพาะข้อความในส่วนติดต่อผู้ใช้ (UI Strings, Menu Text, Command Labels, Displayed Picture Text) ที่แสดงผลบนหน้าจอให้ผู้เล่นเห็นเท่านั้น พารามิเตอร์เชิงเทคนิค ตัวแปร และฟังก์ชันภายในปลั๊กอินห้ามแตะต้องเด็ดขาด
 
-## 8. Rule Compliance Pre-Delivery Verification & Audit Reporting (การตรวจสอบและรายงานการปฏิบัติตามกฎทุกข้อ)
-- **[RULE_PRE_DELIVERY_COMPLIANCE_AUDIT]**:
-  1. **Mandatory Self-Audit Before Reporting:** ก่อนส่งมอบงานหรือรายงานผลลัพธ์ให้ผู้ใช้ทุกครั้ง AI Assistant จะต้องทำการตรวจสอบตนเองซ้ำ (Self-Audit) เทียบกับกฎเหล็กทุกข้อใน `.agents/rules/` และ `.agents/AGENTS.md` อย่างเข้มงวด 100%
-  2. **Explicit Compliance Section in Response:** ในข้อความรายงานสรุปผลงาน ต้องมีส่วน **"รายงานการตรวจสอบความสอดคล้องกับกฎของระบบ (Rule Compliance Audit Report)"** อธิบายอย่างเป็นรูปธรรมว่าทำไมโค้ดหรือการกระทำในแต่ละส่วนถึงไม่ละเมิดกฎ:
-     - ทำไมถึงสอดคล้องกับ `[RULE_ZERO_HARDCODE]` (ไม่มีการฮาร์ดโค้ดชื่อตัวละคร, เพศ, หรือค่าเฉพาะเกมในซอร์สโค้ด)
-     - ทำไมถึงสอดคล้องกับ `[RULE_UNIVERSAL_PARADIGM]` (ทำงานได้กับทุกเกมแบบ Plug-and-Play ขับเคลื่อนจาก Data บน Disk เท่านั้น)
-     - ทำไมถึงสอดคล้องกับ `[RULE_SYSTEM_PRINCIPLES]` (มี State Persistence Checkpoint, Adaptive Resilience, No Timeout, No Skip)
-     - ทำไมถึงสอดคล้องกับ `[RULE_USER_TERMINAL_ONLY]` (เตรียมคำสั่งรันให้ผู้ใช้สั่งเอง ทั้ง PowerShell และ CMD)
-     - ทำไมถึงสอดคล้องกับ `[RULE_DOC_ADHERENCE]` & `[RULE_MANDATORY_VERIFICATION]` (ตรวจสอบไฟล์จริงบนดิสก์และ Schema ครบถ้วน)
+## 8. Mechanical Zero-Hardcode Gate & Mandatory Code-Change Audit Loop (การป้องกันและตรวจสอบ Hardcode ทุกครั้งที่แก้/เขียนโค้ด)
+- **[RULE_ZERO_HARDCODE_GATE]**:
+  1. **Pre-Edit Literal Origin Check:** ก่อนเรียก `edit_file` หรือ `write_file` ลงใน `src/atf/`, ทุก String Literal, Regex Pattern, ชื่อฟังก์ชัน, ชื่อตัวแปร, และชื่อ Screen ที่กำลังจะเขียนลงโค้ด ต้องมาจากมาตรฐานของ Python / Ren'Py / RPGM / ATF เท่านั้น — ห้ามหยิบชื่อที่มาจากไฟล์ของเกมเป้าหมาย (เช่น ชื่อตัวละคร EN/TH, ชื่อฟังก์ชันเฉพาะเกม, ชื่อตัวแปร `ALL_CAPS` เฉพาะเกม, ชื่อ Screen เฉพาะเกม, หรือพาธเครื่อง) ลงใน `src/atf/` โดยเด็ดขาด
+  2. **Mandatory Hardcode Check & Fix-Until-Clean Loop:** ทุกครั้งที่มีการปรับปรุงโค้ดของระบบใหม่ หรือเขียนไฟล์โค้ดใหม่ขึ้นมา ไฟล์นั้นจะต้องถูกตรวจสอบ Hardcode (ผ่าน Antigravity `PreToolUse` Hook `.agents/hooks.json` และ/หรือสคริปต์ `scripts/check_zero_hardcode.py`):
+     - หากตรวจพบการ Hardcode ให้ทำการปรับปรุงแก้ไขโดยทันที ห้ามหาทางเลี่ยงตัวตรวจ
+     - ต้องตรวจสอบ Hardcode ซ้ำทุกครั้งหลังแก้ไข จนมั่นใจว่าไม่มี Hardcode ที่ตรวจสอบได้หลงเหลืออยู่เลย (0 Violations)
+  3. **Concise Post-Edit Hardcode Audit Summary (รายงานโดยสรุปเฉพาะรอบที่แก้/สร้างโค้ด):**
+     - ไม่ต้องแปะรายงาน Compliance Audit ซ้ำๆ ในคำตอบที่ไม่ได้แก้ไขโค้ด
+     - **แต่ทุกครั้งที่มีการแก้ไขหรือสร้างไฟล์โค้ดใหม่** หลังปรับปรุงเสร็จพร้อมใช้งาน ต้องรายงานผลลัพธ์โดยสรุปให้ผู้ใช้ทราบครบ 4 ประเด็น:
+       1. เกิดอะไรขึ้นบ้าง (ไฟล์ที่สร้าง/แก้ไข)
+       2. ตรวจพบการ Hardcode หรือไม่ และพบตรงไหน (ไฟล์/บรรทัด/ค่าที่พบ)
+       3. ดำเนินการแก้ไขอย่างไร และแก้ไปกี่ครั้ง
+       4. ผลการตรวจสอบ Hardcode ซ้ำหลังแก้เป็นอย่างไร (ผ่าน 0 Violations หรือมีข้อสังเกตใด)
 
 
 

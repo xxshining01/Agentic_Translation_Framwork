@@ -120,10 +120,24 @@ class SmartLineSplitter:
             return init_text
 
         orig_lines = orig_text.split("\n")
+
+        # บรรทัดว่างท้ายต้นฉบับ (เช่น "…\n") เป็นโครงสร้าง ไม่ใช่เนื้อความ: ตัดเฉพาะบรรทัดที่มีข้อความ แล้วเติมบรรทัดว่างคืนท้าย
+        n_tail = 0
+        while len(orig_lines) - n_tail > 1 and not orig_lines[-1 - n_tail].strip():
+            n_tail += 1
+        if n_tail:
+            body = cls.split_thai_to_match_original("\n".join(orig_lines[:-n_tail]), re.sub(r"\s+$", "", init_text))
+            return body + "\n" * n_tail
+
         num_target_lines = len(orig_lines)
 
         # ถ้าต้นฉบับมีบรรทัดเดียว ไม่ต้องตัด
         if num_target_lines <= 1:
+            return init_text
+
+        # AI แบ่งบรรทัดมาเท่าต้นฉบับแล้วและไม่มีบรรทัดว่าง: เชื่อจุดตัดของ AI (ตัดตามความหมาย ดีกว่าตัดตามสัดส่วนความยาว)
+        init_lines = init_text.split("\n")
+        if len(init_lines) == num_target_lines and all(l.strip() for l in init_lines[1:]) and cls.extract_prefix(init_lines[0])[1].strip():
             return init_text
 
         # สกัด prefix ของบรรทัดแรก
@@ -564,7 +578,7 @@ def restore_backup(backup_csv_path, target_csv_path=None, backup_cp_path=None, t
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Smart Line-Break Restorer for RPG Maker Translations")
     parser.add_argument("--test", action="store_true", help="Run unit tests on sample rows")
-    parser.add_argument("--file", type=str, default="Example RPGM Game/SSPV034v1.35 - Trans - Processed_v3_translated (1).csv", help="Target CSV file")
+    parser.add_argument("--file", type=str, default=None, help="Target CSV file")
     parser.add_argument("--checkpoint", type=str, default="data/tlas/chatgpt_translation_checkpoint.json", help="Checkpoint path")
     parser.add_argument("--dry-run", action="store_true", help="Simulate without modifying files")
     parser.add_argument("--only-single-lines", action="store_true", help="Only repair single un-split lines (init_nl == 0)")
@@ -572,6 +586,12 @@ if __name__ == "__main__":
     parser.add_argument("--restore", type=str, default=None, help="Restore from specified backup CSV file")
     args = parser.parse_args()
 
+    if not args.file and not args.test:
+        sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "../..")))
+        from atf.core.manifest_loader import load_manifest
+        args.file = load_manifest().get("output_enriched_csv")
+        if not args.file:
+            sys.exit("❌ ระบุ --file <CSV> (manifest ไม่มี output_enriched_csv)")
     if args.test:
         run_tests()
     elif args.restore:

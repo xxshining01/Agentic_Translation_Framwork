@@ -238,7 +238,7 @@ def get_thai_font(size: int = 18, custom_font_name: Optional[str] = None) -> Any
 
     for fdir in local_font_dirs:
         if os.path.exists(fdir):
-            for fp in glob.glob(os.path.join(fdir, "*.ttf")):
+            for fp in glob.glob(os.path.join(glob.escape(fdir), "*.ttf")):
                 try:
                     return ImageFont.truetype(fp, size=size)
                 except Exception:
@@ -505,640 +505,8 @@ def fit_thai_text_to_box(
 # ==============================================================================
 
 def get_ground_truth_catalog_entries(with_translations: bool = False) -> List[Dict[str, str]]:
-    """
-    พจนานุกรมบทสนทนาจริงและพิกัดกล่องแชตโทรศัพท์มือถือของ Masaru และ Shion
-    (ถอดข้อความตรงตามภาพต้นฉบับ 100% โดยค่าเริ่มต้นจะปล่อย Thai_Text ว่างไว้เพื่อเริ่มการแปลจริง)
-    """
-    entries = []
-
-    # 1. RVPhoneMasaru1
-    entries.append({
-        "Image_Filename": "RVPhoneMasaru1.png", "Box_Index": "1",
-        "X": "422", "Y": "150", "Width": "208", "Height": "90",
-        "Original_Text": "Ah Dan..good evening...I did try to tell Ms.Shion about you having to see to something but she's a good girl so.. 21:00",
-        "Thai_Text": "อ่า แดน.. สวัสดีตอนเย็นนะ... ลุงพยายามบอกคุณชิออนแล้วว่าเธอต้องไปจัดการธุระ แต่เธอเป็นเด็กดีน่ะสิ.. 21:00",
-        "Speaker": "Masaru", "Role": "Phone/Chat", "Text_Color": "#333333", "Bg_Color": "#F7F7F7", "Font_Size": "14"
-    })
-
-    # 2. RVPhoneMasaru2
-    entries.append({
-        "Image_Filename": "RVPhoneMasaru2.png", "Box_Index": "1",
-        "X": "422", "Y": "150", "Width": "208", "Height": "90",
-        "Original_Text": "Ah Dan..good evening...I did try to tell Ms.Shion about you having to see to something but she's a good girl so.. 21:00",
-        "Thai_Text": "อ่า แดน.. สวัสดีตอนเย็นนะ... ลุงพยายามบอกคุณชิออนแล้วว่าเธอต้องไปจัดการธุระ แต่เธอเป็นเด็กดีน่ะสิ.. 21:00",
-        "Speaker": "Masaru", "Role": "Phone/Chat", "Text_Color": "#333333", "Bg_Color": "#F7F7F7", "Font_Size": "14"
-    })
-    entries.append({
-        "Image_Filename": "RVPhoneMasaru2.png", "Box_Index": "2",
-        "X": "412", "Y": "260", "Width": "207", "Height": "90",
-        "Original_Text": "She can be pretty stubborn, haha..but don't worry, I'll be there for her and I'll watch after her. 21:01",
-        "Thai_Text": "เธอก็ดื้อพอตัวเลยล่ะ ฮ่าฮ่า.. แต่ไม่ต้องห่วงนะ ลุงจะคอยอยู่เป็นเพื่อนและดูแลเธอให้เอง 21:01",
-        "Speaker": "Masaru", "Role": "Phone/Chat", "Text_Color": "#333333", "Bg_Color": "#F7F7F7", "Font_Size": "14"
-    })
-
-    # 3. RVPhoneMasaru3
-    entries.append({
-        "Image_Filename": "RVPhoneMasaru3.png", "Box_Index": "1",
-        "X": "422", "Y": "150", "Width": "208", "Height": "90",
-        "Original_Text": "Ah Dan..good evening...I did try to tell Ms.Shion about you having to see to something but she's a good girl so.. 21:00",
-        "Thai_Text": "อ่า แดน.. สวัสดีตอนเย็นนะ... ลุงพยายามบอกคุณชิออนแล้วว่าเธอต้องไปจัดการธุระ แต่เธอเป็นเด็กดีน่ะสิ.. 21:00",
-        "Speaker": "Masaru", "Role": "Phone/Chat", "Text_Color": "#333333", "Bg_Color": "#F7F7F7", "Font_Size": "14"
-    })
-    entries.append({
-        "Image_Filename": "RVPhoneMasaru3.png", "Box_Index": "2",
-        "X": "412", "Y": "260", "Width": "207", "Height": "90",
-        "Original_Text": "She can be pretty stubborn, haha..but don't worry, I'll be there for her and I'll watch after her. 21:01",
-        "Thai_Text": "เธอก็ดื้อพอตัวเลยล่ะ ฮ่าฮ่า.. แต่ไม่ต้องห่วงนะ ลุงจะคอยอยู่เป็นเพื่อนและดูแลเธอให้เอง 21:01",
-        "Speaker": "Masaru", "Role": "Phone/Chat", "Text_Color": "#333333", "Bg_Color": "#F7F7F7", "Font_Size": "14"
-    })
-    entries.append({
-        "Image_Filename": "RVPhoneMasaru3.png", "Box_Index": "3",
-        "X": "412", "Y": "370", "Width": "207", "Height": "115",
-        "Original_Text": "Oh yes, why don't I send you the photo from today? As your uncle figure and as a man myself, I understand you'll want to see the hardworking side of your loved one. 21:12",
-        "Thai_Text": "โอ้ ใช่แล้ว ทำไมลุงไม่ส่งรูปวันนี้ให้เธอดูล่ะ? ในฐานะลุงและลูกผู้ชายด้วยกัน ลุงเข้าใจดีว่าเธอคงอยากเห็นด้านที่ขยันของคนรักสินะ 21:12",
-        "Speaker": "Masaru", "Role": "Phone/Chat", "Text_Color": "#333333", "Bg_Color": "#F7F7F7", "Font_Size": "13"
-    })
-
-    # 4-6: RVPhoneMasaru4 (Empty), RVPhoneMasaru5 (Photo), RVPhoneMasaru6 (Photo+Emoji) -> No text boxes
-
-    # 7. RVPhoneMasaru7
-    entries.append({
-        "Image_Filename": "RVPhoneMasaru7.png", "Box_Index": "1",
-        "X": "422", "Y": "150", "Width": "208", "Height": "90",
-        "Original_Text": "A-As you can see, Ms.Shion doesn't seem to liked having this photo taken....or like me at all recently..... 21:12",
-        "Thai_Text": "ย-อย่างที่เธอเห็นนั่นแหละ คุณชิออนดูไม่ค่อยชอบที่ถูกถ่ายรูปนี้เท่าไหร่... หรือไม่ก็ไม่ชอบลุงเลยช่วงนี้..... 21:12",
-        "Speaker": "Masaru", "Role": "Phone/Chat", "Text_Color": "#333333", "Bg_Color": "#F7F7F7", "Font_Size": "14"
-    })
-
-    # 8. RVPhoneMasaru8
-    entries.append({
-        "Image_Filename": "RVPhoneMasaru8.png", "Box_Index": "1",
-        "X": "422", "Y": "150", "Width": "208", "Height": "90",
-        "Original_Text": "A-As you can see, Ms.Shion doesn't seem to liked having this photo taken....or like me at all recently..... 21:12",
-        "Thai_Text": "ย-อย่างที่เธอเห็นนั่นแหละ คุณชิออนดูไม่ค่อยชอบที่ถูกถ่ายรูปนี้เท่าไหร่... หรือไม่ก็ไม่ชอบลุงเลยช่วงนี้..... 21:12",
-        "Speaker": "Masaru", "Role": "Phone/Chat", "Text_Color": "#333333", "Bg_Color": "#F7F7F7", "Font_Size": "14"
-    })
-    entries.append({
-        "Image_Filename": "RVPhoneMasaru8.png", "Box_Index": "2",
-        "X": "412", "Y": "260", "Width": "207", "Height": "115",
-        "Original_Text": "But this isn't about me...haha...I wanted to show you her hardworking side even when you're busy. Although her angry side seems to be showing more.. 21:21",
-        "Thai_Text": "แต่นี่ไม่ใช่เรื่องของลุงหรอก... ฮ่าฮ่า... ลุงแค่อยากให้เธอเห็นด้านที่ขยันของเธอแม้ตอนที่เธอยุ่ง ถึงด้านโกรธๆ จะโผล่มามากกว่าก็เถอะ.. 21:21",
-        "Speaker": "Masaru", "Role": "Phone/Chat", "Text_Color": "#333333", "Bg_Color": "#F7F7F7", "Font_Size": "13"
-    })
-
-    # 10. RVPhoneMasaru10
-    entries.append({
-        "Image_Filename": "RVPhoneMasaru10.png", "Box_Index": "1",
-        "X": "422", "Y": "130", "Width": "208", "Height": "125",
-        "Original_Text": "Ahh! I can explain this, ah, this relic isn't so good with smartphones so...I made a mistake of taking this photo when I was zooming in too much 21:32",
-        "Thai_Text": "อ๊า! ลุงอธิบายได้นะ คือคนแก่อย่างลุงไม่ค่อยถนัดใช้สมาร์ตโฟนน่ะ... ลุงเผลอถ่ายรูปนี้ตอนที่ซูมเข้าไปใกล้เกินไป 21:32",
-        "Speaker": "Masaru", "Role": "Phone/Chat", "Text_Color": "#333333", "Bg_Color": "#F7F7F7", "Font_Size": "13"
-    })
-
-    # 11. RVPhoneMasaru11
-    entries.append({
-        "Image_Filename": "RVPhoneMasaru11.png", "Box_Index": "1",
-        "X": "422", "Y": "130", "Width": "208", "Height": "125",
-        "Original_Text": "Ahh! I can explain this, ah, this relic isn't so good with smartphones so...I made a mistake of taking this photo when I was zooming in too much 21:32",
-        "Thai_Text": "อ๊า! ลุงอธิบายได้นะ คือคนแก่อย่างลุงไม่ค่อยถนัดใช้สมาร์ตโฟนน่ะ... ลุงเผลอถ่ายรูปนี้ตอนที่ซูมเข้าไปใกล้เกินไป 21:32",
-        "Speaker": "Masaru", "Role": "Phone/Chat", "Text_Color": "#333333", "Bg_Color": "#F7F7F7", "Font_Size": "13"
-    })
-    entries.append({
-        "Image_Filename": "RVPhoneMasaru11.png", "Box_Index": "2",
-        "X": "422", "Y": "270", "Width": "208", "Height": "80",
-        "Original_Text": "I simply thought it would be a waste to delete it so I sent it to you, Dan... 21:32",
-        "Thai_Text": "ลุงแค่คิดว่าถ้าลบทิ้งไปมันคงเสียดายแย่ ก็เลยส่งมาให้เธอน่ะ แดน... 21:32",
-        "Speaker": "Masaru", "Role": "Phone/Chat", "Text_Color": "#333333", "Bg_Color": "#F7F7F7", "Font_Size": "14"
-    })
-
-    # 12. RVPhoneMasaru12
-    entries.append({
-        "Image_Filename": "RVPhoneMasaru12.png", "Box_Index": "1",
-        "X": "422", "Y": "130", "Width": "208", "Height": "125",
-        "Original_Text": "Ahh! I can explain this, ah, this relic isn't so good with smartphones so...I made a mistake of taking this photo when I was zooming in too much 21:32",
-        "Thai_Text": "อ๊า! ลุงอธิบายได้นะ คือคนแก่อย่างลุงไม่ค่อยถนัดใช้สมาร์ตโฟนน่ะ... ลุงเผลอถ่ายรูปนี้ตอนที่ซูมเข้าไปใกล้เกินไป 21:32",
-        "Speaker": "Masaru", "Role": "Phone/Chat", "Text_Color": "#333333", "Bg_Color": "#F7F7F7", "Font_Size": "13"
-    })
-    entries.append({
-        "Image_Filename": "RVPhoneMasaru12.png", "Box_Index": "2",
-        "X": "422", "Y": "270", "Width": "208", "Height": "80",
-        "Original_Text": "I simply thought it would be a waste to delete it so I sent it to you, Dan... 21:32",
-        "Thai_Text": "ลุงแค่คิดว่าถ้าลบทิ้งไปมันคงเสียดายแย่ ก็เลยส่งมาให้เธอน่ะ แดน... 21:32",
-        "Speaker": "Masaru", "Role": "Phone/Chat", "Text_Color": "#333333", "Bg_Color": "#F7F7F7", "Font_Size": "14"
-    })
-    entries.append({
-        "Image_Filename": "RVPhoneMasaru12.png", "Box_Index": "3",
-        "X": "422", "Y": "360", "Width": "208", "Height": "120",
-        "Original_Text": "Maybe it was a bad idea..hahaha...d-don't worry, I'll delete it, its only meant for your eyes, Dan... I only see Ms.Shion as my daughter and you my son. 21:32",
-        "Thai_Text": "บางทีอาจเป็นความคิดที่ไม่ดีเท่าไหร่.. ฮ่าฮ่าฮ่า... ม-ไม่ต้องห่วงนะ ลุงจะลบมันทิ้ง มีแค่เธอที่ได้เห็นเท่านั้นแหละ แดน... ลุงมองคุณชิออนเหมือนลูกสาว และมองเธอเหมือนลูกชายนะ 21:32",
-        "Speaker": "Masaru", "Role": "Phone/Chat", "Text_Color": "#333333", "Bg_Color": "#F7F7F7", "Font_Size": "12"
-    })
-
-    # 13. RVPhoneMasaru13
-    entries.append({
-        "Image_Filename": "RVPhoneMasaru13.png", "Box_Index": "1",
-        "X": "422", "Y": "150", "Width": "208", "Height": "110",
-        "Original_Text": "A-Anyway, as both you youngins father figure, I'll make sure to keep watch over Ms.Shion for you tonight and send her home safetly 22:00",
-        "Thai_Text": "ย-ยังไงก็ตาม ในฐานะผู้ใหญ่ที่เหมือนพ่อของพวกเธอทั้งคู่ คืนนี้ลุงจะคอยดูแลคุณชิออนแทนเธอให้เอง และจะส่งเธอกลับบ้านอย่างปลอดภัยนะ 22:00",
-        "Speaker": "Masaru", "Role": "Phone/Chat", "Text_Color": "#333333", "Bg_Color": "#F7F7F7", "Font_Size": "13"
-    })
-
-    # 14. RVPhoneMasaru14
-    entries.append({
-        "Image_Filename": "RVPhoneMasaru14.png", "Box_Index": "1",
-        "X": "422", "Y": "150", "Width": "208", "Height": "110",
-        "Original_Text": "A-Anyway, as both you youngins father figure, I'll make sure to keep watch over Ms.Shion for you tonight and send her home safetly 22:00",
-        "Thai_Text": "ย-ยังไงก็ตาม ในฐานะผู้ใหญ่ที่เหมือนพ่อของพวกเธอทั้งคู่ คืนนี้ลุงจะคอยดูแลคุณชิออนแทนเธอให้เอง และจะส่งเธอกลับบ้านอย่างปลอดภัยนะ 22:00",
-        "Speaker": "Masaru", "Role": "Phone/Chat", "Text_Color": "#333333", "Bg_Color": "#F7F7F7", "Font_Size": "13"
-    })
-    entries.append({
-        "Image_Filename": "RVPhoneMasaru14.png", "Box_Index": "2",
-        "X": "422", "Y": "270", "Width": "208", "Height": "110",
-        "Original_Text": "So that no weird men will lay a single finger on her except for me, her guardian, who will keep her close to me. T-To watch over here for you, yes? 22:00",
-        "Thai_Text": "เพื่อไม่ให้ผู้ชายแปลกหน้าที่ไหนมาแตะต้องเธอได้แม้แต่ปลายนิ้ว เว้นแต่ลุงที่เป็นผู้ปกครองที่จะคอยดูแลเธออย่างใกล้ชิด ค-คอยเฝ้าดูเธอแทนเธอไง ใช่ไหมล่ะ? 22:00",
-        "Speaker": "Masaru", "Role": "Phone/Chat", "Text_Color": "#333333", "Bg_Color": "#F7F7F7", "Font_Size": "12"
-    })
-
-    # 15. RVPhoneMasaru15
-    entries.append({
-        "Image_Filename": "RVPhoneMasaru15.png", "Box_Index": "1",
-        "X": "422", "Y": "150", "Width": "208", "Height": "110",
-        "Original_Text": "A-Anyway, as both you youngins father figure, I'll make sure to keep watch over Ms.Shion for you tonight and send her home safetly 22:00",
-        "Thai_Text": "ย-ยังไงก็ตาม ในฐานะผู้ใหญ่ที่เหมือนพ่อของพวกเธอทั้งคู่ คืนนี้ลุงจะคอยดูแลคุณชิออนแทนเธอให้เอง และจะส่งเธอกลับบ้านอย่างปลอดภัยนะ 22:00",
-        "Speaker": "Masaru", "Role": "Phone/Chat", "Text_Color": "#333333", "Bg_Color": "#F7F7F7", "Font_Size": "13"
-    })
-    entries.append({
-        "Image_Filename": "RVPhoneMasaru15.png", "Box_Index": "2",
-        "X": "422", "Y": "270", "Width": "208", "Height": "110",
-        "Original_Text": "So that no weird men will lay a single finger on her except for me, her guardian, who will keep her close to me. T-To watch over here for you, yes? 22:00",
-        "Thai_Text": "เพื่อไม่ให้ผู้ชายแปลกหน้าที่ไหนมาแตะต้องเธอได้แม้แต่ปลายนิ้ว เว้นแต่ลุงที่เป็นผู้ปกครองที่จะคอยดูแลเธออย่างใกล้ชิด ค-คอยเฝ้าดูเธอแทนเธอไง ใช่ไหมล่ะ? 22:00",
-        "Speaker": "Masaru", "Role": "Phone/Chat", "Text_Color": "#333333", "Bg_Color": "#F7F7F7", "Font_Size": "12"
-    })
-    entries.append({
-        "Image_Filename": "RVPhoneMasaru15.png", "Box_Index": "3",
-        "X": "422", "Y": "390", "Width": "208", "Height": "90",
-        "Original_Text": "ohh I'm sorry what am I saying? but please, don't worry about her, I'll take good care of her. 22:00",
-        "Thai_Text": "โอ๊ะ ลุงขอโทษด้วยนะ ลุงพูดอะไรออกไปเนี่ย? แต่ได้โปรดเถอะ ไม่ต้องเป็นห่วงเธอนะ ลุงจะดูแลเธอเป็นอย่างดีเอง 22:00",
-        "Speaker": "Masaru", "Role": "Phone/Chat", "Text_Color": "#333333", "Bg_Color": "#F7F7F7", "Font_Size": "13"
-    })
-
-    # 16. RVPhoneShion1
-    entries.append({
-        "Image_Filename": "RVPhoneShion1.png", "Box_Index": "1",
-        "X": "422", "Y": "150", "Width": "208", "Height": "95",
-        "Original_Text": "Hey, um Dan! About the Dinner...I'll get it if you can't make it so...but..if you can then...I'll wait..! 19:42",
-        "Thai_Text": "นี่ เอ่อ แดน! เรื่องมื้อเย็นน่ะ... ฉันเข้าใจนะถ้าเธอมาไม่ได้... แต่.. ถ้าเธอมาได้ล่ะก็... ฉันจะรอนะ..! 19:42",
-        "Speaker": "Shion", "Role": "Phone/Chat", "Text_Color": "#333333", "Bg_Color": "#F7F7F7", "Font_Size": "14"
-    })
-
-    # 17. RVPhoneShion2
-    entries.append({
-        "Image_Filename": "RVPhoneShion2.png", "Box_Index": "1",
-        "X": "422", "Y": "150", "Width": "208", "Height": "95",
-        "Original_Text": "Hey, um Dan! About the Dinner...I'll get it if you can't make it so...but..if you can then...I'll wait..! 19:42",
-        "Thai_Text": "นี่ เอ่อ แดน! เรื่องมื้อเย็นน่ะ... ฉันเข้าใจนะถ้าเธอมาไม่ได้... แต่.. ถ้าเธอมาได้ล่ะก็... ฉันจะรอนะ..! 19:42",
-        "Speaker": "Shion", "Role": "Phone/Chat", "Text_Color": "#333333", "Bg_Color": "#F7F7F7", "Font_Size": "14"
-    })
-    entries.append({
-        "Image_Filename": "RVPhoneShion2.png", "Box_Index": "2",
-        "X": "422", "Y": "260", "Width": "208", "Height": "110",
-        "Original_Text": "You must be really busy, right? It..it must really be something so important so...I get it! I'll entertain myself while I wait~ hehe... 20:50",
-        "Thai_Text": "เธอคงจะยุ่งมากๆ เลยใช่ไหมล่ะ? ม-มันคงเป็นเรื่องที่สำคัญมากแน่ๆ... ฉันเข้าใจนะ! ฉันจะหาอะไรทำรอไปพลางๆ นะ~ ฮิฮิ... 20:50",
-        "Speaker": "Shion", "Role": "Phone/Chat", "Text_Color": "#333333", "Bg_Color": "#F7F7F7", "Font_Size": "13"
-    })
-
-    # 18. RVPhoneShion3
-    entries.append({
-        "Image_Filename": "RVPhoneShion3.png", "Box_Index": "1",
-        "X": "422", "Y": "150", "Width": "208", "Height": "95",
-        "Original_Text": "Hey, um Dan! About the Dinner...I'll get it if you can't make it so...but..if you can then...I'll wait..! 19:42",
-        "Thai_Text": "นี่ เอ่อ แดน! เรื่องมื้อเย็นน่ะ... ฉันเข้าใจนะถ้าเธอมาไม่ได้... แต่.. ถ้าเธอมาได้ล่ะก็... ฉันจะรอนะ..! 19:42",
-        "Speaker": "Shion", "Role": "Phone/Chat", "Text_Color": "#333333", "Bg_Color": "#F7F7F7", "Font_Size": "14"
-    })
-    entries.append({
-        "Image_Filename": "RVPhoneShion3.png", "Box_Index": "2",
-        "X": "422", "Y": "260", "Width": "208", "Height": "110",
-        "Original_Text": "You must be really busy, right? It..it must really be something so important so...I get it! I'll entertain myself while I wait~ hehe... 20:50",
-        "Thai_Text": "เธอคงจะยุ่งมากๆ เลยใช่ไหมล่ะ? ม-มันคงเป็นเรื่องที่สำคัญมากแน่ๆ... ฉันเข้าใจนะ! ฉันจะหาอะไรทำรอไปพลางๆ นะ~ ฮิฮิ... 20:50",
-        "Speaker": "Shion", "Role": "Phone/Chat", "Text_Color": "#333333", "Bg_Color": "#F7F7F7", "Font_Size": "13"
-    })
-    entries.append({
-        "Image_Filename": "RVPhoneShion3.png", "Box_Index": "3",
-        "X": "422", "Y": "380", "Width": "208", "Height": "130",
-        "Original_Text": "I didn't have time today but I wish I took some photos of what I've made. I'm sure you'll find them cute too! Oh oh, I was thinking of making you a mochi cake when we get back, to celebrate! Hehe♥ 21:36",
-        "Thai_Text": "วันนี้ไม่มีเวลาเลย แต่ฉันก็อยากถ่ายรูปของที่ทำเก็บไว้จัง เธอจะต้องคิดว่ามันน่ารักแน่ๆ! อ๊ะ อ๊ะ ฉันคิดว่าจะทำเค้กโมจิให้เธอตอนพวกเรากลับไปนะ เพื่อฉลองไง! ฮิฮิ♥ 21:36",
-        "Speaker": "Shion", "Role": "Phone/Chat", "Text_Color": "#333333", "Bg_Color": "#F7F7F7", "Font_Size": "12"
-    })
-
-    # 19. RVPhoneShion4
-    entries.append({
-        "Image_Filename": "RVPhoneShion4.png", "Box_Index": "1",
-        "X": "422", "Y": "130", "Width": "208", "Height": "130",
-        "Original_Text": "hey..um...can you give me a call, at least..? I....I want to know if it's anything serious..I know its surely.. something serious so you don't want me to worry but...give me a call, ok? 22:19",
-        "Thai_Text": "นี่.. เอ่อ... โทรหาฉันหน่อยได้ไหม อย่างน้อยก็สักสาย..? ฉัน....ฉันอยากรู้ว่ามีเรื่องร้ายแรงอะไรรึเปล่า.. ฉันรู้ว่ามันต้องเป็น.. เรื่องสำคัญแน่ๆ เธอถึงไม่อยากให้ฉันเป็นห่วง แต่ว่า... โทรหาฉันหน่อยนะ ได้ไหม? 22:19",
-        "Speaker": "Shion", "Role": "Phone/Chat", "Text_Color": "#333333", "Bg_Color": "#F7F7F7", "Font_Size": "12"
-    })
-
-    # 20. RVPhoneShion5
-    entries.append({
-        "Image_Filename": "RVPhoneShion5.png", "Box_Index": "1",
-        "X": "422", "Y": "130", "Width": "208", "Height": "130",
-        "Original_Text": "hey..um...can you give me a call, at least..? I....I want to know if it's anything serious..I know its surely.. something serious so you don't want me to worry but...give me a call, ok? 22:19",
-        "Thai_Text": "นี่.. เอ่อ... โทรหาฉันหน่อยได้ไหม อย่างน้อยก็สักสาย..? ฉัน....ฉันอยากรู้ว่ามีเรื่องร้ายแรงอะไรรึเปล่า.. ฉันรู้ว่ามันต้องเป็น.. เรื่องสำคัญแน่ๆ เธอถึงไม่อยากให้ฉันเป็นห่วง แต่ว่า... โทรหาฉันหน่อยนะ ได้ไหม? 22:19",
-        "Speaker": "Shion", "Role": "Phone/Chat", "Text_Color": "#333333", "Bg_Color": "#F7F7F7", "Font_Size": "12"
-    })
-    entries.append({
-        "Image_Filename": "RVPhoneShion5.png", "Box_Index": "2",
-        "X": "422", "Y": "275", "Width": "208", "Height": "110",
-        "Original_Text": "you must be...really busy....and held up...to not be able to return my calls.. I'm sorry, I shouldn't be pestering you like this.. 22:35",
-        "Thai_Text": "เธอคงจะ...ยุ่งมากจริงๆ....แล้วก็ติดธุระอยู่สินะ...ถึงโทรกลับมาไม่ได้.. ฉันขอโทษนะ ฉันไม่ควรจะเซ้าซี้เธอแบบนี้เลย.. 22:35",
-        "Speaker": "Shion", "Role": "Phone/Chat", "Text_Color": "#333333", "Bg_Color": "#F7F7F7", "Font_Size": "13"
-    })
-
-    # 21. RVPhoneShion6
-    entries.append({
-        "Image_Filename": "RVPhoneShion6.png", "Box_Index": "1",
-        "X": "422", "Y": "130", "Width": "208", "Height": "130",
-        "Original_Text": "hey..um...can you give me a call, at least..? I....I want to know if it's anything serious..I know its surely.. something serious so you don't want me to worry but...give me a call, ok? 22:19",
-        "Thai_Text": "นี่.. เอ่อ... โทรหาฉันหน่อยได้ไหม อย่างน้อยก็สักสาย..? ฉัน....ฉันอยากรู้ว่ามีเรื่องร้ายแรงอะไรรึเปล่า.. ฉันรู้ว่ามันต้องเป็น.. เรื่องสำคัญแน่ๆ เธอถึงไม่อยากให้ฉันเป็นห่วง แต่ว่า... โทรหาฉันหน่อยนะ ได้ไหม? 22:19",
-        "Speaker": "Shion", "Role": "Phone/Chat", "Text_Color": "#333333", "Bg_Color": "#F7F7F7", "Font_Size": "12"
-    })
-    entries.append({
-        "Image_Filename": "RVPhoneShion6.png", "Box_Index": "2",
-        "X": "422", "Y": "275", "Width": "208", "Height": "110",
-        "Original_Text": "you must be...really busy....and held up...to not be able to return my calls.. I'm sorry, I shouldn't be pestering you like this.. 22:35",
-        "Thai_Text": "เธอคงจะ...ยุ่งมากจริงๆ....แล้วก็ติดธุระอยู่สินะ...ถึงโทรกลับมาไม่ได้.. ฉันขอโทษนะ ฉันไม่ควรจะเซ้าซี้เธอแบบนี้เลย.. 22:35",
-        "Speaker": "Shion", "Role": "Phone/Chat", "Text_Color": "#333333", "Bg_Color": "#F7F7F7", "Font_Size": "13"
-    })
-    entries.append({
-        "Image_Filename": "RVPhoneShion6.png", "Box_Index": "3",
-        "X": "422", "Y": "395", "Width": "208", "Height": "130",
-        "Original_Text": "I trust you so...um...its okay, I'll see you tomorrow! I believe in you so...um, but still if you want to give me a call I'll still be waiting for it...hehe I'm your clingy girlfriend after all.. 23:29",
-        "Thai_Text": "ฉันเชื่อใจเธอนะ... เอ่อ... ไม่เป็นไรจ้ะ ไว้เจอกันพรุ่งนี้นะ! ฉันเชื่อมั่นในตัวเธอนะ... แต่ถึงอย่างนั้น ถ้าเธออยากโทรหาก็ยังรอสายอยู่นะ... ฮิฮิ ก็ฉันเป็นแฟนสาวขี้อ้อนของเธอนี่นา.. 23:29",
-        "Speaker": "Shion", "Role": "Phone/Chat", "Text_Color": "#333333", "Bg_Color": "#F7F7F7", "Font_Size": "12"
-    })
-
-    # --------------------------------------------------------------------------
-    # 3. MasaruEnding1_Phone (Shion Ending Apology Messages - 22 Frames)
-    # --------------------------------------------------------------------------
-    masaru_ending_frames = [
-        ("1", [("1", 160, 45, "I'm sorry.. I'm really sorry..")]),
-        ("2", [("1", 160, 45, "I'm sorry.. I'm really sorry.."),
-               ("2", 220, 45, "I'm a terrible person..."),
-               ("3", 280, 60, "I know you won't want to see me anymore..")]),
-        ("3", [("1", 160, 45, "I'm sorry.. I'm really sorry.."),
-               ("2", 220, 45, "I'm a terrible person..."),
-               ("3", 280, 60, "I know you won't want to see me anymore.."),
-               ("4", 355, 75, "so I decided to move out.. I'm sorry, I don't know what else I can do..")]),
-        ("4", [("1", 160, 70, "I wanted to knock on your door but..I didn't because you must still hate me.")]),
-        ("5", [("1", 160, 70, "I wanted to knock on your door but..I didn't because you must still hate me."),
-               ("2", 240, 70, "But I'm worried about you, you've been in the room for so long...")]),
-        ("6", [("1", 160, 70, "I wanted to knock on your door but..I didn't because you must still hate me."),
-               ("2", 240, 70, "But I'm worried about you, you've been in the room for so long..."),
-               ("3", 320, 55, "Even if you hate me won't you come out of your room..?")]),
-        ("7", [("1", 160, 70, "I wanted to knock on your door but..I didn't because you must still hate me."),
-               ("2", 240, 70, "But I'm worried about you, you've been in the room for so long..."),
-               ("3", 320, 55, "Even if you hate me won't you come out of your room..?"),
-               ("4", 385, 55, "I know you don't want to see me but..")]),
-        ("8", [("1", 160, 70, "I wanted to knock on your door but..I didn't because you must still hate me."),
-               ("2", 240, 70, "But I'm worried about you, you've been in the room for so long..."),
-               ("3", 320, 55, "Even if you hate me won't you come out of your room..?"),
-               ("4", 385, 55, "I know you don't want to see me but.."),
-               ("5", 450, 55, "you need to eat..it has been days..")]),
-        ("10", [("1", 160, 45, "Hi...")]),
-        ("11", [("1", 160, 45, "Hi..."),
-                ("2", 220, 75, "I bought some food from the convenient mart and left it outside your room....")]),
-        ("12", [("1", 160, 45, "Hi..."),
-                ("2", 220, 75, "I bought some food from the convenient mart and left it outside your room...."),
-                ("3", 305, 45, "Please.")]),
-        ("13", [("1", 160, 45, "Hi..."),
-                ("2", 220, 75, "I bought some food from the convenient mart and left it outside your room...."),
-                ("3", 305, 45, "Please."),
-                ("4", 360, 45, "Please eat something..")]),
-        ("14", [("1", 160, 60, "Um..I came back to the house again in the morning..")]),
-        ("15", [("1", 160, 60, "Um..I came back to the house again in the morning.."),
-                ("2", 230, 60, "I bought you a different type of bento box..")]),
-        ("16", [("1", 160, 60, "Um..I came back to the house again in the morning.."),
-                ("2", 230, 60, "I bought you a different type of bento box.."),
-                ("3", 300, 75, "I noticed that you didn't eat the ones from yesterday so maybe you didn't like them..")]),
-        ("17", [("1", 160, 60, "Um..I came back to the house again in the morning.."),
-                ("2", 230, 60, "I bought you a different type of bento box.."),
-                ("3", 300, 75, "I noticed that you didn't eat the ones from yesterday so maybe you didn't like them.."),
-                ("4", 385, 60, "Um..you didn't touch them at all.")]),
-        ("18", [("1", 160, 70, "and your room door is still closed, you haven't been out at all..?")]),
-        ("19", [("1", 160, 70, "and your room door is still closed, you haven't been out at all..?"),
-                ("2", 240, 60, "I'm sorry, I shouldn't have come back after leaving..")]),
-        ("20", [("1", 160, 70, "and your room door is still closed, you haven't been out at all..?"),
-                ("2", 240, 60, "I'm sorry, I shouldn't have come back after leaving.."),
-                ("3", 310, 60, "but I wanted to know that you are alright.....I'm sorry.")]),
-        ("21", [("1", 160, 70, "and your room door is still closed, you haven't been out at all..?"),
-                ("2", 240, 60, "I'm sorry, I shouldn't have come back after leaving.."),
-                ("3", 310, 60, "but I wanted to know that you are alright.....I'm sorry."),
-                ("4", 380, 60, "But..please Dan, you have to eat something.")]),
-        ("22", [("1", 160, 60, "You shouldn't...for someone like me....."),
-                ("2", 230, 45, "I'm so sorry.")])
-    ]
-    for f_idx, bubbles in masaru_ending_frames:
-        for b_idx, y_pos, h_dim, txt in bubbles:
-            entries.append({
-                "Image_Filename": f"MasaruEnding1_Phone{f_idx}.png",
-                "Box_Index": b_idx,
-                "X": "412",
-                "Y": str(y_pos),
-                "Width": "230",
-                "Height": str(h_dim),
-                "Original_Text": txt,
-                "Thai_Text": "",
-                "Speaker": "Shion",
-                "Role": "Phone/Chat",
-                "Text_Color": "#333333",
-                "Bg_Color": "#FFFFFF",
-                "Font_Size": "13",
-                "Stroke_Width": "0",
-                "Stroke_Color": "",
-                "Alignment": "left"
-            })
-
-    # --------------------------------------------------------------------------
-    # 4. Phone_ShionShyStripCHATBOX (Livestream Viewer Comments Overlay - 6 Frames)
-    # --------------------------------------------------------------------------
-    livestream_frames = [
-        ("1", [
-            ("1", "85", "20", "260", "25", "Ha..ha...whew, we've all missed you..", "StreamViewer", "#FF33CC", "transparent", "14", "2", "#FFFFFF", "left"),
-            ("2", "85", "70", "260", "25", "What'll a man do for more? You're a 100..", "StreamViewer", "#FF9900", "transparent", "14", "2", "#FFFFFF", "left"),
-            ("3", "85", "125", "260", "25", "i enjoy seeing you but its been the same", "StreamViewer", "#00CC99", "transparent", "14", "2", "#FFFFFF", "left"),
-        ]),
-        ("2", [
-            ("1", "120", "0", "200", "28", "I'll pay her to shake them tits", "Donation", "#FFFFFF", "#FF3399", "14", "2", "#FF0066", "center"),
-            ("2", "85", "50", "260", "25", "It'll be more perfect if you strip further", "StreamViewer", "#333333", "transparent", "14", "2", "#FFFFFF", "left"),
-            ("3", "85", "95", "260", "25", "Will you...? Will it finally be time?", "StreamViewer", "#66FF33", "transparent", "14", "2", "#FFFFFF", "left"),
-            ("4", "85", "145", "260", "25", "Strip♥♥! Strip!!!!♥", "StreamViewer", "#FF0099", "transparent", "14", "2", "#FFFFFF", "left"),
-        ]),
-        ("3", [
-            ("1", "85", "20", "260", "25", "What a body...it'll be even better if..", "StreamViewer", "#00CCFF", "transparent", "14", "2", "#FFFFFF", "left"),
-            ("2", "85", "70", "260", "25", "Come now, we've all paid so much...", "StreamViewer", "#9933FF", "transparent", "14", "2", "#FFFFFF", "left"),
-            ("3", "85", "125", "260", "25", "T-That's right, I've prepared tissues", "StreamViewer", "#FF3333", "transparent", "14", "2", "#FFFFFF", "left"),
-        ]),
-        ("4", [
-            ("1", "70", "170", "170", "35", "SummerSanta $50000: Please please show us!!!!", "Donation", "#FFFFFF", "#CC0000", "14", "2", "#990000", "center"),
-            ("2", "85", "20", "260", "25", "What a body...it'll be even better if..", "StreamViewer", "#00CCFF", "transparent", "14", "2", "#FFFFFF", "left"),
-            ("3", "85", "70", "260", "25", "Come now, we've all paid so much...", "StreamViewer", "#9933FF", "transparent", "14", "2", "#FFFFFF", "left"),
-            ("4", "85", "125", "260", "25", "T-That's right, I've prepared tissues", "StreamViewer", "#FF3333", "transparent", "14", "2", "#FFFFFF", "left"),
-        ]),
-        ("5", [
-            ("1", "120", "0", "200", "28", "I'll pay her to shake them tits", "Donation", "#FFFFFF", "#FF3399", "14", "2", "#FF0066", "center"),
-            ("2", "85", "50", "260", "25", "SERIOUSLY? WWWWW WOWOWOOWOOOOFGFGFGF", "StreamViewer", "#333333", "transparent", "14", "2", "#FFFFFF", "left"),
-            ("3", "85", "95", "260", "25", "ITS HEREEEE O_O OO.OO OHMYGOD DEEZNUTS SLAY", "StreamViewer", "#66FF33", "transparent", "14", "2", "#FFFFFF", "left"),
-            ("4", "85", "145", "260", "25", "WOOOOOOOOOO♥♥♥♥♥♥♥", "StreamViewer", "#FF0099", "transparent", "14", "2", "#FFFFFF", "left"),
-        ]),
-        ("6", [
-            ("1", "70", "175", "170", "35", "RkhardOnyx $10000: No more teasing. PLEASE!!!!", "Donation", "#FFFFFF", "#CC00CC", "14", "2", "#990099", "center"),
-            ("2", "85", "20", "260", "25", "ERUPTION! ERO! ERO! EROPTION!", "StreamViewer", "#00CCFF", "transparent", "14", "2", "#FFFFFF", "left"),
-            ("3", "85", "70", "260", "25", "Don't be shy....we can't wait ♥", "StreamViewer", "#9933FF", "transparent", "14", "2", "#FFFFFF", "left"),
-            ("4", "85", "125", "260", "25", "Cmon! I can see the pink alrdy..so sexy!", "StreamViewer", "#FF3333", "transparent", "14", "2", "#FFFFFF", "left"),
-        ])
-    ]
-    for fn_num, lines in livestream_frames:
-        for b_idx, x, y, w, h, txt, spk, tc, bg, fs, sw, sc, al in lines:
-            entries.append({
-                "Image_Filename": f"Phone_ShionShyStripCHATBOX{fn_num}.png",
-                "Box_Index": b_idx,
-                "X": x, "Y": y, "Width": w, "Height": h,
-                "Original_Text": txt,
-                "Thai_Text": "",
-                "Speaker": spk,
-                "Role": "Stream/Chat",
-                "Text_Color": tc,
-                "Bg_Color": bg,
-                "Font_Size": fs,
-                "Stroke_Width": sw,
-                "Stroke_Color": sc,
-                "Alignment": al
-            })
-
-    # --------------------------------------------------------------------------
-    # 5. PhoneMasaru2 (Twitter Feed & Post Comments)
-    # --------------------------------------------------------------------------
-    entries.append({
-        "Image_Filename": "PhoneMasaru2_1.png", "Box_Index": "1",
-        "X": "420", "Y": "190", "Width": "180", "Height": "40",
-        "Original_Text": "#Hotbakerbabe ♥ #Seasidevillagewhores",
-        "Thai_Text": "",
-        "Speaker": "M1keMoneyK", "Role": "Phone/Social", "Text_Color": "#0099FF", "Bg_Color": "transparent", "Font_Size": "13",
-        "Stroke_Width": "0", "Stroke_Color": "", "Alignment": "left"
-    })
-    entries.append({
-        "Image_Filename": "PhoneMasaru2_1.png", "Box_Index": "2",
-        "X": "420", "Y": "720", "Width": "190", "Height": "85",
-        "Original_Text": "A really hot babe has turned up at my forest. My luck has finally changed. We're going to have a fun summer together...",
-        "Thai_Text": "",
-        "Speaker": "1EyeSeaKing", "Role": "Phone/Social", "Text_Color": "#333333", "Bg_Color": "transparent", "Font_Size": "12",
-        "Stroke_Width": "0", "Stroke_Color": "", "Alignment": "left"
-    })
-    entries.append({
-        "Image_Filename": "PhoneMasaru2_3.png", "Box_Index": "1",
-        "X": "705", "Y": "305", "Width": "195", "Height": "80",
-        "Original_Text": "You have me to thank for getting you this close up, that's some nice whipped cream there, ain't it?",
-        "Thai_Text": "",
-        "Speaker": "M1keMoneyK", "Role": "Phone/Social", "Text_Color": "#333333", "Bg_Color": "#FFFFFF", "Font_Size": "12",
-        "Stroke_Width": "0", "Stroke_Color": "", "Alignment": "left"
-    })
-    entries.append({
-        "Image_Filename": "PhoneMasaru2_3.png", "Box_Index": "2",
-        "X": "705", "Y": "505", "Width": "195", "Height": "60",
-        "Original_Text": "Holy shit, thank you for the good material for tonight...",
-        "Thai_Text": "",
-        "Speaker": "Commenter", "Role": "Phone/Social", "Text_Color": "#333333", "Bg_Color": "#FFFFFF", "Font_Size": "12",
-        "Stroke_Width": "0", "Stroke_Color": "", "Alignment": "left"
-    })
-    entries.append({
-        "Image_Filename": "PhoneMasaru2_3.png", "Box_Index": "3",
-        "X": "705", "Y": "655", "Width": "195", "Height": "45",
-        "Original_Text": "Is this place somewhere near the Capital?",
-        "Thai_Text": "",
-        "Speaker": "Commenter", "Role": "Phone/Social", "Text_Color": "#333333", "Bg_Color": "#FFFFFF", "Font_Size": "12",
-        "Stroke_Width": "0", "Stroke_Color": "", "Alignment": "left"
-    })
-    entries.append({
-        "Image_Filename": "PhoneMasaru2_3.png", "Box_Index": "4",
-        "X": "705", "Y": "780", "Width": "195", "Height": "45",
-        "Original_Text": "Damn those are some quality buns....",
-        "Thai_Text": "",
-        "Speaker": "Commenter", "Role": "Phone/Social", "Text_Color": "#333333", "Bg_Color": "#FFFFFF", "Font_Size": "12",
-        "Stroke_Width": "0", "Stroke_Color": "", "Alignment": "left"
-    })
-
-    # --------------------------------------------------------------------------
-    # 6. Smartphone UI Navigation Buttons (p1_*.png)
-    # --------------------------------------------------------------------------
-    p1_buttons = [
-        ("p1_close.png", "CLOSE"),
-        ("p1_lockscreen.png", "LOCK SCREEN"),
-        ("p1_notes.png", "NOTES"),
-        ("p1_passtime.png", "PASS TIME"),
-        ("p1_phone.png", "PHONE"),
-        ("p1_question.png", "QUESTION"),
-        ("p1_quests.png", "QUESTS"),
-        ("p1_speak.png", "SPEAK"),
-        ("p1_twaxtor.png", "TWAXTOR"),
-        ("p1_wussapps.png", "WUSSAPPS")
-    ]
-    for b_fname, b_text in p1_buttons:
-        entries.append({
-            "Image_Filename": b_fname, "Box_Index": "1",
-            "X": "40", "Y": "60", "Width": "420", "Height": "140",
-            "Original_Text": b_text,
-            "Thai_Text": "",
-            "Speaker": "UI", "Role": "Phone/UI",
-            "Text_Color": "#000000", "Bg_Color": "transparent",
-            "Font_Size": "48", "Stroke_Width": "0", "Stroke_Color": "", "Alignment": "center"
-        })
-
-    # --------------------------------------------------------------------------
-    # 7. Incoming Call, Notifications & Home Screen App Icons
-    # --------------------------------------------------------------------------
-    entries.append({
-        "Image_Filename": "PhoneCallIing.png", "Box_Index": "1",
-        "X": "440", "Y": "520", "Width": "400", "Height": "40",
-        "Original_Text": "shion", "Thai_Text": "",
-        "Speaker": "Phone", "Role": "Phone/UI",
-        "Text_Color": "#FFFFFF", "Bg_Color": "transparent", "Font_Size": "28", "Alignment": "center"
-    })
-    entries.append({
-        "Image_Filename": "PhoneCallIing.png", "Box_Index": "2",
-        "X": "440", "Y": "590", "Width": "400", "Height": "30",
-        "Original_Text": "CALLING....", "Thai_Text": "",
-        "Speaker": "Phone", "Role": "Phone/UI",
-        "Text_Color": "#FFFFFF", "Bg_Color": "transparent", "Font_Size": "16", "Alignment": "center"
-    })
-
-    for notif_fn in ["PhoneNotificationMSG.png", "PhoneNotificationTwitter.png", "PhoneNotificationXXX.png"]:
-        entries.append({
-            "Image_Filename": notif_fn, "Box_Index": "1",
-            "X": "1085", "Y": "880", "Width": "150", "Height": "35",
-            "Original_Text": "Notification", "Thai_Text": "",
-            "Speaker": "Phone", "Role": "Phone/UI",
-            "Text_Color": "#FFFFFF", "Bg_Color": "#DC3D7E", "Font_Size": "14", "Alignment": "center"
-        })
-
-    app_icons = [
-        ("1", "400", "310", "80", "25", "TwiXter"),
-        ("2", "515", "310", "85", "25", "WassApps"),
-        ("3", "400", "540", "80", "25", "OnlyF*ps"),
-        ("4", "520", "540", "80", "25", "Gallery"),
-        ("5", "400", "775", "80", "25", "Phone"),
-        ("6", "520", "775", "80", "25", "Camera"),
-    ]
-    for b_idx, x, y, w, h, icon_label in app_icons:
-        entries.append({
-            "Image_Filename": "PhoneWhatsapp.png", "Box_Index": b_idx,
-            "X": x, "Y": y, "Width": w, "Height": h,
-            "Original_Text": icon_label, "Thai_Text": "",
-            "Speaker": "Phone", "Role": "Phone/UI",
-            "Text_Color": "#FFFFFF", "Bg_Color": "transparent",
-            "Font_Size": "14", "Stroke_Width": "1", "Stroke_Color": "#000000", "Alignment": "center"
-        })
-
-    # --------------------------------------------------------------------------
-    # 8. Tutorials & Special UI Graphics (Pixel-Perfect Ground Truth - ADR-033)
-    # --------------------------------------------------------------------------
-    # BeachBarTutorial.png
-    entries.append({
-        "Image_Filename": "BeachBarTutorial.png", "Box_Index": "1",
-        "X": "155", "Y": "22", "Width": "340", "Height": "48",
-        "Original_Text": "1. Order-Taking", "Thai_Text": "",
-        "Speaker": "", "Role": "ui", "Text_Color": "#FFFFFF", "Bg_Color": "#000000",
-        "Font_Size": "18", "Stroke_Width": "1", "Stroke_Color": "#000000", "Alignment": "left"
-    })
-    entries.append({
-        "Image_Filename": "BeachBarTutorial.png", "Box_Index": "2",
-        "X": "485", "Y": "45", "Width": "285", "Height": "50",
-        "Original_Text": "2. Prep", "Thai_Text": "",
-        "Speaker": "", "Role": "ui", "Text_Color": "#FFFFFF", "Bg_Color": "#000000",
-        "Font_Size": "18", "Stroke_Width": "1", "Stroke_Color": "#000000", "Alignment": "left"
-    })
-    entries.append({
-        "Image_Filename": "BeachBarTutorial.png", "Box_Index": "4",
-        "X": "145", "Y": "314", "Width": "200", "Height": "48",
-        "Original_Text": "3. Cook", "Thai_Text": "",
-        "Speaker": "", "Role": "ui", "Text_Color": "#FFFFFF", "Bg_Color": "#000000",
-        "Font_Size": "18", "Stroke_Width": "1", "Stroke_Color": "#000000", "Alignment": "left"
-    })
-    entries.append({
-        "Image_Filename": "BeachBarTutorial.png", "Box_Index": "5",
-        "X": "518", "Y": "374", "Width": "290", "Height": "48",
-        "Original_Text": "4. Serve", "Thai_Text": "",
-        "Speaker": "", "Role": "ui", "Text_Color": "#FFFFFF", "Bg_Color": "#000000",
-        "Font_Size": "18", "Stroke_Width": "1", "Stroke_Color": "#000000", "Alignment": "left"
-    })
-
-    # Fishguide.png
-    entries.append({
-        "Image_Filename": "Fishguide.png", "Box_Index": "1",
-        "X": "570", "Y": "25", "Width": "450", "Height": "100",
-        "Original_Text": "CLICK when in the ZONE", "Thai_Text": "",
-        "Speaker": "", "Role": "ui", "Text_Color": "#FFFFFF", "Bg_Color": "#000000",
-        "Font_Size": "20", "Stroke_Width": "1", "Stroke_Color": "#000000", "Alignment": "left"
-    })
-    entries.append({
-        "Image_Filename": "Fishguide.png", "Box_Index": "2",
-        "X": "940", "Y": "235", "Width": "290", "Height": "120",
-        "Original_Text": "ROD AND BAIT UPGRADES THROUGH CHARACTERS YOU MEET", "Thai_Text": "",
-        "Speaker": "", "Role": "ui", "Text_Color": "#FFFFFF", "Bg_Color": "#000000",
-        "Font_Size": "18", "Stroke_Width": "1", "Stroke_Color": "#000000", "Alignment": "left"
-    })
-    entries.append({
-        "Image_Filename": "Fishguide.png", "Box_Index": "3",
-        "X": "240", "Y": "425", "Width": "245", "Height": "85",
-        "Original_Text": "FISHING SPOT", "Thai_Text": "",
-        "Speaker": "", "Role": "ui", "Text_Color": "#FFFFFF", "Bg_Color": "#000000",
-        "Font_Size": "20", "Stroke_Width": "1", "Stroke_Color": "#000000", "Alignment": "left"
-    })
-    entries.append({
-        "Image_Filename": "Fishguide.png", "Box_Index": "4",
-        "X": "375", "Y": "580", "Width": "820", "Height": "55",
-        "Original_Text": "CATCH DIFFERENT FISHES AT DIFFERENT LOCATIONS", "Thai_Text": "",
-        "Speaker": "", "Role": "ui", "Text_Color": "#FFFFFF", "Bg_Color": "#000000",
-        "Font_Size": "18", "Stroke_Width": "1", "Stroke_Color": "#000000", "Alignment": "left"
-    })
-
-    # ShionMessage1.png
-    entries.append({
-        "Image_Filename": "ShionMessage1.png", "Box_Index": "3",
-        "X": "412", "Y": "150", "Width": "230", "Height": "115",
-        "Original_Text": "Hihi! How's the new phone? Or \"old\" phone since it belonged to someone else, hehe XD. I've saved my contact for you yesterday!~",
-        "Thai_Text": "", "Speaker": "Shion", "Role": "Phone/Chat",
-        "Text_Color": "#333333", "Bg_Color": "#F7F7F7", "Font_Size": "12", "Alignment": "left"
-    })
-    entries.append({
-        "Image_Filename": "ShionMessage1.png", "Box_Index": "4",
-        "X": "412", "Y": "275", "Width": "230", "Height": "115",
-        "Original_Text": "Oh! I also set your display picture for you.. hehe. We dun usually take photos tgt so its nice. now you'll always think of me~!",
-        "Thai_Text": "", "Speaker": "Shion", "Role": "Phone/Chat",
-        "Text_Color": "#333333", "Bg_Color": "#F7F7F7", "Font_Size": "12", "Alignment": "left"
-    })
-    entries.append({
-        "Image_Filename": "ShionMessage1.png", "Box_Index": "5",
-        "X": "412", "Y": "400", "Width": "230", "Height": "95",
-        "Original_Text": "Anywaaay, I'm looking to spend this summer with my bf! so let's have loads loads of fun!~",
-        "Thai_Text": "", "Speaker": "Shion", "Role": "Phone/Chat",
-        "Text_Color": "#333333", "Bg_Color": "#F7F7F7", "Font_Size": "12", "Alignment": "left"
-    })
-
-    # MessageBakeryMasaru1.png
-    entries.append({
-        "Image_Filename": "MessageBakeryMasaru1.png", "Box_Index": "3",
-        "X": "412", "Y": "150", "Width": "230", "Height": "115",
-        "Original_Text": "Ah Dan.. I thought I would update you on the progress of the mochi bun... me and Ms. Shion has been hard at work...",
-        "Thai_Text": "", "Speaker": "Masaru", "Role": "Phone/Chat",
-        "Text_Color": "#333333", "Bg_Color": "#F7F7F7", "Font_Size": "13", "Alignment": "left"
-    })
-
-    if not with_translations:
-        for e in entries:
-            e["Thai_Text"] = ""
-
-    return entries
+    """กล่องแชตที่กำหนดมือไว้ล่วงหน้า: ไม่มีค่าเริ่มต้น (ของเดิมเป็นของเกมก่อนหน้า) ใช้ scan/catalog สร้างจากภาพจริงแทน"""
+    return []
 
 
 # ==============================================================================
@@ -1176,9 +544,9 @@ def run_decrypt(pattern: str = "*", output_dir: Optional[str] = None, folder: st
         if not os.path.exists(fld_path):
             continue
         # ค้นหาแบบ Recursive เพื่อรองรับโฟลเดอร์ย่อย เช่น SumRndmDde/choices
-        patt_matched = glob.glob(os.path.join(fld_path, "**", f"{pattern}.rpgmvp"), recursive=True)
+        patt_matched = glob.glob(os.path.join(glob.escape(fld_path), "**", f"{pattern}.rpgmvp"), recursive=True)
         if not patt_matched:
-            patt_matched = glob.glob(os.path.join(fld_path, f"{pattern}.rpgmvp"))
+            patt_matched = glob.glob(os.path.join(glob.escape(fld_path), f"{pattern}.rpgmvp"))
         all_matched_files.extend(patt_matched)
 
     # ขจัดรายการซ้ำหากมีโฟลเดอร์ซ้อนกัน
@@ -1209,7 +577,7 @@ def run_decrypt(pattern: str = "*", output_dir: Optional[str] = None, folder: st
     proj_raw = os.path.join(BASE_DIR, "data", "images", "raw")
     if os.path.abspath(target_out) != os.path.abspath(proj_raw):
         os.makedirs(proj_raw, exist_ok=True)
-        for f in glob.glob(os.path.join(target_out, "*.png")):
+        for f in glob.glob(os.path.join(glob.escape(target_out), "*.png")):
             shutil.copy2(f, os.path.join(proj_raw, os.path.basename(f)))
 
     print(f"\n🎉 Successfully decrypted {success_count:,} images to: {target_out}")
@@ -1235,9 +603,9 @@ def run_catalog(raw_dir: Optional[str] = None, catalog_csv: Optional[str] = None
     out_csv = catalog_csv if catalog_csv else paths["catalog_csv"]
 
     # Fallback ตรวจสอบโฟลเดอร์ data/images/raw หากใน Target Output ว่าง
-    if not os.path.exists(src_raw) or not glob.glob(os.path.join(src_raw, "*.png")):
+    if not os.path.exists(src_raw) or not glob.glob(os.path.join(glob.escape(src_raw), "*.png")):
         alt_raw = os.path.join(BASE_DIR, "data", "images", "raw")
-        if os.path.exists(alt_raw) and glob.glob(os.path.join(alt_raw, "*.png")):
+        if os.path.exists(alt_raw) and glob.glob(os.path.join(glob.escape(alt_raw), "*.png")):
             src_raw = alt_raw
 
     print("=" * 80)
@@ -1381,7 +749,7 @@ def run_catalog(raw_dir: Optional[str] = None, catalog_csv: Optional[str] = None
     # ใช้งาน Universal Deep Learning OCR ดึงข้อความจริงและรวม Paragraph อัตโนมัติ (ADR-030 & ADR-031)
     corr_rules = load_ocr_corrections()
     if os.path.exists(src_raw):
-        raw_pngs = sorted(glob.glob(os.path.join(src_raw, "*.png")))
+        raw_pngs = sorted(glob.glob(os.path.join(glob.escape(src_raw), "*.png")))
         uncataloged = [
             p for p in raw_pngs
             if (os.path.basename(p) not in gt_files) and (rebuild or os.path.basename(p) not in processed_files) and ImageTextDetector.is_text_eligible_filename(p)
@@ -1680,9 +1048,9 @@ def run_render(raw_dir: Optional[str] = None, catalog_csv: Optional[str] = None,
         if os.path.exists(alt_csv):
             src_csv = alt_csv
 
-    if not os.path.exists(src_raw) or not glob.glob(os.path.join(src_raw, "*.png")):
+    if not os.path.exists(src_raw) or not glob.glob(os.path.join(glob.escape(src_raw), "*.png")):
         alt_raw = os.path.join(BASE_DIR, "data", "images", "raw")
-        if os.path.exists(alt_raw) and glob.glob(os.path.join(alt_raw, "*.png")):
+        if os.path.exists(alt_raw) and glob.glob(os.path.join(glob.escape(alt_raw), "*.png")):
             src_raw = alt_raw
 
     print("=" * 80)
@@ -1853,9 +1221,9 @@ def run_encrypt(rendered_dir: Optional[str] = None, target_dir: Optional[str] = 
         return
 
     # Fallback ถ้า rendered_dir ใน output_dir ไม่มี
-    if not os.path.exists(src_rendered) or not glob.glob(os.path.join(src_rendered, "*.png")):
+    if not os.path.exists(src_rendered) or not glob.glob(os.path.join(glob.escape(src_rendered), "*.png")):
         alt_rendered = os.path.join(BASE_DIR, "data", "images", "translated")
-        if os.path.exists(alt_rendered) and glob.glob(os.path.join(alt_rendered, "*.png")):
+        if os.path.exists(alt_rendered) and glob.glob(os.path.join(glob.escape(alt_rendered), "*.png")):
             src_rendered = alt_rendered
 
     print("=" * 80)
@@ -1864,7 +1232,7 @@ def run_encrypt(rendered_dir: Optional[str] = None, target_dir: Optional[str] = 
     print(f"Destination Pictures:   {dest_pictures}")
     print("=" * 80)
 
-    png_files = glob.glob(os.path.join(src_rendered, "*.png"))
+    png_files = glob.glob(os.path.join(glob.escape(src_rendered), "*.png"))
     print(f"📦 Found {len(png_files):,} images ready to encrypt.")
 
     game_img_root = os.path.join(paths["game_dir"], "www", "img")
@@ -1949,7 +1317,7 @@ def run_scan(folder: Optional[str] = None, category: str = "all", auto_decrypt: 
     all_image_paths = []
     for d in target_dirs:
         for ext in ("*.rpgmvp", "*.png"):
-            all_image_paths.extend(glob.glob(os.path.join(d, ext)))
+            all_image_paths.extend(glob.glob(os.path.join(glob.escape(d), ext)))
 
     # คัดกรองชื่อไฟล์ที่เป็น Character Sprite / Battle Animation / Tileset ออกล่วงหน้า 100%
     all_image_paths = [p for p in all_image_paths if ImageTextDetector.is_text_eligible_filename(p)]
@@ -2162,9 +1530,9 @@ def run_sync(raw_dir: Optional[str] = None, catalog_csv: Optional[str] = None):
     src_raw = raw_dir if raw_dir else paths["raw_dir"]
     out_csv = catalog_csv if catalog_csv else paths["catalog_csv"]
 
-    if not os.path.exists(src_raw) or not glob.glob(os.path.join(src_raw, "*.png")):
+    if not os.path.exists(src_raw) or not glob.glob(os.path.join(glob.escape(src_raw), "*.png")):
         alt_raw = os.path.join(BASE_DIR, "data", "images", "raw")
-        if os.path.exists(alt_raw) and glob.glob(os.path.join(alt_raw, "*.png")):
+        if os.path.exists(alt_raw) and glob.glob(os.path.join(glob.escape(alt_raw), "*.png")):
             src_raw = alt_raw
 
     if not os.path.exists(out_csv):
@@ -2177,7 +1545,7 @@ def run_sync(raw_dir: Optional[str] = None, catalog_csv: Optional[str] = None):
         return
 
     # อ่านรายชื่อไฟล์รูปภาพจริงที่มีอยู่บนดิสก์
-    raw_files = set(os.path.basename(p) for p in glob.glob(os.path.join(src_raw, "*.png")))
+    raw_files = set(os.path.basename(p) for p in glob.glob(os.path.join(glob.escape(src_raw), "*.png")))
 
     with open(out_csv, "r", encoding="utf-8-sig") as f:
         reader = csv.DictReader(f)

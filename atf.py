@@ -13,12 +13,12 @@ Agentic Translation Framework (ATF) - Master Universal CLI (v6.0)
   2. prepare-scenes     : [3a] สกัดฉากและความต่อเนื่องของ Event Flow สู่ scene_packets.json (Python)
   3. prepare-glossary   : [3b] สกัดชื่อตัวละคร ไอเทม สถานที่ สกิลจากฐานข้อมูลเกมสู่ tlas_glossary.json (Python)
   4. prepare-whitelist  : [3c] คัดกรองตัวละครสำคัญเข้าสู่ character_whitelist.json (ADR-035) (Python)
+  4b. prepare-taxonomy  : [3h] สร้าง taxonomy.json ประจำเกมจากแม่แบบสากล (Python) — ต้องมาก่อน prepare-profiles
   5. prepare-profiles   : [3d] วิเคราะห์และสังเคราะห์ Character Profiles ผ่านบทพูดจริงด้วย ChatGPT (ChatGPT Bridge)
   6. prepare-matrix     : [3e] สร้างตารางสรรพนามคู่สนทนาและ Demographic Rules สู่ global_pronoun_matrix.json (Python)
   7. prepare-sfx-dic    : [3f] สกัด Onomatopoeia สู่ sfx_glossary.json และศัพท์เฉพาะสู่ dic_glossary.json (Python + LLM)
   8. prepare-table      : [3g] สร้างตารางแปล 10 มิติ (Conversational Triad) พร้อม Game Shielding (Python)
-  9. prepare-taxonomy   : [3h] สร้าง taxonomy.json ว่างประจำเกมจากแม่แบบสากล (Python)
- 10. prepare-all        : ทางลัดรันเตรียมข้อมูลทั้ง 8 ขั้นตอนต่อเนื่องกันอัตโนมัติ (3a -> 3h)
+ 10. prepare-all        : ทางลัดรันเตรียมข้อมูลทั้ง 9 ขั้นตอนต่อเนื่องกันอัตโนมัติ (3a -> 3h)
 
   การแปล ตรวจสอบ และแพตช์เกม:
  11. translate          : สั่งรันการแปลผ่าน ChatGPT Web Bridge (Unified Plugins + Dialogues)
@@ -34,23 +34,61 @@ import argparse
 import subprocess
 from typing import List, Dict, Any
 
+for _stream in (sys.stdout, sys.stderr):  # console ที่ไม่ใช่ UTF-8 (เช่น cp932/cp874) พิมพ์ภาษาไทยไม่ได้
+    if _stream and hasattr(_stream, "reconfigure"):
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+
 # กำหนด Root Directory
 ROOT_DIR = os.path.abspath(os.path.dirname(__file__))
 TOOLS_DIR = os.path.join(ROOT_DIR, "src", "atf", "tools")
 SRC_DIR = os.path.join(ROOT_DIR, "src")
-if SRC_DIR not in sys.path:
+if sys.path[:1] != [SRC_DIR]:  # src must come before this file's folder, or 'atf' resolves to atf.py itself
     sys.path.insert(0, SRC_DIR)
 
 
+from atf.core.manifest_loader import get_manifest_path, load_manifest
+
+
 def load_active_manifest() -> Dict[str, Any]:
-    manifest_path = os.path.join(ROOT_DIR, "data", "project_manifest.json")
-    if os.path.exists(manifest_path):
+    return load_manifest(ROOT_DIR)
+
+
+_RUN_LOG = None  # ไฟล์ log ของคำสั่งนี้: ทุกอย่างที่แสดงบนจอ (รวมสคริปต์ย่อย) ถูกเขียนลงด้วย
+
+
+class _Tee:
+    def __init__(self, stream, log):
+        self._stream, self._log = stream, log
+
+    def write(self, text):
+        self._stream.write(text)
         try:
-            with open(manifest_path, "r", encoding="utf-8") as f:
-                return json.load(f)
+            self._log.write(text)
         except Exception:
             pass
-    return {}
+        return len(text)
+
+    def flush(self):
+        self._stream.flush()
+        try:
+            self._log.flush()
+        except Exception:
+            pass
+
+    def __getattr__(self, name):
+        return getattr(self._stream, name)
+
+
+def start_run_log(logs_dir: str, cmd: str) -> str:
+    """เก็บข้อความบนจอของคำสั่งนี้ลง <tlas>/logs/run_<คำสั่ง>_<เวลา>.log"""
+    global _RUN_LOG
+    import datetime
+    os.makedirs(logs_dir, exist_ok=True)
+    path = os.path.join(logs_dir, f"run_{cmd}_{datetime.datetime.now():%Y%m%d_%H%M%S}.log")
+    _RUN_LOG = open(path, "a", encoding="utf-8", buffering=1)
+    _RUN_LOG.write(f"# {datetime.datetime.now().isoformat(timespec='seconds')} | {' '.join(sys.argv)}\n")
+    sys.stdout, sys.stderr = _Tee(sys.stdout, _RUN_LOG), _Tee(sys.stderr, _RUN_LOG)
+    return path
 
 
 def run_script(script_name: str, extra_args: List[str] = None) -> int:
@@ -64,10 +102,46 @@ def run_script(script_name: str, extra_args: List[str] = None) -> int:
     if extra_args:
         cmd.extend(extra_args)
     
-    return subprocess.call(cmd)
+    # ทุก Stage import แบบ `from atf...` ได้ และพิมพ์ภาษาไทย/ญี่ปุ่นบน Windows console ได้ (ADR-038 ขั้น 4)
+    env = dict(os.environ, PYTHONIOENCODING="utf-8")
+    env["PYTHONPATH"] = os.pathsep.join(p for p in (SRC_DIR, env.get("PYTHONPATH", "")) if p)
+    if _RUN_LOG is None:
+        return subprocess.call(cmd, env=env)
+    # ต่อท่อผลลัพธ์ของสคริปต์ย่อยผ่าน _Tee: ขึ้นจอเหมือนเดิมและลงไฟล์ log ด้วย (อ่านเป็นก้อน ไม่รอขึ้นบรรทัด จึงคง \r ของแถบความคืบหน้า)
+    import codecs
+    env["PYTHONUNBUFFERED"] = "1"
+    proc = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0)
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+    try:
+        while True:
+            chunk = proc.stdout.read(4096)
+            if not chunk:
+                break
+            sys.stdout.write(decoder.decode(chunk))
+            sys.stdout.flush()
+    except KeyboardInterrupt:
+        proc.wait()
+        raise
+    return proc.wait()
 
 
 def main():
+    # รองรับ --manifest <path> ทั้งก่อนและหลัง subcommand โดยแยกออกล่วงหน้าและส่งต่อผ่าน ATF_MANIFEST_PATH
+    pre_argv = []
+    skip_next = False
+    for idx_a, tok in enumerate(sys.argv[1:], start=1):
+        if skip_next:
+            skip_next = False
+            continue
+        if tok == "--manifest" and idx_a + 1 < len(sys.argv):
+            os.environ["ATF_MANIFEST_PATH"] = sys.argv[idx_a + 1]
+            skip_next = True
+            continue
+        if tok.startswith("--manifest="):
+            os.environ["ATF_MANIFEST_PATH"] = tok.split("=", 1)[1]
+            continue
+        pre_argv.append(tok)
+
     parser = argparse.ArgumentParser(
         prog="python atf.py",
         description="🚀 Agentic Translation Framework (ATF) - Master Universal CLI (v6.0)",
@@ -76,7 +150,7 @@ def main():
 ตัวอย่างการใช้งาน (Usage Examples):
   python atf.py setup                     # [0] ตั้งค่าพื้นที่ทำงานและไฟล์เริ่มต้น
   python atf.py bridge                    # [1] เปิดเซิร์ฟเวอร์เชื่อมต่อ ChatGPT Web Bridge (อิสระ)
-  python atf.py prepare-all               # [2] เตรียมข้อมูลทั้ง 8 ขั้นตอนอัตโนมัติ (3a ถึง 3h)
+  python atf.py prepare-all               # [2] เตรียมข้อมูลทั้ง 9 ขั้นตอนอัตโนมัติ (3a ถึง 3h)
   python atf.py translate --dry-run       # [3] ทดสอบจำลองการแปลออฟไลน์ 15 แถวแรก
   python atf.py translate                 # [4] รันแปลจริงทั้งปลั๊กอินและบทสนทนาจนจบเรื่อง
   python atf.py verify                    # [5] ตรวจสอบคุณภาพ LQA 8 มิติ (0 Violations Certified)
@@ -89,6 +163,8 @@ def main():
 
     # 0. setup
     subparsers.add_parser("setup", help="ตั้งค่าพื้นที่ทำงาน ค้นหาเกม ไฟล์ต้นฉบับ และกำหนด project_manifest.json")
+
+    subparsers.add_parser("ui", help="เปิดหน้าต่างโปรแกรม (ไม่ต้องพิมพ์คำสั่ง) หรือดับเบิลคลิก ATF.bat")
 
     # 1. bridge
     subparsers.add_parser("bridge", help="เปิดเซิร์ฟเวอร์ ChatGPT Web Bridge (พอร์ต 8765 - อิสระจาก Pipeline)")
@@ -112,6 +188,8 @@ def main():
     # 3e. prepare-matrix
     subparsers.add_parser("prepare-matrix", help="[3e] สร้างตารางสรรพนามคู่สนทนาและ Demographic Pronoun Matrix")
 
+    subparsers.add_parser("pronoun-report", help="นับการสลับสรรพนามในตารางแปล (อ่านอย่างเดียว ไม่เรียก AI) ใช้เทียบก่อน/หลังแปล")
+
     # 3f. prepare-sfx-dic
     subparsers.add_parser("prepare-sfx-dic", help="[3f] สกัด Onomatopoeia สู่ sfx_glossary และคำเฉพาะสู่ dic_glossary")
 
@@ -120,7 +198,7 @@ def main():
     subparsers.add_parser("clean-table", help="ล้างแถวคำแปลที่ผิดพลาด/ปนภาษาญี่ปุ่นออกจาก Enriched CSV ให้พร้อมสำหรับการแปลใหม่")
 
     # 3h. prepare-taxonomy
-    subparsers.add_parser("prepare-taxonomy", help="[3h] สร้าง taxonomy.json สะอาดประจำเกมจากแม่แบบสากล")
+    subparsers.add_parser("prepare-taxonomy", help="[3h] สร้าง/อัปเกรด taxonomy.json ประจำเกมจากแม่แบบสากล (รันก่อน prepare-profiles)")
 
     # ทางลัดคำสั่งเตรียมข้อมูลเดิม (Aliases for backwards compatibility)
     subparsers.add_parser("scan", help="[Alias: 3c] สแกนรายชื่อตัวละคร (Character Whitelist)")
@@ -132,7 +210,7 @@ def main():
     subparsers.add_parser("build-table", help="[Alias: 3g] สร้างตารางแปล 10 มิติ")
 
     # 10. prepare-all
-    subparsers.add_parser("prepare-all", help="เตรียมข้อมูลเกมครบวงจรทั้ง 8 ขั้นตอน (3a -> 3h) อัตโนมัติ")
+    subparsers.add_parser("prepare-all", help="เตรียมข้อมูลเกมครบวงจรทั้ง 9 ขั้นตอน (3a -> 3h) อัตโนมัติ")
 
     # 11. translate
     parser_trans = subparsers.add_parser("translate", help="รันการแปลผ่าน ChatGPT Web Bridge")
@@ -151,7 +229,14 @@ def main():
     parser_plugins.add_argument("--inject", action="store_true", help="ฉีดคำแปลจาก CSV กลับเข้า plugins.js ของเกม")
 
     # 14. export
-    subparsers.add_parser("export", help="ส่งออกไฟล์ CSV ผลลัพธ์สำหรับแพตช์คืนเกม")
+    subparsers.add_parser("rpgm", help="[RPGM Native] extract | inject | export-lang | package (.zip + ตัวถอน) — อ่าน/เขียน www/data/*.json เองแทน Translator++ (ADR-038)")
+    parser_export = subparsers.add_parser("export", help="ส่งออกไฟล์ CSV ผลลัพธ์สำหรับแพตช์คืนเกม")
+    parser_export.add_argument("--with-credits", "--credits", action="store_true", dest="with_credits", help="ฝังเครดิตและภาพปก Donate Splash ลงในแพ็กเกจ Mod (ใช้เมื่อพร้อมเผยแพร่)")
+    parser_export.add_argument("--orig-dir", type=str, default=None, help="พาธโฟลเดอร์เกมต้นฉบับก่อนถอดสคริปต์ด้วย unren (สำหรับสร้าง Snapshot คืนค่าใน Uninstaller)")
+
+    # 14b. snapshot
+    parser_snapshot = subparsers.add_parser("snapshot", help="[Ren'Py Pre-Unren] บันทึกโครงสร้างไฟล์เกมต้นฉบับและ .rpyc ดั้งเดิมไว้ให้ Uninstaller คืนค่าได้เกลี้ยง 100%%")
+    parser_snapshot.add_argument("--orig-dir", type=str, default=None, help="พาธโฟลเดอร์เกมต้นฉบับก่อน unren (ค่าเริ่มต้นใช้จาก manifest)")
 
     # 15. watchdog
     subparsers.add_parser("watchdog", help="เฝ้าดูโพรเซสงานแปล/ATF ที่กำลังรันอยู่ และสั่ง Force Shutdown (Shut down Anyway) ทันทีเมื่อหยุดทำงาน")
@@ -161,19 +246,86 @@ def main():
     parser_images.add_argument("--scan", action="store_true", help="สแกนหาภาพที่มีตัวอักษรด้วย OCR และคัดลอกไปที่ output/images_for_photoshop/")
     parser_images.add_argument("--push", action="store_true", help="ส่งภาพที่แก้ใน Photoshop แล้วเข้าสู่ game/tl/<lang>/ (สลับภาษาอัตโนมัติ)")
 
-    # 17. prepare-audit (Pre-SDK Ren'Py Displayable Audit & _() Wrapper)
-    parser_audit = subparsers.add_parser("prepare-audit", help="[Ren'Py Pre-SDK] ตรวจสอบและครอบ _(\"...\") ให้ข้อความแสดงผลที่ตกหล่นทั้งเกมก่อนสั่ง SDK Generate Translations")
+    # 17. prepare-audit (Pre-SDK Ren'Py Displayable Audit, _() Wrapper & Language Switcher)
+    parser_audit = subparsers.add_parser("prepare-audit", help="[Ren'Py Pre-SDK] ตรวจสอบ/ครอบ _(\"...\") และแทรกเมนูเปลี่ยนภาษาลง Preferences ก่อนสั่ง SDK Generate Translations")
     parser_audit.add_argument("--audit-only", action="store_true", help="ตรวจและสร้างรายงานอย่างเดียว โดยยังไม่แก้ไขไฟล์ .rpy")
+    parser_audit.add_argument("--no-lang-menu", action="store_true", help="ข้ามการแทรกปุ่มเปลี่ยนภาษาลงใน screen preferences()")
 
-    args, unknown = parser.parse_known_args()
+    args, unknown = parser.parse_known_args(pre_argv)
 
     if not args.command:
         parser.print_help()
         sys.exit(0)
 
     cmd = args.command
+    if cmd == "ui":
+        sys.exit(run_script("atf_ui.py", unknown))
     manifest = load_active_manifest()
     engine = manifest.get("engine", "rpgm")
+    if cmd != "setup":  # setup ถามค่าแบบโต้ตอบ และอาจยังไม่มี manifest
+        _tlas = manifest.get("output_tlas_dir") or os.path.join(
+            manifest.get("output_dir") or os.path.join(ROOT_DIR, "output"), "tlas"
+        )
+        print(f"📝 log ของคำสั่งนี้: {start_run_log(os.path.join(_tlas, 'logs'), cmd)}")
+
+    # Universal Destructive Reset Guard (D-005):
+    # Refuse --fresh / --reset-checkpoint on state-bearing stages without explicit written approval token
+    # and append every command execution to an append-only audit log.
+    _destructive_cmds = {"prepare-table", "build-table", "prepare-triad", "triad", "translate"}
+    _has_destructive_flag = ("--fresh" in unknown) or bool(getattr(args, "reset_checkpoint", False))
+    _approval_token = ""
+    _filtered_unknown: List[str] = []
+    _u_idx = 0
+    while _u_idx < len(unknown):
+        tok = unknown[_u_idx]
+        if tok == "--approve-fresh" and _u_idx + 1 < len(unknown):
+            _approval_token = str(unknown[_u_idx + 1]).strip()
+            _u_idx += 2
+            continue
+        if tok.startswith("--approve-fresh="):
+            _approval_token = tok.split("=", 1)[1].strip()
+            _u_idx += 1
+            continue
+        _filtered_unknown.append(tok)
+        _u_idx += 1
+    unknown = _filtered_unknown
+
+    def _append_command_audit(decision: str, reason: str = "") -> None:
+        try:
+            import datetime
+            tlas_dir = manifest.get("output_tlas_dir") or os.path.join(
+                manifest.get("output_dir") or os.path.join(ROOT_DIR, "output"), "tlas"
+            )
+            logs_dir = os.path.join(tlas_dir, "logs")
+            os.makedirs(logs_dir, exist_ok=True)
+            audit_path = os.path.join(logs_dir, "atf_command_audit.jsonl")
+            entry = {
+                "timestamp": datetime.datetime.now().isoformat(timespec="seconds"),
+                "pid": os.getpid(),
+                "command": cmd,
+                "cmdline": list(sys.argv),
+                "destructive_reset": bool(_has_destructive_flag),
+                "approval_token": _approval_token,
+                "decision": decision,
+                "reason": reason,
+            }
+            with open(audit_path, "a", encoding="utf-8") as af:
+                af.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        except Exception:
+            pass
+
+    if cmd in _destructive_cmds and _has_destructive_flag:
+        if not _approval_token:
+            _append_command_audit("refused", "missing --approve-fresh approval token")
+            print(
+                f"\n🛑 [ATF Destructive-Reset Guard] คำสั่ง '{cmd}' พร้อม --fresh / --reset-checkpoint ถูกปฏิเสธ!\n"
+                f"   ต้องระบุหลักฐานการอนุมัติอย่างชัดแจ้งผ่าน --approve-fresh <TICKET_OR_REASON> และสำรองไฟล์ก่อนทุกครั้ง\n"
+                f"   (บันทึกเหตุการณ์ลง atf_command_audit.jsonl แล้ว)"
+            )
+            sys.exit(2)
+        _append_command_audit("approved", f"explicit approval token '{_approval_token}'")
+    elif cmd not in ("watchdog", "bridge"):
+        _append_command_audit("allowed")
 
     if cmd not in ("watchdog", "bridge"):
         from atf.tools.watchdog_telemetry import (
@@ -282,6 +434,9 @@ def _dispatch_command(cmd: str, args: argparse.Namespace, unknown: List[str], ma
         print("\n⚖️ [ATF Stage 3e] กำลังสร้างตารางสรรพนามคู่สนทนาและ Demographic Matrix...")
         sys.exit(run_script("sync_profiles_and_matrix.py", unknown))
 
+    elif cmd == "pronoun-report":
+        sys.exit(run_script("pronoun_report.py", unknown))
+
     elif cmd == "prepare-sfx-dic":
         print("\n🔊 [ATF Stage 3f] กำลังสกัด Onomatopoeia และคำศัพท์เฉพาะ (SFX & Dic Glossary)...")
         sys.exit(run_script("extract_sfx_and_dic.py", unknown))
@@ -290,7 +445,7 @@ def _dispatch_command(cmd: str, args: argparse.Namespace, unknown: List[str], ma
         print(f"\n📊 [ATF Stage 3g - {engine.upper()}] กำลังประกอบตาราง 10 มิติ (Conversational Triad & Game Shielding)...")
         if engine == "renpy":
             from atf.renpy.pipeline import run_renpy_prepare_table
-            run_renpy_prepare_table(manifest)
+            run_renpy_prepare_table(manifest, fresh=("--fresh" in unknown))
             sys.exit(0)
         sys.exit(run_script("generate_enriched_localization_csv.py", unknown))
 
@@ -320,8 +475,9 @@ def _dispatch_command(cmd: str, args: argparse.Namespace, unknown: List[str], ma
             print("\n▶️ กำลังทำงาน: Stage 3b (Ren'Py Master Glossary)...")
             run_renpy_prepare_glossary(manifest)
             renpy_shared_stages = [
-                ("Stage 3c: คัดกรอง Character Whitelist (build_character_whitelist.py)", "build_character_whitelist.py"),
+                ("Stage 3h: สร้าง Taxonomy ประจำเกม ก่อนสร้างโปรไฟล์ (generate_game_taxonomy.py)", "generate_game_taxonomy.py"),
                 ("Stage 3d-1: วิเคราะห์ Conversational Triad ด้วย AI (resolve_scene_triad_ai.py)", "resolve_scene_triad_ai.py"),
+                ("Stage 3c: คัดกรอง Character Whitelist หลัง Triad (build_character_whitelist.py)", "build_character_whitelist.py"),
                 ("Stage 3d-2: สังเคราะห์ Character Profiles ด้วย AI (analyze_character_profiles.py)", "analyze_character_profiles.py"),
                 ("Stage 3e: สร้างตารางสรรพนามคู่สนทนา (sync_profiles_and_matrix.py)", "sync_profiles_and_matrix.py"),
                 ("Stage 3f: สกัด Onomatopoeia และ Dic Glossary (extract_sfx_and_dic.py)", "extract_sfx_and_dic.py"),
@@ -334,23 +490,19 @@ def _dispatch_command(cmd: str, args: argparse.Namespace, unknown: List[str], ma
                     sys.exit(ret)
             print("\n▶️ กำลังทำงาน: Stage 3g (Ren'Py 10-Column Localization Table)...")
             run_renpy_prepare_table(manifest)
-            print("\n▶️ กำลังทำงาน: Stage 3h (generate_game_taxonomy.py)...")
-            ret = run_script("generate_game_taxonomy.py")
-            if ret != 0:
-                sys.exit(ret)
             print("\n✅ [ATF Ren'Py Preparation Complete] เตรียมข้อมูลครบทุกขั้นตอน 100%!")
             sys.exit(0)
 
         stages = [
             ("Stage 3a: สกัดฉากและ Event Flow (extract_scene_packets.py)", "extract_scene_packets.py"),
             ("Stage 3b: สกัด Entity Master Glossary (build_master_glossary.py)", "build_master_glossary.py"),
-            ("Stage 3c: คัดกรอง Character Whitelist (build_character_whitelist.py)", "build_character_whitelist.py"),
+            ("Stage 3h: สร้าง Taxonomy ประจำเกม ก่อนสร้างโปรไฟล์ (generate_game_taxonomy.py)", "generate_game_taxonomy.py"),
             ("Stage 3d-1: วิเคราะห์ Conversational Triad ด้วย AI (resolve_scene_triad_ai.py)", "resolve_scene_triad_ai.py"),
+            ("Stage 3c: คัดกรอง Character Whitelist หลัง Triad (build_character_whitelist.py)", "build_character_whitelist.py"),
             ("Stage 3d-2: สังเคราะห์ Character Profiles ด้วย AI (analyze_character_profiles.py)", "analyze_character_profiles.py"),
             ("Stage 3e: สร้างตารางสรรพนามคู่สนทนา (sync_profiles_and_matrix.py)", "sync_profiles_and_matrix.py"),
             ("Stage 3f: สกัด Onomatopoeia และ Dic Glossary (extract_sfx_and_dic.py)", "extract_sfx_and_dic.py"),
             ("Stage 3g: ประกอบตารางแปล 10 มิติ (generate_enriched_localization_csv.py)", "generate_enriched_localization_csv.py"),
-            ("Stage 3h: สร้าง Taxonomy ประจำเกม (generate_game_taxonomy.py)", "generate_game_taxonomy.py"),
         ]
 
         for desc, script in stages:
@@ -361,7 +513,7 @@ def _dispatch_command(cmd: str, args: argparse.Namespace, unknown: List[str], ma
                 sys.exit(ret)
 
         print("\n" + "=" * 75)
-        print("✅ [ATF Preparation Complete] เตรียมข้อมูลทั้ง 8 ขั้นตอนเสร็จสมบูรณ์ 100%!")
+        print("✅ [ATF Preparation Complete] เตรียมข้อมูลทั้ง 9 ขั้นตอนเสร็จสมบูรณ์ 100%!")
         print("💡 คุณสามารถเริ่มรันการแปลได้ทันที:")
         print("   1. หากยังไม่ได้เปิด Bridge ให้เปิด: python atf.py bridge  (ใน Terminal แยก)")
         print("   2. สั่งรันการแปล:                  python atf.py translate")
@@ -401,14 +553,36 @@ def _dispatch_command(cmd: str, args: argparse.Namespace, unknown: List[str], ma
             print("⚠️ กรุณาระบุ --extract (สกัดข้อความ) หรือ --inject (ฉีดคำแปล)")
             sys.exit(1)
 
+    # --- 13b. RPGM NATIVE DATA LAYER ---
+    elif cmd == "rpgm":
+        sys.exit(run_script("rpgm_data.py", unknown))
+
     # --- 14. EXPORT ---
     elif cmd == "export":
         print(f"\n📦 [ATF Export - {engine.upper()}] กำลังส่งออกผลลัพธ์สำหรับแพตช์เกม...")
         if engine == "renpy":
             from atf.renpy.pipeline import run_renpy_export
-            run_renpy_export(manifest)
+            run_renpy_export(
+                manifest,
+                with_credits=getattr(args, "with_credits", False),
+                orig_dir=getattr(args, "orig_dir", None),
+            )
             sys.exit(0)
         sys.exit(run_script("export_final_game_patch_csv.py", unknown))
+
+    # --- 14b. SNAPSHOT ---
+    elif cmd == "snapshot":
+        if engine != "renpy":
+            print("ℹ️ คำสั่ง snapshot ใช้สำหรับโปรเจกต์ Ren'Py")
+            sys.exit(0)
+        from atf.renpy.mod_packager import snapshot_original_game
+        orig_src = getattr(args, "orig_dir", None) or manifest.get("original_game_dir") or manifest.get("renpy_game_dir") or manifest.get("game_data_directory")
+        out_dir = manifest.get("output_dir")
+        if not orig_src or not out_dir:
+            print("❌ ไม่พบพาธเกมต้นฉบับหรือ output_dir ใน manifest")
+            sys.exit(1)
+        snapshot_original_game(orig_src, out_dir)
+        sys.exit(0)
 
     # --- 15. WATCHDOG ---
     elif cmd == "watchdog":
@@ -427,6 +601,25 @@ def _dispatch_command(cmd: str, args: argparse.Namespace, unknown: List[str], ma
             else:
                 print("⚠️ กรุณาระบุ --scan (สแกนภาพที่มีตัวอักษร) หรือ --push (ส่งภาพที่แก้แล้วเข้าโหมดภาษาไทย)")
                 sys.exit(1)
+        elif engine == "rpgm" and (args.scan or args.push):
+            from atf.core.jsonio import load_json_safe
+            from atf.rpgm.image_localizer import push_rpgm_images, scan_rpgm_images
+            from atf.tools.rpgm_data import rules_path
+            www_dir = os.path.dirname(os.path.abspath(manifest.get("game_data_directory") or ""))
+            out_dir = manifest.get("output_dir") or ""
+            rp = rules_path(manifest)
+            lang = ((load_json_safe(rp) or {}).get("lang_table", {}) if rp else {}).get("lang", "th")
+            if args.scan:
+                done = scan_rpgm_images(www_dir, out_dir, lang)
+                print(f"✅ ถอดภาพที่มีตัวอักษร {len(done)} ภาพ -> {os.path.join(out_dir, 'images_for_photoshop')}")
+                for rel in done:
+                    print(f"   - {rel}")
+                print("👉 แก้ภาพแล้วบันทึกเป็น PNG ชื่อเดิม ขนาดเดิม จากนั้นรัน python atf.py images --push")
+            else:
+                done = push_rpgm_images(www_dir, out_dir, lang)
+                print(f"✅ ส่งภาพที่แก้แล้ว {len(done)} ภาพ -> {os.path.join(out_dir, 'patch', 'www', 'img')} (ชื่อ *_{lang})")
+                print("👉 รัน python atf.py rpgm export-lang เพื่อให้เกมสลับใช้ภาพนี้เมื่อเลือกภาษาไทย")
+            sys.exit(0)
         else:
             print(f"ℹ️ สำหรับเอนจิน {engine.upper()} กรุณาใช้: python src/atf/tools/image_chat_localizer.py")
             sys.exit(0)
@@ -437,7 +630,15 @@ def _dispatch_command(cmd: str, args: argparse.Namespace, unknown: List[str], ma
             from atf.renpy.display_auditor import audit_and_wrap_renpy_scripts
             g_dir = manifest.get("renpy_game_dir") or manifest.get("game_data_directory")
             o_dir = manifest.get("output_dir")
-            audit_and_wrap_renpy_scripts(g_dir, out_dir=o_dir, wrap=(not args.audit_only))
+            tl_dir = manifest.get("renpy_tl_dir")
+            lang_name = os.path.basename(os.path.normpath(tl_dir)) if tl_dir else "Thai"
+            audit_and_wrap_renpy_scripts(
+                g_dir,
+                out_dir=o_dir,
+                wrap=(not args.audit_only),
+                inject_lang_menu=(not args.no_lang_menu),
+                lang_name=lang_name,
+            )
             sys.exit(0)
         else:
             print(f"ℹ️ คำสั่ง prepare-audit ใช้สำหรับเอนจิน Ren'Py (ปัจจุบัน: {engine.upper()})")

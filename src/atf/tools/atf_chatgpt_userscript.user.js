@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ATF ChatGPT Web Bridge
 // @namespace    http://tampermonkey.net/
-// @version      3.2
+// @version      3.6
 // @description  Connects ChatGPT Web UI to ATF: Full JSON Object & Array Extraction (No Nested-Array Shredding), Turn-Article Scoped Extraction, CodeMirror Recovery, Extended Thinking Wait, and Screen Wake Lock
 // @author       ATF Team
 // @match        https://chatgpt.com/*
@@ -79,7 +79,7 @@
     badge.innerHTML = `
         <div id="atf-status-dot" style="width: 10px; height: 10px; border-radius: 50%; background-color: #888;"></div>
         <div style="display: flex; flex-direction: column;">
-            <span style="font-weight: 600; font-size: 13px;">ATF Bridge v3.2 🛡️⚡</span>
+            <span style="font-weight: 600; font-size: 13px;">ATF Bridge v3.5 🛡️⚡</span>
             <span id="atf-status-text" style="font-size: 11px; color: #a1a1aa;">Connecting...</span>
         </div>
         <button id="atf-toggle-btn" style="margin-left: 8px; padding: 4px 8px; border-radius: 6px; border: none; background: rgba(255,255,255,0.1); color: #fff; cursor: pointer; font-size: 11px;">Pause</button>
@@ -549,11 +549,58 @@
         return false;
     }
 
+    // ข้อความล็อกบัญชี เช่น "เรากำลังตรวจสอบสั้นๆ ... ลองอีกครั้งใน 29 นาที" / "try again in 2 hours"
+    const LOCK_LEAD = "(?:ลอง(?:ใหม่)?อีกครั้ง(?:ใน|หลังจาก|หลัง)?|try again (?:in|after|at))\\s*";
+    // "ลองอีกครั้งใน 29 นาที" / "try again in 2 hours"
+    const LOCK_WAIT_RE = new RegExp(LOCK_LEAD + "(\\d+)\\s*(นาที|ชั่วโมง|minutes?|mins?|hours?|hrs?)", "i");
+    // "ลองอีกครั้งหลัง 08:54" / "try again after 8:54 PM" (เวลาบนนาฬิกาเครื่องนี้)
+    const LOCK_CLOCK_RE = new RegExp(LOCK_LEAD + "(\\d{1,2})[:.](\\d{2})\\s*(AM|PM|น\\.)?", "i");
+
+    function lockWaitMinutes(text, now = new Date()) {
+        const m = text.match(LOCK_WAIT_RE);
+        if (m) {
+            const n = parseInt(m[1], 10);
+            return /ชั่วโมง|hour|hr/i.test(m[2]) ? n * 60 : n;
+        }
+        const c = text.match(LOCK_CLOCK_RE);
+        if (!c) return null;
+        let h = parseInt(c[1], 10);
+        const ap = (c[3] || "").toUpperCase();
+        if (ap === "PM" && h < 12) h += 12;
+        if (ap === "AM" && h === 12) h = 0;
+        const t = new Date(now);
+        t.setHours(h, parseInt(c[2], 10), 0, 0);
+        if (t <= now) t.setDate(t.getDate() + 1);  // เวลาที่ผ่านไปแล้ว = พรุ่งนี้
+        return Math.ceil((t - now) / 60000);
+    }
+
+    function findLockMessage() {
+        // ไม่อ่านในบทสนทนาหรือกล่องพิมพ์: บทเกมที่ส่งไปแปลอาจมีคำว่า "try again in 5 minutes"
+        const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+        for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+            if (!/ลอง(?:ใหม่)?อีกครั้ง|try again/i.test(node.nodeValue || "")) continue;
+            let el = node.parentElement;
+            if (!el || el.closest('[data-message-author-role], article, [contenteditable="true"], textarea')) continue;
+            for (let i = 0; el && i < 4; i++, el = el.parentElement) {
+                const minutes = lockWaitMinutes(el.innerText || "");
+                if (minutes !== null) {
+                    return { text: el.innerText.trim().slice(0, 300), minutes: minutes };
+                }
+            }
+        }
+        return null;
+    }
+
     function checkAccountRateLimit() {
+        const lock = findLockMessage();
+        if (lock) return { isRateLimited: true, reason: lock.text, waitMinutes: lock.minutes };
         const activeContainers = document.querySelectorAll('main [role="alert"], [role="dialog"], div[data-testid*="modal"], main div[class*="banner"], main div[class*="error"], main div[class*="notice"]');
         const accountLimitKeywords = [
             "try again after",
+            "try again in",
             "ลองใหม่อีกครั้งหลังจาก",
+            "ลองอีกครั้งใน",
+            "เรากำลังตรวจสอบ",
             "too many requests",
             "you've reached your limit",
             "you have reached your limit",
@@ -1189,8 +1236,9 @@
                     content: "",
                     status: isAccountRateLimit ? "rate_limited" : "error",
                     is_rate_limited: isAccountRateLimit,
+                    wait_minutes: limitCheck.waitMinutes || null,
                     chat_limit_reached: hasContextLimitBanner() !== null,
-                    error: safeErrMsg
+                    error: limitCheck.waitMinutes && !safeErrMsg.includes(limitCheck.reason) ? `${safeErrMsg} | ${limitCheck.reason}` : safeErrMsg
                 });
             } catch (postErr) {
                 console.error("[ATF Bridge Error Report Failed]:", postErr);
@@ -1234,7 +1282,7 @@
             updateStatus("New Chat Ready", "#22c55e");
         }
 
-        if (restoredTask.action === "send_prompt" && restoredTask.prompt) {
+        if ((!restoredTask.action || restoredTask.action === "send_prompt") && restoredTask.prompt) {  // งานส่ง prompt จาก server ไม่มีช่อง action
             console.log("[ATF Bridge] 🚀 Resuming pending send_prompt task immediately in fresh New Chat!");
             await processTask(restoredTask);
             return;

@@ -24,25 +24,18 @@ if sys.stdout and hasattr(sys.stdout, "reconfigure"):
         pass
 
 WORKSPACE_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../.."))
-MANIFEST_PATH = os.path.join(WORKSPACE_ROOT, "data", "project_manifest.json")
+_SRC_DIR = os.path.join(WORKSPACE_ROOT, "src")
+if _SRC_DIR not in sys.path:
+    sys.path.insert(0, _SRC_DIR)
+from atf.core.manifest_loader import get_manifest_path
+MANIFEST_PATH = get_manifest_path(WORKSPACE_ROOT)
 TEMPLATE_TAXONOMY_PATH = os.path.join(WORKSPACE_ROOT, "templates", "taxonomy.template.json")
 
 
-def load_manifest() -> Dict[str, Any]:
-    if os.path.exists(MANIFEST_PATH):
-        with open(MANIFEST_PATH, "r", encoding="utf-8") as f:
-            return json.load(f)
-    return {}
+from atf.core.manifest_loader import load_manifest
 
 
-def load_json_safe(filepath: str) -> Any:
-    if filepath and os.path.exists(filepath):
-        try:
-            with open(filepath, "r", encoding="utf-8-sig") as f:
-                return json.load(f)
-        except Exception:
-            pass
-    return None
+from atf.core.jsonio import load_json_safe
 
 
 def generate_game_taxonomy(force: bool = False):
@@ -65,7 +58,17 @@ def generate_game_taxonomy(force: bool = False):
 
     existing_data = load_json_safe(output_taxonomy_path) or {}
     if existing_data.get("pronoun_options") and not force:
-        print(f"ℹ️ [Preserved Existing Taxonomy] พบไฟล์ {output_taxonomy_path} ที่มี pronoun_options อยู่แล้ว (ใช้ --force หากต้องการรีเซ็ตจากแม่แบบ)")
+        missing = [k for k in template_data if k not in existing_data]
+        if missing:  # อัปเกรดไฟล์เดิมแบบไม่ทับค่าที่ผู้ใช้แก้ไว้: เติมเฉพาะส่วนที่ template รุ่นใหม่เพิ่มมา
+            for k in missing:
+                existing_data[k] = template_data[k]
+            tmp_path = output_taxonomy_path + ".tmp"
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                json.dump(existing_data, f, ensure_ascii=False, indent=2)
+            os.replace(tmp_path, output_taxonomy_path)
+            print(f"[✔] เติมส่วนใหม่จากแม่แบบลงไฟล์เดิม: {missing}")
+        print(f"ℹ️ [Preserved Existing Taxonomy] คงค่าเดิมใน {output_taxonomy_path} (ใช้ --force หากต้องการรีเซ็ตจากแม่แบบ)")
+        print(f"   setting = {existing_data.get('setting', 'modern')} (modern/historical/fantasy: เปิดคำยุคเก่า เช่น ข้า/เจ้า/ขอรับ เมื่อไม่ใช่ modern)")
         return
 
     # สร้าง/เติมเต็ม Taxonomy เฉพาะเกมโดยคงโครงสร้างครบทุก Section (Non-Destructive Merge)
@@ -90,7 +93,8 @@ def generate_game_taxonomy(force: bool = False):
     po = game_taxonomy.get("pronoun_options", {})
     print(f"[✔] Successfully compiled full Taxonomy ({len(game_taxonomy.get('categories', {}))} Categories | self={len(po.get('self', []))} / target={len(po.get('target', []))} / ending={len(po.get('ending', []))}).")
     print("=" * 80)
-    print(f"💾 Saved Game Taxonomy: {output_taxonomy_path}\n")
+    print(f"💾 Saved Game Taxonomy: {output_taxonomy_path}")
+    print(f"   setting = {game_taxonomy.get('setting', 'modern')} -> แก้เป็น historical/fantasy ในไฟล์นี้ถ้าเกมเป็นยุคเก่า/แฟนตาซี (ก่อนรัน prepare-profiles)\n")
 
 
 if __name__ == "__main__":

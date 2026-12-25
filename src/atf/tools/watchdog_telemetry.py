@@ -18,8 +18,13 @@ import traceback
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
+import sys
 WORKSPACE_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../.."))
-MANIFEST_PATH = os.path.join(WORKSPACE_ROOT, "data", "project_manifest.json")
+_SRC_DIR = os.path.join(WORKSPACE_ROOT, "src")
+if _SRC_DIR not in sys.path:
+    sys.path.insert(0, _SRC_DIR)
+from atf.core.manifest_loader import get_manifest_path
+MANIFEST_PATH = get_manifest_path(WORKSPACE_ROOT)
 
 # Exit code มาตรฐานสำหรับแยกประเภทการ Crash
 EXIT_CODE_OK = 0
@@ -57,14 +62,7 @@ API_BRIDGE_ERROR_KEYWORDS = (
 )
 
 
-def _load_manifest() -> Dict[str, Any]:
-    if os.path.exists(MANIFEST_PATH):
-        try:
-            with open(MANIFEST_PATH, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except Exception:
-            pass
-    return {}
+from atf.core.manifest_loader import load_manifest as _load_manifest
 
 
 def get_logs_dir(manifest: Optional[Dict[str, Any]] = None) -> str:

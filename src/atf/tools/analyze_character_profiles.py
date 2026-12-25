@@ -27,6 +27,8 @@ import urllib.request
 import urllib.error
 import hashlib
 import re
+import statistics
+from collections import Counter
 from typing import Dict, Any, List, Set, Tuple, Optional
 
 _SRC_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
@@ -54,10 +56,21 @@ SRC_DIR = os.path.join(WORKSPACE_ROOT, "src")
 if SRC_DIR not in sys.path:
     sys.path.insert(0, SRC_DIR)
 
-from atf.core.taxonomy_pronoun_engine import load_project_taxonomy, resolve_pronouns_from_taxonomy
+from atf.core.taxonomy_pronoun_engine import (
+    PERSONALITY_TAGS,
+    RELATION_ROLES,
+    cast_observations_to_scene_data,
+    format_relationship_criteria,
+    legacy_vector,
+    load_project_taxonomy,
+    observation_to_vector,
+    resolve_from_vector,
+    resolve_pair_from_observations,
+)
 from atf.core.speaker_tag_parser import load_actor_id_map
 
-MANIFEST_PATH = os.path.join(WORKSPACE_ROOT, "data", "project_manifest.json")
+from atf.core.manifest_loader import get_manifest_path
+MANIFEST_PATH = get_manifest_path(WORKSPACE_ROOT)
 BRIDGE_URL = "http://127.0.0.1:8765"
 
 
@@ -74,131 +87,22 @@ def generate_universal_character_id(name: str) -> str:
     return f"CHAR_{name_hash}"
 
 
-def load_manifest() -> Dict[str, Any]:
-    if os.path.exists(MANIFEST_PATH):
-        try:
-            with open(MANIFEST_PATH, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except Exception:
-            pass
-    return {}
+from atf.core.manifest_loader import load_manifest
 
 
-def load_json_safe(filepath: str) -> Any:
-    if filepath and os.path.exists(filepath):
-        try:
-            with open(filepath, "r", encoding="utf-8-sig") as f:
-                return json.load(f)
-        except Exception:
-            pass
-    return None
+from atf.core.jsonio import atomic_write_json, load_json_safe
 
 
-def check_bridge_status(bridge_url: str = BRIDGE_URL) -> Tuple[bool, bool]:
-    """ตรวจสอบสถานะ Bridge Server และ Userscript"""
-    try:
-        req = urllib.request.Request(f"{bridge_url}/bridge/status")
-        with urllib.request.urlopen(req, timeout=3) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-            is_server = data.get("status") == "online"
-            is_script = bool(data.get("userscript_connected"))
-            return is_server, is_script
-    except Exception:
-        return False, False
+from atf.core.bridge_client import call_chatgpt_api, check_bridge_status, trigger_new_chat, wait_for_bridge_ready
 
 
-def wait_for_bridge_ready(bridge_url: str = BRIDGE_URL) -> bool:
-    """ตรวจสอบและรอความพร้อมของ ChatGPT Web Bridge (Port 8765)"""
-    first_notify = True
-    while True:
-        server_ok, script_ok = check_bridge_status(bridge_url)
-        if server_ok and script_ok:
-            print(f"🌐 [ChatGPT Bridge Online] พอร์ต 8765 ({bridge_url}) พร้อมวิเคราะห์ฉาก 100%!\n")
-            return True
-
-        if first_notify:
-            print("\n" + "=" * 80)
-            if not server_ok:
-                print("⏳ [Waiting for ChatGPT Bridge Server]")
-                print(f"   ไม่พบ Bridge Server ที่ทำงานบน {bridge_url}")
-                print("   👉 กรุณาเปิด Terminal อีกหน้าต่าง แล้วรันคำสั่ง:")
-                print("      python atf.py bridge")
-                print("   👉 จากนั้นเปิดเบราว์เซอร์ไปที่ https://chatgpt.com")
-            else:
-                print("⏳ [Waiting for ChatGPT Userscript Connection]")
-                print(f"   Bridge Server บนพอร์ต 8765 ทำงานแล้ว แต่ยังไม่พบการเชื่อมต่อจากหน้าเว็บ ChatGPT")
-                print("   👉 กรุณาเปิดเบราว์เซอร์ไปที่ https://chatgpt.com")
-                print("   👉 ตรวจสอบว่าเปิดใช้งาน Tampermonkey Userscript (ATF ChatGPT Web Bridge)")
-            print("   (ระบบกำลังรอสัญญาณ Heartbeat จากเบราว์เซอร์อัตโนมัติ...)")
-            print("=" * 80 + "\n")
-            first_notify = False
-
-        time.sleep(2.0)
 
 
-def trigger_new_chat(bridge_url: str = BRIDGE_URL):
-    """สั่งเปิด New Chat บน ChatGPT Web UI เพื่อล้าง Context เก่า"""
-    try:
-        req = urllib.request.Request(
-            f"{bridge_url}/v1/bridge/new_chat",
-            data=b"{}",
-            headers={"Content-Type": "application/json"},
-            method="POST"
-        )
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-            print("    [🧹] New Chat initialized. Context refreshed.")
-            time.sleep(2.0)
-    except Exception as e:
-        print(f"    [!] Warning opening new chat: {e}")
 
 
-def call_chatgpt_api(prompt: str, system_prompt: str = "", bridge_url: str = BRIDGE_URL) -> str:
-    """
-    ส่งคำขอไปยัง ChatGPT ผ่าน OpenAI-compatible endpoint (/v1/chat/completions) บน Port 8765
-    หากเกิดข้อผิดพลาด จะสั่ง Emergency New Chat ก่อน Retry เสมอเพื่อไม่ให้ค้างในห้องเดิม
-    """
-    messages = []
-    if system_prompt:
-        messages.append({"role": "system", "content": system_prompt})
-    messages.append({"role": "user", "content": prompt})
 
-    payload = json.dumps({
-        "model": "chatgpt-web",
-        "messages": messages
-    }).encode("utf-8")
 
-    retry_count = 0
-    while True:
-        req = urllib.request.Request(
-            f"{bridge_url}/v1/chat/completions",
-            data=payload,
-            headers={"Content-Type": "application/json"},
-            method="POST"
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=None) as resp:
-                res_data = json.loads(resp.read().decode("utf-8"))
-                choices = res_data.get("choices", [])
-                if choices and "message" in choices[0]:
-                    return choices[0]["message"].get("content", "")
-                raise RuntimeError(f"Unexpected response schema from Bridge: {res_data}")
-        except urllib.error.HTTPError as e:
-            err_body = e.read().decode("utf-8", errors="ignore")
-            retry_count += 1
-            print(f"⚠️ [ChatGPT Bridge HTTP Error {e.code}] ({err_body})")
-            print("   👉 กำลังสั่ง Emergency New Chat เพื่อเปลี่ยนห้องแชตใหม่ทันที...")
-            trigger_new_chat(bridge_url)
-            wait_time = 45 if e.code == 429 else 10
-            print(f"   ระบบจะรอ {wait_time} วินาทีก่อนลองส่งใหม่ (รอบที่ {retry_count})...")
-            time.sleep(wait_time)
-            continue
-        except Exception as ex:
-            retry_count += 1
-            print(f"⚠️ [Bridge Communication Error]: {ex}")
-            print("   👉 กำลังสั่ง Emergency New Chat เพื่อรีเซ็ตสภาพแวดล้อม...")
-            trigger_new_chat(bridge_url)
-            time.sleep(5)
+
 
 
 def _sanitize_llm_json_text(text: str) -> str:
@@ -782,6 +686,7 @@ def format_alias_reference_block(
 def build_scene_prompt(
     batch: Dict[str, Any],
     canonical_alias_details: Dict[str, Dict[str, List[str]]] = None,
+    taxonomy: Optional[Dict[str, Any]] = None,
 ) -> Tuple[str, str]:
     """สร้าง System Prompt และ User Prompt สำหรับวิเคราะห์บทสนทนารายซีนแบบเต็ม (Multilingual + Triad-Enriched + Alias-Aware)"""
     scene_id = batch["scene_id"]
@@ -789,6 +694,9 @@ def build_scene_prompt(
     chars_str = ", ".join([f'"{c}"' for c in chars])
     alias_block = format_alias_reference_block(chars, canonical_alias_details)
     dlgs_str = "\n".join(batch["dialogues"])
+    criteria_str, rel_schema = format_relationship_criteria(taxonomy or load_project_taxonomy())
+    per_tags = ", ".join(f'"{t}"' for t in PERSONALITY_TAGS)
+    rel_roles = " | ".join(f'"{r}"' for r in RELATION_ROLES)
 
     system_prompt = """You are the ATF Lead Narrative Analyst, Character Profiler, and Multilingual Dialogue Sociolinguist.
 Your mission is to analyze the complete in-game dialogue scene(s) below — where each line includes its verified Conversational Triad ([Row X][Speaker -> Listener | 3rd: ThirdPerson]) — to extract accurate identity, personality, and interpersonal relationships for ALL listed target characters present.
@@ -811,12 +719,10 @@ CRITICAL INVARIANTS (RULE_ZERO_HARDCODE & RULE_ZERO_HALLUCINATION):
    - Target Focus Only: Profile ONLY the listed canonical target characters. Do NOT invent unlisted characters or ambient NPCs.
 5. Zero Thai Pronoun Hallucination:
    - Do NOT output Thai pronoun words (no "ฉัน", "ผม", "นาย", etc.). Thai pronouns are synthesized deterministically downstream from taxonomy.json.
-6. Strict Formality Scale (1-5):
-   - Level 1: Intimate / Vulgar / Delinquent / Aggressive / Explicit slang (hostile, rough, or uninhibited intimate tone, no polite particles)
-   - Level 2: Casual / Informal / Familiar (friends, spouse, family, classmates, relaxed tone)
-   - Level 3: Neutral / Everyday Standard (polite acquaintances, coworkers, standard customer service)
-   - Level 4: Formal / Respectful / Hierarchical (elder respect, boss/subordinate, formal service, professional hierarchy)
-   - Level 5: Honorific / Ceremonial / Ultra-Formal
+6. Observable Relationship Tags (judge ONLY what the lines in THIS scene show, speaker -> target direction):
+""" + criteria_str + """
+   - If the same pair talks in clearly different contexts within this scene (e.g. at work, then alone), output one relationship entry per context.
+   - address_term: copy verbatim the source-language word/title the speaker uses to call the target in this scene (name, title, kinship, nickname); "" if none.
 7. Output ONLY a single raw parseable JSON object matching the requested schema (no markdown fences, no commentary)."""
 
     user_prompt = f"""### SCENE CONTEXT:
@@ -838,17 +744,13 @@ Analyze every listed canonical target character present in the dialogue above an
         "species": "HUMAN",
         "social_role": "<brief description of role/occupation in this scene>"
       }},
-      "personality_tags": [
-        "PER_SOC_CASUAL", "PER_SOC_POLITE", "PER_SOC_RUDE", "PER_VIBE_CHEERFUL", "PER_VIBE_SERIOUS", "PER_SOC_PLAYFUL"
-      ],
+      "personality_tags": [{per_tags}],
       "relationships": [
         {{
           "target_name": "<exact canonical name of another listed target character interacted with>",
-          "roles": ["ROLE_FAM_SPOUSE" | "ROLE_FAM_PARENT" | "ROLE_FAM_CHILD" | "ROLE_SOC_FRIEND" | "ROLE_SOC_ACQUAINTANCE" | "ROLE_SOC_PEER" | "ROLE_EDU_TEACHER" | "ROLE_SOC_CLIENT" | "ROLE_SOC_NEIGHBOR" | "ROLE_CON_ENEMY" | "ROLE_CON_RIVAL" | "ROLE_AUTH_MASTER" | "ROLE_AUTH_SERVANT"],
-          "affinity": "AFF_LOVING" | "AFF_FRIENDLY" | "AFF_NEUTRAL" | "AFF_DISLIKE" | "AFF_HOSTILE",
-          "intimacy": "INT_INTIMATE" | "INT_CLOSE" | "INT_CASUAL" | "INT_DISTANT" | "INT_ESTRANGED",
-          "power_dynamic": "DYN_DOMINANT" | "DYN_EQUAL" | "DYN_SUBMISSIVE",
-          "formality_level": 1 to 5
+          "roles": [{rel_roles}],
+{rel_schema},
+          "address_term": "<verbatim source term or empty>"
         }}
       ]
     }}
@@ -860,181 +762,10 @@ Return ONLY the raw JSON object."""
     return system_prompt, user_prompt
 
 
-def build_character_centric_corpus(
-    triad_map: Dict[str, Any],
-    raw_csv_path: str,
-    whitelist_names: Set[str]
-) -> Dict[str, Dict[str, Any]]:
-    """
-    ดึงชุดข้อมูล 3 มิติ (360-degree Corpus) ของแต่ละตัวละคร Whitelist จาก Triad ที่วิเคราะห์แล้ว:
-    1. Spoken: ประโยคที่ตัวละครนี้พูดเอง (พร้อมชื่อผู้ฟังที่ถูกเจาะจงชัดเจน)
-    2. Addressed: ประโยคที่ตัวละครอื่นพูดใส่ตัวละครนี้ (คนอื่นปฏิบัติต่อตัวละครนี้อย่างไร)
-    3. Mentioned: ประโยคที่คนอื่นพาดพิงถึงตัวละครนี้ในฐานะบุคคลที่สาม
-    """
-    import csv
-    corpus = {c: {"spoken": [], "addressed": [], "mentioned": []} for c in whitelist_names}
-    if not os.path.exists(raw_csv_path):
-        return corpus
-
-    row_text_map = {}
-    with open(raw_csv_path, "r", encoding="utf-8-sig", errors="replace") as f:
-        reader = csv.reader(f)
-        next(reader, None)
-        for idx, row in enumerate(reader, start=2):
-            if row and row[0].strip():
-                row_text_map[idx] = row[0].strip().replace("\n", " ")
-
-    for r_idx_str, info in triad_map.items():
-        try:
-            r_idx = int(r_idx_str)
-        except ValueError:
-            continue
-        spk = info.get("speaker", "").strip()
-        lis = info.get("listener", "").strip()
-        third = info.get("third_person", "").strip()
-        txt = row_text_map.get(r_idx, "")
-        if not txt:
-            continue
-
-        spk_list = [s.strip() for s in spk.split(",") if s.strip()]
-        lis_list = [l.strip() for l in lis.split(",") if l.strip()]
-        third_list = [t.strip() for t in third.split(",") if t.strip()]
-
-        for s_name in spk_list:
-            if s_name in whitelist_names:
-                corpus[s_name]["spoken"].append(f"[Line {r_idx}][To: {lis}]: {txt}")
-        for l_name in lis_list:
-            if l_name in whitelist_names and l_name not in spk_list and l_name not in ("Self", "Player", "None", "Group"):
-                corpus[l_name]["addressed"].append(f"[Line {r_idx}][From {spk}]: {txt}")
-        for t_name in third_list:
-            if t_name in whitelist_names and t_name not in spk_list and t_name not in lis_list and t_name != "None":
-                corpus[t_name]["mentioned"].append(f"[Line {r_idx}][{spk} -> {lis}]: {txt}")
-
-    return corpus
-
-
-def build_character_centric_prompt(
-    target_name: str,
-    corpus: Dict[str, Any],
-    all_whitelist: List[str],
-    max_lines_per_section: int = 50
-) -> Tuple[str, str]:
-    """สร้างคำสั่งวิเคราะห์ Character-Centric Profile รายตัวละครจากหลักฐานจริง 3 มิติ"""
-    spoken = corpus.get("spoken", [])[:max_lines_per_section]
-    addressed = corpus.get("addressed", [])[:max_lines_per_section]
-    mentioned = corpus.get("mentioned", [])[:max_lines_per_section]
-
-    system_prompt = f"""You are the ATF Lead Character Profiler and Multilingual Narrative Sociolinguist.
-Your mission is to analyze the in-game dialogue corpus of ONE specific character: "{target_name}".
-
-CRITICAL INVARIANTS (RULE_ZERO_HARDCODE & RULE_ZERO_HALLUCINATION):
-1. Factual Evidence Grounding (Multilingual):
-   - Identify Gender (MALE / FEMALE / NON_BINARY / UNKNOWN), Age (CHILD / TEEN / ADULT / ELDER), Social Role, and Personality strictly from evidence across ALL 3 sections:
-     * How {target_name} speaks (self-references, gendered pronouns/particles, politeness level, speech habits).
-     * How others address {target_name} (second-person vocatives, gendered titles/honorifics, kinship terms across the source language — e.g. English "sir/ma'am/Mr./Mrs./Miss/lady/man/husband/wife", Japanese "奥さん/ママ/旦那さん/先生/おばあさん").
-     * How others refer to {target_name} in third-person references (e.g. "he/him/his", "she/her/hers", gendered nouns).
-     * Clear physical, anatomical, or narrative action context cues in the scene (e.g. unambiguous gendered physical actions, clothing, or biological/romantic roles in dialogue/stage directions).
-     * Only output "UNKNOWN" for gender if ZERO linguistic, vocative, or unambiguous physical/narrative context evidence exists across all 3 sections.
-2. Zero Thai Pronoun Hallucination:
-   - Do NOT output Thai pronoun words (no "ฉัน", "ผม", "นาย"). The Thai pronouns are derived by the deterministic rule engine.
-3. Formality Scale (1 to 5):
-   - Level 1: Intimate / Vulgar / Delinquent / Slang (close friends, delinquents, enemies, no polite particles)
-   - Level 2: Casual / Informal / Familiar (husband-wife, family, classmates, gentle informal)
-   - Level 3: Neutral / Everyday Standard (polite acquaintances, coworkers)
-   - Level 4: Formal / Respectful / Hierarchical (teacher-student, elder respect, client, workplace hierarchy)
-   - Level 5: Honorific / Ceremonial / Ultra-Formal
-4. Explicit Pairwise Relationships:
-   - For every other character that interacted with {target_name}, define the relationship attributes.
-5. Return ONLY a single parseable JSON object matching the requested schema."""
-
-    spoken_str = "\n".join(spoken) if spoken else "(No direct lines recorded)"
-    addressed_str = "\n".join(addressed) if addressed else "(No direct lines addressed to this character)"
-    mentioned_str = "\n".join(mentioned) if mentioned else "(No third-person mentions)"
-    whitelist_str = ", ".join([f'"{c}"' for c in all_whitelist])
-
-    user_prompt = f"""### TARGET CHARACTER: "{target_name}"
-Known Characters in Game: [{whitelist_str}]
-
-=== 1. LINES SPOKEN BY "{target_name}":
-{spoken_str}
-
-=== 2. LINES SPOKEN DIRECTLY TO "{target_name}" BY OTHERS:
-{addressed_str}
-
-=== 3. LINES WHERE OTHERS DISCUSS OR MENTION "{target_name}":
-{mentioned_str}
-
-### INSTRUCTIONS:
-Analyze "{target_name}" from this complete corpus and output a JSON object adhering to this EXACT schema:
-{{
-  "identity": {{
-    "gender": "MALE" | "FEMALE" | "NON_BINARY" | "UNKNOWN",
-    "age": "CHILD" | "TEEN" | "ADULT" | "ELDER" | "UNKNOWN",
-    "species": "HUMAN",
-    "social_role": "<brief description of occupation / position / social status>"
-  }},
-  "personality_tags": [
-    "PER_SOC_CASUAL", "PER_SOC_POLITE", "PER_SOC_RUDE", "PER_VIBE_CHEERFUL", "PER_VIBE_SERIOUS", "PER_SOC_PLAYFUL" (pick 2-3 matching tags)
-  ],
-  "relationships": [
-    {{
-      "target_name": "<exact Japanese name of the other character>",
-      "roles": ["ROLE_FAM_SPOUSE" | "ROLE_FAM_PARENT" | "ROLE_FAM_CHILD" | "ROLE_SOC_FRIEND" | "ROLE_SOC_ACQUAINTANCE" | "ROLE_SOC_PEER" | "ROLE_EDU_TEACHER" | "ROLE_SOC_CLIENT" | "ROLE_SOC_NEIGHBOR"],
-      "affinity": "AFF_LOVING" | "AFF_FRIENDLY" | "AFF_NEUTRAL" | "AFF_DISLIKE" | "AFF_HOSTILE",
-      "intimacy": "INT_INTIMATE" | "INT_CLOSE" | "INT_CASUAL" | "INT_DISTANT" | "INT_ESTRANGED",
-      "power_dynamic": "DYN_DOMINANT" | "DYN_EQUAL" | "DYN_SUBMISSIVE",
-      "formality_level": 1 to 5
-    }}
-  ]
-}}"""
-    return system_prompt, user_prompt
-
-
-def merge_character_centric_result_into_master(
-    master_profiles: Dict[str, Any],
-    target_name: str,
-    char_result: Dict[str, Any]
-):
-    """ผสานผลการวิเคราะห์ Character-Centric ของตัวละครรายบุคคลเข้าสู่ Master Profiles"""
-    if target_name not in master_profiles:
-        master_profiles[target_name] = {
-            "name": target_name,
-            "gender_votes": [],
-            "age_votes": [],
-            "roles_observed": set(),
-            "personality_tag_counts": {},
-            "relationships": {}
-        }
-
-    prof = master_profiles[target_name]
-    ident = char_result.get("identity", {})
-    g = ident.get("gender")
-    if g and g in ("MALE", "FEMALE", "NON_BINARY", "UNKNOWN"):
-        prof["gender_votes"].append(g)
-
-    a = ident.get("age")
-    if a and a in ("CHILD", "TEEN", "ADULT", "ELDER", "UNKNOWN"):
-        prof["age_votes"].append(a)
-
-    r = ident.get("social_role")
-    if r:
-        prof["roles_observed"].add(r)
-
-    for t in char_result.get("personality_tags", []):
-        prof["personality_tag_counts"][t] = prof["personality_tag_counts"].get(t, 0) + 1
-
-    for rel in char_result.get("relationships", []):
-        t_name = rel.get("target_name")
-        if t_name and t_name != target_name:
-            f_lvl = rel.get("formality_level", 3)
-            try:
-                f_lvl = int(f_lvl)
-                f_lvl = max(1, min(5, f_lvl))
-            except Exception:
-                f_lvl = 3
-            rel_entry = dict(rel)
-            rel_entry["formality_levels"] = [f_lvl]
-            prof["relationships"][t_name] = rel_entry
+def _clean_address_term(value: Any) -> str:
+    """AI บางครั้งตอบคำว่า None/null แทนค่าว่าง: ไม่ใช่คำเรียกขานจริง"""
+    term = str(value or "").strip()
+    return "" if term.lower() in ("none", "null", "n/a", "-") else term
 
 
 def merge_scene_results_into_master(
@@ -1042,6 +773,8 @@ def merge_scene_results_into_master(
     scene_data: Dict[str, Any],
     whitelist_names: Set[str],
     alias_lower_to_canonical: Dict[str, str] = None,
+    scene_id: str = "",
+    taxonomy: Optional[Dict[str, Any]] = None,
 ):
     """
     ผสานข้อมูลที่ได้จากการวิเคราะห์ฉากเข้าสู่ Master Database ของตัวละครอย่างเป็นระบบ (Multi-Scene + Alias Consolidation)
@@ -1094,72 +827,18 @@ def merge_scene_results_into_master(
             if not t_name or t_name == c_name or t_name not in whitelist_names:
                 continue
 
-            f_lvl = rel.get("formality_level", 3)
-            try:
-                f_lvl = int(f_lvl)
-                f_lvl = max(1, min(5, f_lvl))
-            except Exception:
-                f_lvl = 3
-
-            new_roles = set(rel.get("roles", ["ROLE_SOC_PEER"]))
-            new_affinity = rel.get("affinity", "AFF_NEUTRAL")
-            new_intimacy = rel.get("intimacy", "INT_CASUAL")
-            new_power = rel.get("power_dynamic", "DYN_EQUAL")
-
-            if t_name not in prof["relationships"]:
-                prof["relationships"][t_name] = {
-                    "target_name": t_name,
-                    "roles": list(new_roles),
-                    "affinity": new_affinity,
-                    "intimacy": new_intimacy,
-                    "power_dynamic": new_power,
-                    "formality_levels": [f_lvl]
-                }
-            else:
-                existing_rel = prof["relationships"][t_name]
-                combined_roles = set(existing_rel.get("roles", [])) | new_roles
-                existing_rel["roles"] = list(combined_roles)
-
-                if new_affinity in ("AFF_LOVING", "AFF_HOSTILE"):
-                    existing_rel["affinity"] = new_affinity
-                if new_intimacy in ("INT_INTIMATE", "INT_CLOSE"):
-                    existing_rel["intimacy"] = new_intimacy
-                if new_power != "DYN_EQUAL":
-                    existing_rel["power_dynamic"] = new_power
-
-                existing_rel["formality_levels"].append(f_lvl)
-
-
-def derive_pronouns_from_taxonomy(
-    speaker_gender: str,
-    speaker_age: str,
-    target_gender: str,
-    target_age: str,
-    target_number: str,
-    roles: List[str],
-    intimacy: str,
-    formality_level: int,
-    power_dynamic: str = "DYN_EQUAL",
-    affinity: str = "AFF_NEUTRAL",
-    taxonomy: Dict[str, Any] = None,
-) -> Dict[str, Any]:
-    """
-    คำนวณสรรพนามบุรุษที่ 1, 2, 3 และหางเสียงโดยอ่านจากไฟล์ taxonomy.json ประจำโปรเจกต์ 100%
-    (Zero Hardcode: บังคับใช้ pronoun_options และ pronoun_mapping_rules จาก taxonomy.json อย่างเคร่งครัด)
-    """
-    return resolve_pronouns_from_taxonomy(
-        speaker_gender=speaker_gender,
-        speaker_age=speaker_age,
-        target_gender=target_gender,
-        target_age=target_age,
-        target_number=target_number,
-        roles=roles,
-        intimacy=intimacy,
-        formality_level=formality_level,
-        power_dynamic=power_dynamic,
-        affinity=affinity,
-        taxonomy=taxonomy,
-    )
+            vec = observation_to_vector(rel, taxonomy)
+            new_roles = [r for r in rel.get("roles", []) if isinstance(r, str)]
+            entry = prof["relationships"].setdefault(t_name, {"target_name": t_name, "roles": [], "observations": []})
+            entry.setdefault("observations", [])
+            entry["roles"] = sorted(set(entry.get("roles", [])) | set(new_roles))
+            if vec:
+                entry["observations"].append({
+                    "scene": scene_id,
+                    "context": str(rel.get("context") or "CTX_UNSPECIFIED").strip().upper(),
+                    "vector": vec,
+                    "address_term": _clean_address_term(rel.get("address_term")),
+                })
 
 
 def archive_non_target_profiles(output_profiles_dir: str, active_whitelist: Set[str]) -> int:
@@ -1210,6 +889,57 @@ def collect_characters_with_self(
     return chars_with_self
 
 
+_CONTROL_CODE_RE = re.compile(r"\\[A-Za-z]+(?:\[[^\]]*\]|<[^>]*>)?")
+
+
+def collect_pair_lines(triad_map: Dict[str, Any], alias_lower_to_canonical: Dict[str, str]) -> Dict[Tuple[str, str], List[str]]:
+    """(ผู้พูด, ผู้ฟัง) -> บทพูดต้นฉบับจริงจาก triad_resolution_map (ตัด control code) ใช้นับ evidence_cues แบบทำซ้ำได้"""
+    out: Dict[Tuple[str, str], List[str]] = {}
+    for item in (triad_map or {}).values():
+        if not isinstance(item, dict) or not item.get("original"):
+            continue
+        spk = alias_lower_to_canonical.get(str(item.get("speaker", "")).strip().lower(), str(item.get("speaker", "")).strip())
+        text = _CONTROL_CODE_RE.sub("", str(item["original"]))
+        for lis in str(item.get("listener", "")).split(","):
+            lis = lis.strip()
+            lis = alias_lower_to_canonical.get(lis.lower(), lis)
+            if spk and lis:
+                out.setdefault((spk, lis), []).append(text)
+    return out
+
+
+def relationship_observations(rel_data: Dict[str, Any], taxonomy: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """ข้อสังเกตรายฉากของคู่; checkpoint รุ่นเก่า (formality_levels + AFF/INT/DYN) แปลงผ่าน legacy_tag_vectors"""
+    if rel_data.get("observations"):
+        return rel_data["observations"]
+    tags = [rel_data.get("affinity"), rel_data.get("intimacy"), rel_data.get("power_dynamic")] + list(rel_data.get("roles") or [])
+    levels = rel_data.get("formality_levels") or ([rel_data["formality_level"]] if "formality_level" in rel_data else [])
+    return [{"context": "CTX_UNSPECIFIED", "vector": legacy_vector(lv, tags, taxonomy)} for lv in levels]
+
+
+def record_minor_identities(triad_scenes, glossary: Dict[str, Any], whitelist_names: Set[str],
+                            alias_lower_to_canonical: Dict[str, str], taxonomy: Optional[Dict[str, Any]] = None) -> int:
+    """Characters below the whitelist get no profile, so the translator knew nothing about them (e.g. calling a
+    male driver "เธอ"). Store the triad's majority gender/age on their glossary entry; never overrides a set value."""
+    chars = glossary.get("Characters") or {}
+    # "???" and similar placeholders stand for different people, so they get no identity
+    minor = {n for n in set(chars) - set(whitelist_names) if any(ch.isalpha() for ch in n)}
+    votes: Dict[str, Any] = {}
+    for scene_id, scene_data in triad_scenes:
+        merge_scene_results_into_master(votes, scene_data, minor, alias_lower_to_canonical, scene_id=scene_id, taxonomy=taxonomy)
+    changed = 0
+    for name, prof in votes.items():
+        entry = chars.get(name)
+        if not isinstance(entry, dict):
+            continue
+        for key, vs in (("gender", prof.get("gender_votes", [])), ("age", prof.get("age_votes", []))):
+            vs = [v for v in vs if v != "UNKNOWN"]
+            if vs and not entry.get(key):
+                entry[key] = max(set(vs), key=vs.count)
+                changed += 1
+    return changed
+
+
 def synthesize_and_save_profiles(
     master_profiles: Dict[str, Any],
     whitelist_names: Set[str],
@@ -1218,6 +948,7 @@ def synthesize_and_save_profiles(
     taxonomy: Dict[str, Any] = None,
     canonical_alias_details: Dict[str, Dict[str, List[str]]] = None,
     chars_with_self: Optional[Set[str]] = None,
+    pair_lines: Optional[Dict[Tuple[str, str], List[str]]] = None,
 ) -> int:
     """
     ประกอบและบันทึก Character Profiles ลงดิสก์แบบ Pure Universal Data-Driven 100%
@@ -1282,108 +1013,57 @@ def synthesize_and_save_profiles(
         if not personality_tags:
             personality_tags = ["PER_SOC_CASUAL"]
 
-        # Relationships (อ่านก่อนเพื่อนำระดับความสุภาพที่ตัวละครพูดจริงมาคำนวณ base_speech_style)
-        rels_output = []
+        pair_lines = pair_lines or {}
         known_rels = prof.get("relationships", {})
+        rel_obs = {t: relationship_observations(r, taxonomy) for t, r in known_rels.items() if t in char_demographics}
+        all_obs = [dict(ob, context="ALL") for obs in rel_obs.values() for ob in obs]
+        speaker_demo = {"speaker_gender": gender, "speaker_age": age}
 
-        # Base Speech Style (Evidence-Based: คำนวณจากระดับภาษาจริงใน relationships + dominant personality tag)
-        observed_f_levels = []
-        for rel_data in known_rels.values():
-            f_lvls = rel_data.get("formality_levels", [])
-            if not f_lvls and "formality_level" in rel_data:
-                f_lvls = [rel_data["formality_level"]]
-            for fl in f_lvls:
-                if isinstance(fl, (int, float)):
-                    observed_f_levels.append(int(fl))
-
-        primary_tag = personality_tags[0] if personality_tags else "PER_SOC_CASUAL"
-        if observed_f_levels:
-            base_f_lvl = max(1, min(5, round(sum(observed_f_levels) / len(observed_f_levels))))
-        elif primary_tag in ("PER_SOC_RUDE", "PER_SOC_VULGAR", "PER_SOC_ARROGANT"):
-            base_f_lvl = 1
-        elif primary_tag in ("PER_SOC_CASUAL", "PER_VIBE_CHEERFUL", "PER_SOC_PLAYFUL"):
-            base_f_lvl = 2
-        elif primary_tag in ("PER_SOC_POLITE", "PER_VIBE_SERIOUS"):
-            base_f_lvl = 3
+        # Base Speech Style: ค่ามัธยฐานของทุกข้อสังเกตที่ตัวละครนี้พูดกับคนอื่น (ไม่มีข้อสังเกตเลย -> ใช้บุคลิกเด่นผ่าน legacy_tag_vectors)
+        if all_obs:
+            base_vec = {d: statistics.median([ob["vector"][d] for ob in all_obs if d in ob["vector"]])
+                        for d in sorted({d for ob in all_obs for d in ob["vector"]})}
         else:
-            base_f_lvl = 2 if age in ("CHILD", "ELDER") else 3
+            base_vec = legacy_vector(1 if personality_tags[0] in ("PER_SOC_RUDE", "PER_SOC_VULGAR", "PER_SOC_ARROGANT")
+                                     else 2 if personality_tags[0] in ("PER_SOC_CASUAL", "PER_VIBE_CHEERFUL", "PER_SOC_PLAYFUL")
+                                     else 3, [], taxonomy)
+        base_speech = resolve_from_vector(
+            base_vec, dict(speaker_demo, target_gender="UNKNOWN", target_age="ADULT", target_number="SINGULAR"), taxonomy)
 
-        # กรณีบุคลิกหลักหยาบคายและระดับภาษา 1 ให้ส่งสัญญาณ roughness เพื่อให้ taxonomy_pronoun_engine เลือกสรรพนามให้ตรงโทน
-        base_roles = ["ROLE_CON_ENEMY"] if (base_f_lvl == 1 and primary_tag in ("PER_SOC_RUDE", "PER_SOC_VULGAR", "PER_SOC_ARROGANT")) else []
-        base_affinity = "AFF_HOSTILE" if base_roles else "AFF_NEUTRAL"
-        base_speech = derive_pronouns_from_taxonomy(
-            gender, age, "UNKNOWN", "ADULT", "SINGULAR", base_roles, "INT_CASUAL", base_f_lvl,
-            affinity=base_affinity,
-            taxonomy=taxonomy
-        )
-
-        for target_name, rel_data in known_rels.items():
-            if target_name not in char_demographics:
-                continue
-
+        rels_output = []
+        for target_name, obs in rel_obs.items():
             t_demo = char_demographics[target_name]
-            f_levels = rel_data.get("formality_levels", [])
-            if not f_levels and "formality_level" in rel_data:
-                f_levels = [rel_data["formality_level"]]
-            avg_f_lvl = round(sum(f_levels) / len(f_levels)) if f_levels else 3
-            roles = rel_data.get("roles", ["ROLE_SOC_PEER"])
-            intimacy = rel_data.get("intimacy", "INT_CASUAL")
-            power_dynamic = rel_data.get("power_dynamic", "DYN_EQUAL")
-            affinity = rel_data.get("affinity", "AFF_NEUTRAL")
-
-            # คำนวณคำสรรพนามเฉพาะคู่นี้จาก taxonomy.json 100%
-            pair_speech = derive_pronouns_from_taxonomy(
-                speaker_gender=gender,
-                speaker_age=age,
-                target_gender=t_demo["gender"],
-                target_age=t_demo["age"],
-                target_number=t_demo["number"],
-                roles=roles,
-                intimacy=intimacy,
-                formality_level=avg_f_lvl,
-                power_dynamic=power_dynamic,
-                affinity=affinity,
-                taxonomy=taxonomy
-            )
-
-            rels_output.append({
+            # shortcut: identity.species ถูกเขียนเป็น HUMAN เสมอ (ตัวละครในโปรไฟล์คือผู้พูด); เกมที่มีสัตว์/สิ่งของพูดได้ต้องเก็บ species จาก AI ก่อน
+            demo = dict(speaker_demo, target_gender=t_demo["gender"], target_age=t_demo["age"], target_number=t_demo["number"],
+                        target_species="HUMAN")
+            pair_speech = resolve_pair_from_observations(obs, demo, pair_lines.get((name, target_name), []), taxonomy)
+            if not pair_speech:
+                continue
+            modes = pair_speech.pop("modes", [])
+            address = Counter(ob.get("address_term") for ob in obs if ob.get("address_term"))
+            rel_out = {
                 "target_name": target_name,
                 "target_th_name": t_demo["th_name"],
-                "roles": roles,
-                "affinity": rel_data.get("affinity", "AFF_NEUTRAL"),
-                "intimacy": intimacy,
-                "power_dynamic": power_dynamic,
-                "speech_style": pair_speech
-            })
+                "roles": known_rels[target_name].get("roles", []),
+                "speech_style": pair_speech,
+                "evidence_modes": modes,
+            }
+            if address:
+                rel_out["address_terms"] = [t for t, _ in address.most_common(2)]
+            rels_output.append(rel_out)
 
-        # เพิ่มความสัมพันธ์หมวด "Self" เฉพาะตัวละครที่มีบทพูด/ความคิดกับตัวเองจริง (ไม่ใส่ให้ตัวละครที่ไม่มี Self)
+        # ความสัมพันธ์ "Self" เฉพาะตัวละครที่มีบทพูด/ความคิดกับตัวเองจริง: สนิทสุด ไม่มีลำดับชั้น ไม่สุภาพเกินกว่าปกติของตัวเอง
         should_have_self = (name in chars_with_self) if chars_with_self is not None else False
         if should_have_self and not any(r.get("target_name") == "Self" for r in rels_output):
-            self_f_lvl = 1 if base_f_lvl <= 2 else base_f_lvl
-            self_speech = derive_pronouns_from_taxonomy(
-                speaker_gender=gender,
-                speaker_age=age,
-                target_gender=gender,
-                target_age=age,
-                target_number="SINGULAR",
-                roles=["ROLE_SELF"] + base_roles,
-                intimacy="INT_INTIMATE",
-                formality_level=self_f_lvl,
-                power_dynamic="DYN_EQUAL",
-                affinity=base_affinity,
-                taxonomy=taxonomy
-            )
-            self_speech.pop("target_pronoun", None)
-            self_speech.pop("third_person_pronoun", None)
-            self_speech["ending_particle"] = ""
+            self_vec = dict(base_vec, closeness=2.0, power=0.0, attitude=0.0,
+                            politeness=min(base_vec.get("politeness", 0.0), -0.5))
+            self_speech = resolve_from_vector(self_vec, dict(speaker_demo, target_gender=gender, target_age=age, target_number="SINGULAR"),
+                                              taxonomy, is_self=True)
             rels_output.append({
                 "target_name": "Self",
                 "target_th_name": "ตัวเอง",
                 "roles": ["ROLE_SELF"],
-                "affinity": "AFF_NEUTRAL",
-                "intimacy": "INT_INTIMATE",
-                "power_dynamic": "DYN_EQUAL",
-                "speech_style": self_speech
+                "speech_style": self_speech,
             })
 
         # Universal Deterministic Character ID
@@ -1411,6 +1091,7 @@ def synthesize_and_save_profiles(
             },
             "base_speech_style": {
                 "self_pronoun": base_speech["self_pronoun"],
+                "self_options": base_speech["self_options"],
                 "ending_particle": base_speech["ending_particle"],
                 "formality_level": base_speech["formality_level"]
             },
@@ -1424,12 +1105,55 @@ def synthesize_and_save_profiles(
         }
 
         out_path = os.path.join(output_profiles_dir, f"{name}.json")
+        old_profile = load_json_safe(out_path) or {}
+        for key in ("character_description", "key_discrepancies"):  # ผลของ enrich-profiles ไม่ถูกทับเมื่อสังเคราะห์ใหม่
+            if key in old_profile:
+                final_profile_json[key] = old_profile[key]
+        old_rel_desc = {r.get("target_name"): r.get("relationship_description")
+                        for r in (old_profile.get("base_state") or {}).get("relationships", []) if isinstance(r, dict)}
+        for r in rels_output:
+            if old_rel_desc.get(r["target_name"]):
+                r["relationship_description"] = old_rel_desc[r["target_name"]]
         with open(out_path, "w", encoding="utf-8") as f:
             json.dump(final_profile_json, f, ensure_ascii=False, indent=2)
 
         saved_count += 1
 
     return saved_count
+
+
+def load_triad_cast_scenes(log_path: str, completed_batches: List[str]) -> Optional[List[Tuple[str, Dict[str, Any]]]]:
+    """ข้อสังเกตตัวละครรายฉากที่ prepare-triad เก็บไว้ (คีย์ "cast" ใน triad_resolution.jsonl) -> [(batch_id, scene_data)]
+    คืน None ถ้ายังมี batch ที่ทำไว้ก่อนมีระบบนี้ (ต้องใช้ AI pass ของ prepare-profiles หรือรัน prepare-triad --fresh)"""
+    if not completed_batches or not os.path.exists(log_path):
+        return None
+    latest: Dict[str, Dict[str, Any]] = {}
+    with open(log_path, "r", encoding="utf-8") as f:
+        for line in f:
+            try:
+                entry = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(entry, dict) and entry.get("batch_id"):
+                latest[str(entry["batch_id"])] = entry  # รายการหลังสุดของ batch เดียวกันชนะ (รันซ้ำ/--fresh)
+    out = []
+    for b_id in dict.fromkeys(completed_batches):  # checkpoint รุ่นก่อนอาจมี batch ซ้ำจาก --recheck-masked
+        entry = latest.get(str(b_id))
+        if entry is None or "cast" not in entry:
+            return None
+        out.append((str(b_id), cast_observations_to_scene_data(entry["cast"])))
+    return out
+
+
+def _chain_bio_enrichment() -> None:
+    print("\n📝 [Auto-Chain Stage 3d-3] กำลังสรุป character_description / relationship_description และตรวจเทียบ Key...")
+    from atf.tools.enrich_profile_bios import main as enrich_bios_main
+    orig_argv = sys.argv
+    try:
+        sys.argv = ["enrich_profile_bios.py"]
+        enrich_bios_main()
+    finally:
+        sys.argv = orig_argv
 
 
 def main():
@@ -1462,7 +1186,7 @@ def main():
     taxonomy_data = load_project_taxonomy(manifest)
     tax_opts = taxonomy_data.get("pronoun_options", {})
     print(f"[*] Loaded Taxonomy JSON : {taxonomy_data.get('_loaded_from', 'N/A')}")
-    print(f"    - Allowed self ({len(tax_opts.get('self', []))}) / target ({len(tax_opts.get('target', []))}) / ending ({len(tax_opts.get('ending', []))}) | Mapping Rules: {len(taxonomy_data.get('pronoun_mapping_rules', []))}")
+    print(f"    - Allowed self ({len(tax_opts.get('self', []))}) / target ({len(tax_opts.get('target', []))}) / ending ({len(tax_opts.get('ending', []))}) | setting: {taxonomy_data.get('setting', 'modern')} | pronoun_space dims: {list((taxonomy_data.get('pronoun_space') or {}).get('dimensions', {}))}")
 
     if not scenes_data or "packets" not in scenes_data:
         print(f"❌ [Error] ไม่พบไฟล์ Scene Packets: {scenes_path}")
@@ -1530,6 +1254,7 @@ def main():
     parser.add_argument("--dry-run", action="store_true", help="Preview filtered whitelist, alias consolidation map, and planned batch count without calling Bridge")
     parser.add_argument("--fresh", "--reset-checkpoint", dest="fresh", action="store_true", help="Backup existing checkpoint and restart v7.1 analysis from batch 1")
     parser.add_argument("--max-lines", type=int, default=300, help="Max dialogue lines per full-scene batch (default: 300, zero truncation)")
+    parser.add_argument("--ai-pass", action="store_true", help="บังคับวิเคราะห์รายฉากด้วย AI อีกรอบ แม้ prepare-triad จะเก็บข้อสังเกตตัวละครไว้แล้ว")
     parser.add_argument("--skip-bio", action="store_true", help="Skip automatic Stage 3d-3 bio & relationship description enrichment after profile synthesis")
     cli_args, _ = parser.parse_known_args()
 
@@ -1567,7 +1292,7 @@ def main():
         return
 
     # 3. ตรวจสอบสถานะ Checkpoint เดิมเพื่อ Resume งานทันที (หรือรีเซ็ตสะอาดเมื่ออัปเกรดเป็น v7.1 / สั่ง --fresh)
-    CHECKPOINT_VERSION = "7.1"
+    CHECKPOINT_VERSION = "8.0"  # 8.0: ข้อสังเกตรายฉากแบบแท็ก pronoun_space (7.1 ใช้ได้กับ --resynthesize-only ผ่าน legacy_tag_vectors)
     master_profiles: Dict[str, Any] = {}
     completed_batch_ids = set()
 
@@ -1641,11 +1366,45 @@ def main():
             }, cf, ensure_ascii=False, indent=2)
         os.replace(tmp_cp, checkpoint_file)
 
+    pair_lines = collect_pair_lines(triad_map, alias_lower_to_canonical)
     chars_with_self = collect_characters_with_self(
         triad_map,
         alias_lower_to_canonical=alias_lower_to_canonical,
         active_leader=scenes_data.get("active_party_leader", ""),
     )
+
+    # ข้อสังเกตที่ prepare-triad เก็บมาพร้อมกันแล้ว: รวมผลได้เลยโดยไม่เรียก AI ซ้ำ (ใช้ AI pass เดิมด้วย --ai-pass)
+    triad_ckpt = load_json_safe(triad_ckpt_path) or {}
+    triad_scenes = None if (cli_args.ai_pass or cli_args.resynthesize_only) else load_triad_cast_scenes(
+        os.path.join(logs_dir, "triad_resolution.jsonl"), triad_ckpt.get("completed_batches") or [])
+    if triad_scenes is not None:
+        master_profiles = {}
+        for scene_id, scene_data in triad_scenes:
+            merge_scene_results_into_master(master_profiles, scene_data, whitelist_names, alias_lower_to_canonical,
+                                            scene_id=scene_id, taxonomy=taxonomy_data)
+        completed_batch_ids = set()
+        save_checkpoint_atomic()  # ให้ --resynthesize-only ใช้ผลชุดนี้ต่อได้
+        n_id = record_minor_identities(triad_scenes, glossary_data, set(whitelist_names), alias_lower_to_canonical, taxonomy_data)
+        if n_id:
+            atomic_write_json(glossary_path, glossary_data)
+            print(f"🧬 [Identity] เพศ/วัยจาก triad ของตัวละครที่ไม่มี profile -> glossary: {n_id} ตัว")
+        saved_count = synthesize_and_save_profiles(
+            master_profiles,
+            whitelist_names,
+            glossary_data,
+            profiles_dir,
+            taxonomy=taxonomy_data,
+            canonical_alias_details=canonical_alias_details,
+            chars_with_self=chars_with_self,
+            pair_lines=pair_lines,
+        )
+        print(f"🎉 [Stage 2 Complete] สร้าง {saved_count} โปรไฟล์จากข้อสังเกตของ prepare-triad ({len(triad_scenes)} batches) โดยไม่เรียก AI ซ้ำ")
+        print(f"   - Profiles Directory : {profiles_dir}\n")
+        if not cli_args.skip_bio:
+            _chain_bio_enrichment()
+        return
+    if not cli_args.ai_pass and not cli_args.resynthesize_only:
+        print("ℹ️ [Profiles] ผล prepare-triad ยังไม่มีข้อสังเกตตัวละคร (ทำไว้ก่อนมีระบบนี้) -> ใช้ AI pass ของ prepare-profiles")
 
     # หากสั่ง --resynthesize-only หรือทำครบทุก Scene Batch แล้ว ให้สังเคราะห์ลงดิสก์ทันทีโดยไม่ต้องเปิด Bridge
     pending_batches = [b for b in scene_batches if b["batch_id"] not in completed_batch_ids]
@@ -1659,6 +1418,7 @@ def main():
             taxonomy=taxonomy_data,
             canonical_alias_details=canonical_alias_details,
             chars_with_self=chars_with_self,
+            pair_lines=pair_lines,
         )
         print(f"🎉 [Stage 2 Complete] สังเคราะห์ Character Profiles สำเร็จ {saved_count} โปรไฟล์!")
         print(f"   - Profiles Directory : {profiles_dir}\n")
@@ -1686,7 +1446,7 @@ def main():
                 trigger_new_chat(BRIDGE_URL)
                 batches_since_new_chat = 0
 
-            sys_prompt, usr_prompt = build_scene_prompt(batch, canonical_alias_details=canonical_alias_details)
+            sys_prompt, usr_prompt = build_scene_prompt(batch, canonical_alias_details=canonical_alias_details, taxonomy=taxonomy_data)
             try:
                 raw_response = call_chatgpt_api(usr_prompt, system_prompt=sys_prompt, bridge_url=BRIDGE_URL)
                 report_bridge_response(raw_response, batch_id=b_id, command="prepare-profiles")
@@ -1699,6 +1459,8 @@ def main():
                     scene_result,
                     whitelist_names,
                     alias_lower_to_canonical=alias_lower_to_canonical,
+                    scene_id=batch["scene_id"],
+                    taxonomy=taxonomy_data,
                 )
                 batches_since_new_chat += 1
 
@@ -1760,6 +1522,7 @@ def main():
                 taxonomy=taxonomy_data,
                 canonical_alias_details=canonical_alias_details,
                 chars_with_self=chars_with_self,
+                pair_lines=pair_lines,
             )
             print(f"    ✅ [Scene OK] บันทึก Checkpoint & อัปเดตโปรไฟล์เรียบร้อย ({saved_count} ตัวละคร | เสร็จแล้ว {len(completed_batch_ids)}/{len(scene_batches)})")
             report_progress(batches_done=len(completed_batch_ids), batch_id=b_id, command="prepare-profiles")
@@ -1785,14 +1548,7 @@ def main():
     print("=" * 80)
 
     if not cli_args.skip_bio:
-        print("\n📝 [Auto-Chain Stage 3d-3] กำลังสรุป character_description / relationship_description และตรวจเทียบ Key...")
-        from atf.tools.enrich_profile_bios import main as enrich_bios_main
-        orig_argv = sys.argv
-        try:
-            sys.argv = ["enrich_profile_bios.py"]
-            enrich_bios_main()
-        finally:
-            sys.argv = orig_argv
+        _chain_bio_enrichment()
 
 
 if __name__ == "__main__":

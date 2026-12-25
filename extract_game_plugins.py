@@ -41,10 +41,11 @@ elif sys.stdout and hasattr(sys.stdout, "buffer"):
 
 
 ROOT_DIR = os.path.abspath(os.path.dirname(__file__))
-if ROOT_DIR not in sys.path:
-    sys.path.insert(0, ROOT_DIR)
+_SRC = os.path.join(ROOT_DIR, "src")
+if _SRC not in sys.path:
+    sys.path.insert(0, _SRC)
 
-from src.atf.tools.extract_plugin_texts import (
+from atf.tools.extract_plugin_texts import (
     PluginASTParser,
     RecursiveJsonUnpacker,
     SemanticParameterClassifier,

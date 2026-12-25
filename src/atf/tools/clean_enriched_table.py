@@ -18,10 +18,17 @@ import json
 import re
 import logging
 
+_SRC_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+if _SRC_DIR not in sys.path:
+    sys.path.insert(0, _SRC_DIR)
+from atf.core.manifest_loader import get_manifest_path
+from atf.core.csv_formula_guard import is_spreadsheet_error, protect_csv_row, unprotect_csv_cell
+
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger("ATFTableCleaner")
 
-def clean_enriched_csv(manifest_path="data/project_manifest.json"):
+def clean_enriched_csv(manifest_path=None):
+    manifest_path = manifest_path or get_manifest_path()
     if not os.path.exists(manifest_path):
         logger.error(f"Manifest file not found: {manifest_path}")
         return False
@@ -65,31 +72,14 @@ def clean_enriched_csv(manifest_path="data/project_manifest.json"):
     preserved_thai_count = 0
     non_disp_count = 0
 
-    EXPLICIT_FIXES = {
-        697: "【คุณยายพนักงานต้อนรับ】\nขออภัยด้วยนะเจ้าคะที่เข้ามาขัดจังหวะ",
-        1296: "【คุณยายพนักงานต้อนรับ】\nขออภัยด้วยนะเจ้าคะที่เข้ามาขัดจังหวะ\nได้เวลาเช็กเอาต์แล้วเจ้าค่ะ",
-        923: "【ริน】\nปิ๊บ ปิ๊บ ปิ๊บ\nปี้บบบบบ.....",
-        1380: "5 วัน ณ เรียวกังฮานาเรกิ เรื่องราวหลังบทสรุป＋",
-        1339: "【ริน】\nคุณคะ—!",
-        1340: "【ริน】\nคุณคะ——!",
-        1465: "HP",
-        1467: "MP",
-        1469: "TP",
-    }
-
-    TAG_NAME_MAP = {
-        "夫": "สามี",
-        "凛": "ริน",
-        "遠藤": "เอ็นโด",
-        "受付のおばあさん": "คุณยายพนักงานต้อนรับ",
-        "子供1": "เด็ก 1",
-        "子供2": "เด็ก 2",
-        "子供3": "เด็ก 3",
-        "先生": "อาจารย์",
-    }
+    # ชื่อแท็กผู้พูด -> ชื่อไทย จาก glossary ของโปรเจกต์นี้ (เดิมเป็นตารางของเกมก่อนหน้าฝังในโค้ด)
+    glossary = {}
+    if manifest.get("output_glossary_json") and os.path.exists(manifest["output_glossary_json"]):
+        with open(manifest["output_glossary_json"], "r", encoding="utf-8-sig") as gf:
+            glossary = json.load(gf) or {}
+    TAG_NAME_MAP = {k: v.get("th") for k, v in (glossary.get("Characters") or {}).items() if isinstance(v, dict) and v.get("th")}
 
     for i in range(1, len(rows)):
-        row_num = i + 1
         row = rows[i]
         orig_text = row[orig_idx] if len(row) > orig_idx else ""
         init_text = row[init_idx] if len(row) > init_idx else ""
@@ -100,13 +90,6 @@ def clean_enriched_csv(manifest_path="data/project_manifest.json"):
             while len(row) <= init_idx:
                 row.append("")
             row[init_idx] = orig_text
-            continue
-
-        if row_num in EXPLICIT_FIXES:
-            while len(row) <= init_idx:
-                row.append("")
-            row[init_idx] = EXPLICIT_FIXES[row_num]
-            preserved_thai_count += 1
             continue
 
         clean_orig = re.sub(r"\\[A-Za-z]+(?:\[\d+\])?|\\[\.\|\!\^\>\<\{\}\\\fb\fi\fn\fs]", "", orig_text).strip()
@@ -141,7 +124,10 @@ def clean_enriched_csv(manifest_path="data/project_manifest.json"):
             preserved_thai_count += 1
             continue
 
-        if not init_text.strip():
+        if is_spreadsheet_error(init_text) or not init_text.strip():
+            while len(row) <= init_idx:
+                row.append("")
+            row[init_idx] = ""
             cleared_count += 1
             continue
 
@@ -186,7 +172,9 @@ def clean_enriched_csv(manifest_path="data/project_manifest.json"):
     try:
         with open(target_csv, "w", encoding="utf-8", newline="") as f:
             writer = csv.writer(f)
-            writer.writerows(rows)
+            if rows:
+                writer.writerow(rows[0])
+                writer.writerows(protect_csv_row(r) for r in rows[1:])
     except PermissionError:
         logger.error(
             f"❌ Permission Denied when saving to {target_csv}!\n"
@@ -209,7 +197,8 @@ def clean_enriched_csv(manifest_path="data/project_manifest.json"):
     logger.info("=" * 60)
     return True
 
-def reset_all_translations(manifest_path="data/project_manifest.json"):
+def reset_all_translations(manifest_path=None):
+    manifest_path = manifest_path or get_manifest_path()
     """
     [CLEAN SLATE RESET]
     ล้างผลการแปลทั้งหมด (Initial) ในตาราง Enriched CSV, Plugins CSV และ Checkpoint JSON

@@ -1,0 +1,17 @@
+{
+  "zero-hardcode-gate": {
+    "enabled": true,
+    "PreToolUse": [
+      {
+        "matcher": "edit_file|write_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python ..\\scripts\\check_zero_hardcode.py --hook",
+            "timeout": 15
+          }
+        ]
+      }
+    ]
+  }
+}

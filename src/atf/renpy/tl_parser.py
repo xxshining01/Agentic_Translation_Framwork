@@ -25,6 +25,7 @@ import datetime
 from dataclasses import dataclass
 from typing import List, Dict, Tuple, Optional
 
+from atf.core.csv_formula_guard import is_spreadsheet_error, unprotect_csv_cell
 from .character_resolver import RenpyCharacterResolver
 
 
@@ -47,15 +48,25 @@ class RenpyTlParser:
     """ตัวแยกและฉีดคำแปลกลับเข้าไฟล์ game/tl/<lang>/*.rpy"""
 
     TRANSLATE_BLOCK_RE = re.compile(r"^translate\s+\S+\s+([A-Za-z0-9_]+)\s*:\s*$")
-    SOURCE_REF_RE = re.compile(r"^#\s+(game/.+:\d+)\s*$")
+    SOURCE_REF_RE = re.compile(r"^#\s+((?:game/.+:\d+)|(?:[A-Za-z_][A-Za-z0-9_]*\.[A-Za-z0-9_.]+))\s*$")
 
-    # จับสตริงพร้อมตัวแปรผู้พูด (optional) และ trailing clause (optional เช่น with vpunch)
-    # กลุ่ม: (indent)(speaker_raw?)(quote)(inner_str)(trailing)
+    # ไวยากรณ์ Say Statement สากลของ Ren'Py (renpy/parser.py: parse_say):
+    #   [who] [image_attribute ...] [@ temp_attribute ...] "what" [arguments] [id ...] [with ...]
+    # เช่น  ay laugh "...",  t @ tired "...",  e happy -sad @ blush "...",  "Mr. Kazo" "...",  "..." with vpunch
+    # คำสั่งที่ไม่ใช่ Say (voice/play/show/...) ต้องไม่ถูกตีความเป็นผู้พูดเด็ดขาด
+    _SAY_NON_SPEAKER_KW = (
+        r"(?!(?:voice|play|queue|stop|show|scene|hide|with|window|pause|jump|call|return|pass|python|"
+        r"if|elif|else|while|for|menu|label|image|define|default|init|translate|old|new|camera|"
+        r"transform|screen|style|at|as|behind|onlayer|zorder|expression)\b)"
+    )
+    _SAY_WHO = r"""(?P<who>""" + _SAY_NON_SPEAKER_KW + r"""[A-Za-z_][A-Za-z0-9_\.]*|"(?:\\.|[^"])*"|'(?:\\.|[^'])*')"""
+    _SAY_ATTRS = r"""(?P<attrs>(?:\s+(?:@\s*)?-?[A-Za-z_][A-Za-z0-9_]*)*)"""
+    _SAY_WHAT = r"""(?P<quote>["'])(?P<text>(?:\\.|(?!(?P=quote)).)*)(?P=quote)(?P<trailing>.*)$"""
     DIALOGUE_LINE_RE = re.compile(
-        r"""^(\s*)(?:([A-Za-z_][A-Za-z0-9_\.]*|"(?:\\.|[^"])*"|'(?:\\.|[^'])*')\s+)?(["'])((?:\\.|(?!\3).)*)\3(.*)$"""
+        r"^(?P<indent>\s*)(?:" + _SAY_WHO + _SAY_ATTRS + r"\s+)?" + _SAY_WHAT
     )
     COMMENTED_ORIG_RE = re.compile(
-        r"""^\s*#\s*(?:([A-Za-z_][A-Za-z0-9_\.]*|"(?:\\.|[^"])*"|'(?:\\.|[^'])*')\s+)?(["'])((?:\\.|(?!\2).)*)\2(.*)$"""
+        r"^\s*#\s*(?:" + _SAY_WHO + _SAY_ATTRS + r"\s+)?" + _SAY_WHAT
     )
     OLD_STR_RE = re.compile(r"""^(\s*)old\s+(["'])((?:\\.|(?!\2).)*)\2\s*$""")
     NEW_STR_RE = re.compile(r"""^(\s*)new\s+(["'])((?:\\.|(?!\2).)*)\2\s*$""")
@@ -84,14 +95,17 @@ class RenpyTlParser:
         if not os.path.isdir(tl_dir):
             raise FileNotFoundError(f"Ren'Py translation directory not found: {tl_dir}")
 
+        paths: List[str] = []
+        for root, dirs, files in os.walk(tl_dir):
+            dirs.sort()
+            paths.extend(os.path.join(root, fn) for fn in sorted(files) if fn.lower().endswith(".rpy"))
+        # ไฟล์ที่ ATF เขียนเอง (atf_*.rpy) ไว้ท้ายสุด: สร้าง/เพิ่มทีหลัง (เช่น prepare-table) ต้องไม่ทำให้เลขแถวของบทเกมเลื่อน
+        # ไม่งั้น fingerprint ของ triad (ผูก csv_row) ไม่ตรงทั้งเกมและต้องวิเคราะห์ใหม่หมด
+        paths.sort(key=lambda fp: os.path.basename(fp).startswith("atf_"))
         entries: List[RenpyEntry] = []
-        for root, _, files in os.walk(tl_dir):
-            for fn in sorted(files):
-                if not fn.lower().endswith(".rpy"):
-                    continue
-                fp = os.path.join(root, fn)
-                rel_tl = os.path.relpath(fp, tl_dir).replace("\\", "/")
-                entries.extend(cls.parse_tl_file(fp, rel_tl, resolver))
+        for fp in paths:
+            rel_tl = os.path.relpath(fp, tl_dir).replace("\\", "/")
+            entries.extend(cls.parse_tl_file(fp, rel_tl, resolver))
         return entries
 
     @classmethod
@@ -165,7 +179,7 @@ class RenpyTlParser:
             # Dialogue block: บรรทัดคอมเมนต์ต้นฉบับ (# k "Hello")
             cm = cls.COMMENTED_ORIG_RE.match(raw_line)
             if cm:
-                last_commented_orig = cls.unescape_renpy_str(cm.group(3))
+                last_commented_orig = cls.unescape_renpy_str(cm.group("text"))
                 continue
 
             if stripped.startswith("#"):
@@ -174,9 +188,9 @@ class RenpyTlParser:
             # Dialogue block: บรรทัดเป้าหมายที่เกมอ่านจริง
             dm = cls.DIALOGUE_LINE_RE.match(raw_line)
             if dm:
-                spk_raw = (dm.group(2) or "").strip()
-                cur_text = cls.unescape_renpy_str(dm.group(4))
-                trailing = dm.group(5).rstrip("\r\n")
+                spk_raw = (dm.group("who") or "").strip()
+                cur_text = cls.unescape_renpy_str(dm.group("text"))
+                trailing = dm.group("trailing").rstrip("\r\n")
                 orig_text = last_commented_orig if last_commented_orig is not None else cur_text
                 init_val = cur_text if (last_commented_orig is not None and cur_text != last_commented_orig) else ""
 
@@ -263,14 +277,18 @@ class RenpyTlParser:
         row_idx = header.index("row") if "row" in header else -1
         note_idx = header.index("note") if "note" in header else -1
 
-        # จัดกลุ่มการแก้ไขตามไฟล์ tl/<lang>/<rel_path>
-        updates_by_file: Dict[str, Dict[int, str]] = {}
+        # จัดกลุ่มการแก้ไขตามไฟล์ tl/<lang>/<rel_path> พร้อมเก็บ (orig, init) เพื่อตรวจยืนยันก่อนเขียนทับ
+        updates_by_file: Dict[str, Dict[int, Tuple[str, str]]] = {}
+        updates_by_orig: Dict[str, Dict[str, List[str]]] = {}
         for r in rows[1:]:
             if len(r) <= max(orig_idx, init_idx):
                 continue
-            orig = r[orig_idx]
-            init = r[init_idx]
-            if not init or not init.strip() or init.strip() == orig.strip():
+            orig = unprotect_csv_cell(r[orig_idx])
+            init = unprotect_csv_cell(r[init_idx])
+            if is_spreadsheet_error(init):
+                continue
+            # ข้ามเฉพาะแถวที่ Initial ว่างเปล่า; หาก Initial == Original ให้เขียนทับกลับเข้า .rpy เพื่อล้างคำแปลเก่าที่อาจค้าง/เลื่อนจากรอบก่อน
+            if not init or not init.strip():
                 continue
 
             tl_rel = ""
@@ -287,7 +305,8 @@ class RenpyTlParser:
                     tl_line = int(r[row_idx].strip())
 
             if tl_rel and tl_line > 0:
-                updates_by_file.setdefault(tl_rel, {})[tl_line] = init
+                updates_by_file.setdefault(tl_rel, {})[tl_line] = (orig, init)
+                updates_by_orig.setdefault(tl_rel, {}).setdefault(orig, []).append(init)
 
         if not updates_by_file:
             return {"updated": 0, "files": 0}
@@ -321,11 +340,69 @@ class RenpyTlParser:
             with open(full_path, "r", encoding="utf-8", errors="ignore") as f:
                 lines = f.readlines()
 
-            changed_in_file = 0
-            for ln, new_th in line_map.items():
-                idx = ln - 1
-                if idx < 0 or idx >= len(lines):
+            # สร้างดัชนี (line_idx -> orig_text) ของไฟล์จริงบนดิสก์ เพื่อตรวจสอบ 1:1 ก่อนฉีดทับ (กันเลข Row เลื่อน)
+            file_orig_at_idx: Dict[int, str] = {}
+            orig_to_indices: Dict[str, List[int]] = {}
+            norm_orig_to_indices: Dict[str, List[int]] = {}
+            cur_pending_old: Optional[str] = None
+            cur_comment_orig: Optional[str] = None
+            in_str_blk = False
+            for i_ln, raw_l in enumerate(lines):
+                st_l = raw_l.strip()
+                tb = cls.TRANSLATE_BLOCK_RE.match(st_l)
+                if tb:
+                    in_str_blk = (tb.group(1) == "strings")
+                    cur_pending_old = None
+                    cur_comment_orig = None
                     continue
+                if in_str_blk:
+                    om = cls.OLD_STR_RE.match(raw_l)
+                    if om:
+                        cur_pending_old = cls.unescape_renpy_str(om.group(3))
+                        continue
+                    nm_chk = cls.NEW_STR_RE.match(raw_l)
+                    if nm_chk and cur_pending_old is not None:
+                        file_orig_at_idx[i_ln] = cur_pending_old
+                        orig_to_indices.setdefault(cur_pending_old, []).append(i_ln)
+                        norm_orig_to_indices.setdefault(cur_pending_old.strip().lstrip("'"), []).append(i_ln)
+                        cur_pending_old = None
+                else:
+                    cm_chk = cls.COMMENTED_ORIG_RE.match(raw_l)
+                    if cm_chk:
+                        cur_comment_orig = cls.unescape_renpy_str(cm_chk.group("text"))
+                        continue
+                    if st_l.startswith("#") or not st_l:
+                        continue
+                    dm_chk = cls.DIALOGUE_LINE_RE.match(raw_l)
+                    if dm_chk and cur_comment_orig is not None:
+                        file_orig_at_idx[i_ln] = cur_comment_orig
+                        orig_to_indices.setdefault(cur_comment_orig, []).append(i_ln)
+                        norm_orig_to_indices.setdefault(cur_comment_orig.strip().lstrip("'"), []).append(i_ln)
+                        cur_comment_orig = None
+
+            # จับคู่ (target_idx -> new_th): ใช้เลขบรรทัดเฉพาะเมื่อ Original ตรงกัน 100% (หรือต่างแค่ช่องว่าง/' นำหน้าที่ Excel ตัด), มิฉะนั้น fallback ไปหาบรรทัดที่ Original ตรงกันในไฟล์
+            resolved_idx_map: Dict[int, str] = {}
+            used_orig_cursor: Dict[str, int] = {}
+            for ln, (exp_orig, new_th) in line_map.items():
+                idx = ln - 1
+                actual_orig = file_orig_at_idx.get(idx)
+                norm_exp = exp_orig.strip().lstrip("'")
+                if actual_orig is not None and (
+                    actual_orig == exp_orig
+                    or actual_orig.strip().lstrip("'") == norm_exp
+                ):
+                    resolved_idx_map[idx] = new_th
+                else:
+                    cands = orig_to_indices.get(exp_orig) or norm_orig_to_indices.get(norm_exp, [])
+                    cur_pos = used_orig_cursor.get(exp_orig, 0)
+                    while cur_pos < len(cands) and cands[cur_pos] in resolved_idx_map:
+                        cur_pos += 1
+                    if cur_pos < len(cands):
+                        resolved_idx_map[cands[cur_pos]] = new_th
+                        used_orig_cursor[exp_orig] = cur_pos + 1
+
+            changed_in_file = 0
+            for idx, new_th in sorted(resolved_idx_map.items()):
                 cur_line = lines[idx]
 
                 # ตรวจสอบว่าเป็น new "..." หรือ dialogue line
@@ -340,10 +417,11 @@ class RenpyTlParser:
 
                 dm = cls.DIALOGUE_LINE_RE.match(cur_line)
                 if dm:
-                    indent = dm.group(1)
-                    spk_raw = dm.group(2)
-                    quote = dm.group(3)
-                    trailing = dm.group(5).rstrip("\r\n")
+                    indent = dm.group("indent")
+                    spk_raw = dm.group("who")
+                    spk_attrs = dm.group("attrs") or ""
+                    quote = dm.group("quote")
+                    trailing = dm.group("trailing").rstrip("\r\n")
                     # แปลชื่อผู้พูดแบบ Inline Quoted Speaker (เช่น "Mr. Kazo" "..." -> "คุณคาโซ่" "...") ตาม Glossary
                     if spk_raw and speaker_map and len(spk_raw) >= 2 and spk_raw[0] in ('"', "'") and spk_raw[-1] == spk_raw[0]:
                         spk_q = spk_raw[0]
@@ -356,7 +434,8 @@ class RenpyTlParser:
                             spk_raw = f"{spk_q}{cls.escape_renpy_str(th_spk, quote=spk_q)}{spk_q}"
                     wrapped_th = cls.insert_thai_word_breaks(new_th)
                     escaped = cls.escape_renpy_str(wrapped_th, quote=quote)
-                    spk_prefix = f"{spk_raw} " if spk_raw else ""
+                    # คง Image Attributes (เช่น `laugh`, `@ tired`) ไว้ครบ 100% เพื่อไม่ให้สีหน้าตัวละครหาย
+                    spk_prefix = f"{spk_raw}{spk_attrs} " if spk_raw else ""
                     lines[idx] = f"{indent}{spk_prefix}{quote}{escaped}{quote}{trailing}\n"
                     changed_in_file += 1
 

@@ -12,6 +12,7 @@ ATF Ren'Py Universal Places & Items Harvester + AI Classifier
 โดยไม่ทับ Characters เดิมที่มีอยู่แล้ว
 """
 
+import hashlib
 import json
 import os
 import re
@@ -28,7 +29,9 @@ from atf.tools.extract_sfx_and_dic import (
     wait_for_bridge_ready,
 )
 
-_MID_CAP_PHRASE_RE = re.compile(r"(?<!^)(?<!\. )(?<![!?] )\b([A-Z][a-zA-Z0-9']+(?:\s+[A-Z][a-zA-Z0-9']+){0,2})\b")
+_MID_CAP_PHRASE_RE = re.compile(
+    r"(?<!^)(?<!\. )(?<![!?¿¡] )\b([A-Z\u00C0-\u00D6\u00D8-\u00DE][a-zA-Z\u00C0-\u024F0-9']+(?:\s+[A-Z\u00C0-\u00D6\u00D8-\u00DE][a-zA-Z\u00C0-\u024F0-9']+){0,2})\b"
+)
 _PLACE_GRAMMAR_RE = re.compile(
     r"\b(?:in|at|to|from|into|inside|outside|near|on)\s+(?:the|a|an|my|our|this|that)\s+"
     r"([a-z][a-z']{2,16}(?:\s+[a-z][a-z']{2,14})?)\b"
@@ -231,11 +234,14 @@ def run_renpy_extract_places_items(
 
     batch_size = 75
     chunks = [pending[i : i + batch_size] for i in range(0, len(pending), batch_size)]
-    if any(f"ENT_{i+1:02d}" not in completed_batches for i in range(len(chunks))):
+    # ชื่อ batch ผูกกับคำในชุด: checkpoint จากรอบก่อน/เวอร์ชันเกมก่อนต้องไม่ทำให้คำชุดใหม่ถูกข้าม
+    b_ids = [f"ENT_{i:02d}_" + hashlib.sha1("|".join(sorted(c["term"].lower() for c in ch)).encode("utf-8")).hexdigest()[:8]
+             for i, ch in enumerate(chunks, 1)]
+    if any(b not in completed_batches for b in b_ids):
         wait_for_bridge_ready(BRIDGE_URL)
 
     for idx, chunk in enumerate(chunks, 1):
-        b_id = f"ENT_{idx:02d}"
+        b_id = b_ids[idx - 1]
         if b_id in completed_batches:
             continue
         print(f"  [{idx}/{len(chunks)}] 🗺️ กำลังคัดกรอง & แปล Places/Items Batch {b_id} ({len(chunk)} terms)...")

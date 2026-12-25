@@ -184,15 +184,18 @@ def run_audit() -> int:
             "third_person": ["OPT_3RD_1"],
             "ending": ["OPT_END_1", ""],
         },
-        "formality_levels": {
-            "1": {
-                "typical_self": ["OPT_SELF_1"],
-                "typical_target": ["OPT_TGT_1"],
-                "typical_third": ["OPT_3RD_1"],
-                "ending_particles": ["OPT_END_1"],
-            }
+        "ending_registers": {"polite": ["OPT_END_1"], "polite_by_gender": {"MALE": "OPT_END_1"}},
+        "pronoun_space": {
+            "legacy_tag_vectors": {"FORMALITY_1": {"politeness": -2}, "AFF_HOSTILE": {"attitude": -2}},
+            "prototypes": {
+                "self": {"OPT_SELF_1": {"regions": [{"c": {"politeness": -2}, "w": {"politeness": 1}}]},
+                         "OPT_SELF_2": {"regions": [{"c": {"politeness": 2}, "w": {"politeness": 1}}]}},
+                "target": {"OPT_TGT_1": {"regions": [{"c": {"attitude": -2}, "w": {"attitude": 1}}]},
+                           "OPT_TGT_2": {"regions": [{"c": {"attitude": 2}, "w": {"attitude": 1}}]}},
+            },
+            "ending": {"POLITE": {"regions": [{"c": {"politeness": -2}, "w": {"politeness": 1}}]},
+                       "NONE": {"regions": [{"c": {"politeness": 2}, "w": {"politeness": 1}}]}},
         },
-        "pronoun_mapping_rules": [],
     }
     res_custom = resolve_pronouns_from_taxonomy(
         "MALE", "ADULT", "MALE", "ADULT", "SINGULAR", ["ROLE_CON_ENEMY"], "INT_DISTANT", 1,

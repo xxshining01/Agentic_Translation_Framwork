@@ -55,24 +55,6 @@ ROLE_PRIORITY = {
     "Unknown": 99
 }
 
-D_TEXT_TIME_MAP = {
-    "早朝": "เช้าตรู่",
-    "朝": "เช้า",
-    "昼": "กลางวัน",
-    "夕方": "เย็น",
-    "夜": "กลางคืน",
-    "夜中": "กลางดึก"
-}
-
-
-def _resolve_d_text_day(token: str) -> Optional[str]:
-    """Dynamically translates any day marker (e.g. 1日目 -> วันที่ 1, 30日目 -> วันที่ 30)."""
-    m = re.match(r"^(\d+)日目$", token)
-    if m:
-        return f"วันที่ {m.group(1)}"
-    return None
-
-
 class GameDisplayableEngine:
     def __init__(self, game_data_dir: Optional[str] = None):
         self.game_data_dir = game_data_dir
@@ -107,28 +89,6 @@ class GameDisplayableEngine:
             suffix = m.group(3) or ""
             return True, prefix, inner, suffix
         return False, "", text, ""
-
-    @staticmethod
-    def translate_d_text_determinstic(inner_text: str) -> Optional[str]:
-        """
-        Deterministically translates standard RPG Maker date/time indicators:
-        e.g. '1日目　夕方' -> 'วันที่ 1 เย็น'
-        """
-        cleaned = inner_text.replace('\u3000', ' ').strip()
-        parts = cleaned.split()
-        if len(parts) == 2:
-            day_part, time_part = parts[0], parts[1]
-            th_day = _resolve_d_text_day(day_part)
-            th_time = D_TEXT_TIME_MAP.get(time_part)
-            if th_day and th_time:
-                return f"{th_day} {th_time}"
-        elif len(parts) == 1:
-            th_day = _resolve_d_text_day(parts[0])
-            if th_day:
-                return th_day
-            if parts[0] in D_TEXT_TIME_MAP:
-                return D_TEXT_TIME_MAP[parts[0]]
-        return None
 
     def _build_string_roles(self, data: Any, filename: str, roles_map: Dict[str, Set[Tuple[str, str]]], context: str = ""):
         if isinstance(data, dict):

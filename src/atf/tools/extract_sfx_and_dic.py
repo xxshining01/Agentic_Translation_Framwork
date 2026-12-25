@@ -25,6 +25,7 @@ ATF Universal Multilingual SFX & Custom Dictionary Engine (v7.0 - Zero Hardcode)
 
 import argparse
 import csv
+import hashlib
 import html
 import json
 import os
@@ -43,44 +44,33 @@ if sys.stdout and hasattr(sys.stdout, "reconfigure"):
         pass
 
 WORKSPACE_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../.."))
-MANIFEST_PATH = os.path.join(WORKSPACE_ROOT, "data", "project_manifest.json")
+_SRC_DIR = os.path.join(WORKSPACE_ROOT, "src")
+if _SRC_DIR not in sys.path:
+    sys.path.insert(0, _SRC_DIR)
+from atf.core.manifest_loader import get_manifest_path
+MANIFEST_PATH = get_manifest_path(WORKSPACE_ROOT)
 TEMPLATE_SFX_PATH = os.path.join(WORKSPACE_ROOT, "templates", "sfx_glossary.template.json")
 TEMPLATE_DIC_PATH = os.path.join(WORKSPACE_ROOT, "templates", "dic_glossary.template.json")
 BRIDGE_URL = "http://127.0.0.1:8765"
 
-_CTRL_CODE_RE = re.compile(r"\\N[rclr]?<[^>]*>|\\[A-Za-z]+(?:\[\d+\])?|<[^>]+>|\\[!.\^\|><\{\}\$]")
+_CTRL_CODE_RE = re.compile(r"\\N[rclr]?<[^>]*>|\\[A-Za-z]+\d*(?:\[[^\]]*\])?|<[^>]+>|\\[!.\^\|><\{\}\$]")
 _STAR_TAG_RE = re.compile(r"\*([^*\n]{2,36})\*")
-_ELONGATED_LATIN_RE = re.compile(r"\b([A-Za-z]*([A-Za-z])\2{2,}[A-Za-z]*)\b")
-_REDUPLICATED_LAUGH_RE = re.compile(r"\b((?:ha|he|hi|ho|hu|mua|mwa|hm|mm|uh|ah|oh|er|sh|zz){2,}[a-z]*)\b", re.IGNORECASE)
-_LATIN_WORD_RE = re.compile(r"\b([A-Za-z]{3,18})\b")
+_ELONGATED_LATIN_RE = re.compile(r"\b([A-Za-z\u00C0-\u024F]*([A-Za-z\u00C0-\u024F])\2{2,}[A-Za-z\u00C0-\u024F]*)\b")
+_REDUPLICATED_LAUGH_RE = re.compile(r"\b((?:ha|he|hi|ho|hu|ja|je|ji|jo|ju|mua|mwa|hm|mm|uh|ah|oh|er|sh|zz){2,}[a-z\u00C0-\u024F]*)\b", re.IGNORECASE)
+_LATIN_WORD_RE = re.compile(r"\b([A-Za-z\u00C0-\u024F]{3,18})\b")
 _CJK_TERM_RE = re.compile(r"([\u30A0-\u30FF]{2,10}|[\u4E00-\u9FFF]{2,6})")
 _QUOTED_CJK_RE = re.compile(r"「([^」\n]{2,14})」|『([^』\n]{2,14})』")
+DIC_REASONS = ("POLYSEMY", "CONTEXT", "STORY_TERM", "CONSISTENCY", "REGISTER")
 _QUOTED_LATIN_RE = re.compile(r'"([^"\n]{3,28})"')
 
 
-def load_manifest() -> Dict[str, Any]:
-    if os.path.exists(MANIFEST_PATH):
-        with open(MANIFEST_PATH, "r", encoding="utf-8") as f:
-            return json.load(f)
-    return {}
+from atf.core.manifest_loader import load_manifest
 
 
-def load_json_safe(filepath: str) -> Any:
-    if filepath and os.path.exists(filepath):
-        try:
-            with open(filepath, "r", encoding="utf-8-sig") as f:
-                return json.load(f)
-        except Exception:
-            pass
-    return None
+from atf.core.jsonio import atomic_write_json, load_json_safe
 
 
-def atomic_write_json(path: str, payload: Any) -> None:
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(payload, f, ensure_ascii=False, indent=2)
-    os.replace(tmp, path)
+
 
 
 def fold_elongation(text: str) -> str:
@@ -93,85 +83,16 @@ def fold_triple_chars(text: str) -> str:
     return re.sub(r"(.)\1{2,}", r"\1", (text or "").strip().lower())
 
 
-def check_bridge_status(bridge_url: str = BRIDGE_URL) -> Tuple[bool, bool]:
-    try:
-        req = urllib.request.Request(f"{bridge_url}/bridge/status")
-        with urllib.request.urlopen(req, timeout=3) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-            return data.get("status") == "online", bool(data.get("userscript_connected"))
-    except Exception:
-        return False, False
+from atf.core.bridge_client import call_chatgpt_api, check_bridge_status, trigger_new_chat, wait_for_bridge_ready
 
 
-def wait_for_bridge_ready(bridge_url: str = BRIDGE_URL) -> bool:
-    first_notify = True
-    while True:
-        server_ok, script_ok = check_bridge_status(bridge_url)
-        if server_ok and script_ok:
-            print(f"🌐 [ChatGPT Bridge Online] พอร์ต 8765 ({bridge_url}) พร้อมสกัด SFX & Custom Dictionary 100%!\n")
-            return True
-        if first_notify:
-            print("\n" + "=" * 80)
-            if not server_ok:
-                print("⏳ [Waiting for ChatGPT Bridge Server] กรุณารัน: python atf.py bridge")
-            else:
-                print("⏳ [Waiting for ChatGPT Userscript] กรุณาเปิดแท็บ https://chatgpt.com และเปิด Tampermonkey Userscript")
-            print("=" * 80 + "\n")
-            first_notify = False
-        time.sleep(2.0)
 
 
-def trigger_new_chat(bridge_url: str = BRIDGE_URL) -> None:
-    try:
-        req = urllib.request.Request(
-            f"{bridge_url}/v1/bridge/new_chat",
-            data=b"{}",
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=30):
-            print("    [🧹] New Chat initialized. Context refreshed.")
-            time.sleep(2.0)
-    except Exception as e:
-        print(f"    [!] Warning opening new chat: {e}")
 
 
-def call_chatgpt_api(prompt: str, system_prompt: str, bridge_url: str = BRIDGE_URL) -> str:
-    """ส่งคำขอไปยัง ChatGPT Web Bridge โดยไม่กำหนด Timeout (timeout=None ตาม [RULE_SYSTEM_PRINCIPLES])"""
-    payload = json.dumps({
-        "model": "chatgpt-web",
-        "messages": [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": prompt},
-        ],
-    }).encode("utf-8")
 
-    retry_count = 0
-    while True:
-        req = urllib.request.Request(
-            f"{bridge_url}/v1/chat/completions",
-            data=payload,
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=None) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-                choices = data.get("choices", [])
-                if choices and "message" in choices[0]:
-                    return choices[0]["message"].get("content", "")
-                raise RuntimeError(f"Unexpected Bridge response schema: {data}")
-        except urllib.error.HTTPError as e:
-            err_body = e.read().decode("utf-8", errors="ignore")
-            retry_count += 1
-            print(f"⚠️ [Bridge HTTP Error {e.code}] ({err_body[:160]}) -> Emergency New Chat...")
-            trigger_new_chat(bridge_url)
-            time.sleep(45 if e.code == 429 else 10)
-        except Exception as ex:
-            retry_count += 1
-            print(f"⚠️ [Bridge Error]: {ex} -> Emergency New Chat (retry {retry_count})...")
-            trigger_new_chat(bridge_url)
-            time.sleep(5)
+
+
 
 
 def extract_json_object(text: str) -> Dict[str, Any]:
@@ -241,7 +162,41 @@ def extract_json_object(text: str) -> Dict[str, Any]:
     return parsed
 
 
-def load_dialogue_corpus(scenes_path: str, csv_path: str) -> Tuple[List[str], str]:
+def hidden_csv_rows(manifest: Dict[str, Any], csv_path: str) -> Set[int]:
+    """แถว CSV ที่เกมไม่แสดงบนจอ (ชื่อ BGM/ภาพ/อีเวนต์, note) ตามตำแหน่งจริงใน www/data — CSV ที่ไม่มีคอลัมน์ Displayable ก็คัดได้
+    เกม/engine อื่นที่ไม่มีข้อมูลตำแหน่ง คืนเซตว่าง (ใช้ทุกแถวแบบเดิม)"""
+    data_dir = manifest.get("game_data_directory") or ""
+    if str(manifest.get("engine", "")).lower() != "rpgm" or not os.path.isdir(data_dir) or not os.path.exists(csv_path or ""):
+        return set()
+    from atf.rpgm.data_layer import DisplayRules, build_index
+    from atf.tools.rpgm_data import rules_path
+    index = build_index(data_dir, DisplayRules(rules_path(manifest)))
+    hidden: Set[int] = set()
+    with open(csv_path, "r", encoding="utf-8-sig", errors="replace") as f:
+        for line_no, row in enumerate(csv.reader(f), start=1):
+            if line_no == 1 or len(row) < 4 or not row[3].strip().isdigit():
+                continue
+            native = index.get((row[2], int(row[3])))
+            if native and native[0] == row[0].replace("\r\n", "\n") and native[1] == "No":
+                hidden.add(line_no)
+    return hidden
+
+
+def load_plugin_texts(plugins_csv: str) -> List[Tuple[str, str]]:
+    """ข้อความ UI จาก `atf.py plugins --extract` (Displayable=Yes) -> [(text, scene_id)]"""
+    if not plugins_csv or not os.path.exists(plugins_csv):
+        return []
+    out: List[Tuple[str, str]] = []
+    with open(plugins_csv, "r", encoding="utf-8-sig", errors="replace") as f:
+        for row in csv.DictReader(f):
+            txt = (row.get("Original") or "").strip().replace("\n", " ")
+            if txt and not txt.startswith(("{", "[")) and str(row.get("Displayable", "Yes")).strip().lower() != "no":  # ข้าม config JSON
+                out.append((txt, f"plugin:{row.get('Row', '')}"))  # แต่ละรายการนับเป็นคนละจุดที่ปรากฏ
+    return out
+
+
+def load_dialogue_corpus(scenes_path: str, csv_path: str, scene_ids: List[str] = None,
+                         hidden_rows: Set[int] = frozenset()) -> Tuple[List[str], str]:
     """
     โหลดบทสนทนาจริงจาก rpgm_scenes_v5.json (ข้าม SYSTEM_DATABASE & โค้ดเทคนิคอัตโนมัติ)
     หากยังไม่มี Scene Packets ให้ Fallback ไปอ่าน CSV โดยตรง
@@ -253,22 +208,69 @@ def load_dialogue_corpus(scenes_path: str, csv_path: str) -> Tuple[List[str], st
             if pkt.get("packet_type") == "SYSTEM_DATABASE":
                 continue
             for d in pkt.get("dialogues", []):
+                if d.get("csv_row") in hidden_rows:
+                    continue
                 txt = (d.get("clean_text") or d.get("raw_text") or "").strip().replace("\n", " ")
                 if txt:
                     lines.append(txt)
-        if lines:
+                    if scene_ids is not None:
+                        scene_ids.append(str(pkt.get("packet_id") or ""))
+        if len(lines) >= 100:
             return lines, f"Scene Packets ({os.path.basename(scenes_path)})"
 
     if csv_path and os.path.exists(csv_path):
+        seen = set(lines)
         with open(csv_path, "r", encoding="utf-8-sig", errors="replace") as f:
             reader = csv.reader(f)
             next(reader, None)
-            for row in reader:
+            for line_no, row in enumerate(reader, start=2):
+                if line_no in hidden_rows:
+                    continue
                 if row and row[0].strip():
-                    lines.append(row[0].strip().replace("\n", " "))
-        return lines, f"Source CSV ({os.path.basename(csv_path)})"
+                    txt = row[0].strip().replace("\n", " ")
+                    if txt not in seen:
+                        seen.add(txt)
+                        lines.append(txt)
+                        if scene_ids is not None:
+                            scene_ids.append(row[2] if len(row) > 2 else "csv")  # Filename = ขอบเขตฉากที่หยาบที่สุดที่ CSV มี
+        src_lbl = f"Scene Packets + CSV ({os.path.basename(csv_path)})" if scenes_data else f"Source CSV ({os.path.basename(csv_path)})"
+        return lines, src_lbl
+
+    if lines:
+        return lines, f"Scene Packets ({os.path.basename(scenes_path)})"
 
     return [], "None"
+
+
+def load_glossary_renderings(glossary_path: str) -> Dict[str, str]:
+    """{คำต้นฉบับ: คำแปลไทย} จาก Master Glossary ทุกหมวด — ใช้บอก AI ให้คำประสมที่มีคำเหล่านี้แปลตรงกัน"""
+    out: Dict[str, str] = {}
+    for section, sec in (load_json_safe(glossary_path) or {}).items():
+        if section.startswith("_") or not isinstance(sec, dict):
+            continue
+        for k, v in sec.items():
+            if isinstance(v, dict) and str(v.get("th") or "").strip():
+                out[k] = str(v["th"]).strip()
+    return out
+
+
+def related_renderings(term: str, known: Dict[str, str]) -> Dict[str, str]:
+    """คำที่รู้คำแปลแล้ว (glossary/dic) ซึ่งปรากฏอยู่ในคำนี้ เช่น ピカヌの生自画像 -> {ピカヌ: พิคานุ, 生自画像: ...}"""
+    from atf.core.glossary_scanner import term_regex
+    return {k: th for k, th in known.items() if k != term and len(k) >= 2 and th and term_regex(k).search(term)}
+
+
+def find_inconsistent_entries(dic: Dict[str, Any], known: Dict[str, str]) -> List[str]:
+    """คำใน dic ที่มีคำซึ่งรู้คำแปลแล้วอยู่ข้างใน แต่คำแปลของมันไม่มีคำแปลนั้นเลย (เสี่ยงขัดกันตอนแปล)"""
+    issues: List[str] = []
+    for term, v in dic.items():
+        if not isinstance(v, dict) or v.get("source_origin") != "llm_new":
+            continue
+        renders = " ".join([str(v.get("th") or "")] + [str(x) for x in (v.get("contexts") or {}).values()])
+        for part, th in related_renderings(term, known).items():
+            if not any(alt.strip() and alt.strip() in renders for alt in th.split("/")):
+                issues.append(f"{term} ({v.get('th')}) มี {part} แต่ไม่ได้ใช้คำแปล '{th}'")
+    return issues
 
 
 def load_known_entity_exclusions(glossary_path: str, alias_mapping_path: str) -> Set[str]:
@@ -276,8 +278,9 @@ def load_known_entity_exclusions(glossary_path: str, alias_mapping_path: str) ->
     excluded: Set[str] = set()
     gdata = load_json_safe(glossary_path) or {}
     if isinstance(gdata, dict):
-        for section in ("Characters", "Places", "Items", "Skills"):
-            sec_dict = gdata.get(section, {})
+        for section, sec_dict in gdata.items():
+            if section.startswith("_"):
+                continue
             if isinstance(sec_dict, dict):
                 for k, v in sec_dict.items():
                     if k and isinstance(k, str):
@@ -476,114 +479,179 @@ def harvest_grounded_sfx_candidates(
     return template_matched, candidates
 
 
+_JA_TEXT_RE = re.compile(r"[\u3040-\u30ff]")
+_JA_CONTENT_POS = ("名詞", "動詞", "形容詞", "形状詞")
+_sudachi_tok = None
+
+
+def _sudachi():
+    """Tokenizer ภาษาญี่ปุ่น (ถ้าติดตั้ง sudachipy) — None = ใช้ regex แบบเดิม"""
+    global _sudachi_tok
+    if _sudachi_tok is None:
+        try:
+            from sudachipy import dictionary as sd_dict
+            _sudachi_tok = sd_dict.Dictionary().create()
+        except Exception:  # shortcut: ไม่มี sudachipy/พจนานุกรม -> ใช้ regex คันจิ/คาตาคานะ ที่ตัดคำไม่แม่น (เสียคำอย่าง 着替え)
+            _sudachi_tok = False
+    return _sudachi_tok or None
+
+
+def extract_terms(text: str, compounds: Set[str] = None, surfaces: Dict[str, Set[str]] = None) -> List[str]:
+    """คำเนื้อหา (รูปพจนานุกรม) + คำนามประสมที่ติดกัน (淫乱度上昇, ケツ穴) จากข้อความ 1 บรรทัด"""
+    tok = _sudachi() if _JA_TEXT_RE.search(text) else None
+    if tok is None:
+        return [w.lower() for w in _LATIN_WORD_RE.findall(text)] + _CJK_TERM_RE.findall(text)
+    from sudachipy import tokenizer as sd_tok
+    terms: List[str] = []
+    run: List[str] = []
+    for m in list(tok.tokenize(text, sd_tok.Tokenizer.SplitMode.C)) + [None]:
+        pos = m.part_of_speech() if m is not None else ("",)
+        is_noun = pos[0] == "名詞" and pos[1] not in ("数詞", "固有名詞")
+        if is_noun:
+            run.append(m.surface())
+        else:
+            if len(run) >= 2 and re.fullmatch(r"[\w\u30fc]+", "".join(run)):  # ไม่เอาก้อนสัญลักษณ์อย่าง ッ❤❤）
+                terms.append("".join(run))
+                if compounds is not None:
+                    compounds.add(terms[-1])
+            run = []
+        if m is None or pos[0] not in _JA_CONTENT_POS or pos[1] in ("数詞", "固有名詞") or "非自立可能" in pos:
+            continue
+        form = m.dictionary_form()
+        if any(ch.isalpha() for ch in form) and (len(form) >= 2 or re.match(r"[\u4e00-\u9fff]", form)):
+            terms.append(form)
+            if surfaces is not None and m.surface() != form and len(m.surface()) >= 2:
+                surfaces.setdefault(form, set()).add(m.surface())
+    return terms
+
+
 def harvest_grounded_dic_candidates(
     dialogue_lines: List[str],
     known_entities_low: Set[str],
     template_dic: Dict[str, Any],
-    max_words: int = 550,
+    max_words: int = 600,
     max_quoted: int = 40,
+    scene_ids: List[str] = None,
 ) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
     """
-    Stage 1B (Universal Grounded Custom Dictionary Harvester - Zero Hardcode):
-    1. จับคู่แม่แบบ templates/dic_glossary.template.json เฉพาะคำที่พบจริงในเกม (freq > 0) เท่านั้น!
-    2. สกัดวลีในเครื่องหมายคำพูด (「...」, 『...』, "...") ที่ปรากฏซ้ำ >= 2 ครั้ง
-    3. สกัดคำเนื้อหาความถี่สูง (Latin / CJK) ที่ปรากฏจริงในบทสนทนา (>= 8 ครั้ง) พร้อมประโยคตัวอย่างจริง
-       เพื่อให้ Stage 2 LLM คัดเฉพาะ Adult Lexicon, Slang, Profanity, Lore และ Idiomatic Traps
+    Stage 1B: หาคำที่ "อาจ" ต้องคุมคำแปล ให้ Stage 2 (AI) ตัดสินตามเกณฑ์ใน build_dic_llm_prompt
+    1. Template: เฉพาะคำที่พบจริงแบบไม่ชนข้างในคำอื่น (term_regex เดียวกับตอนแปล: クリ ไม่นับ クリア)
+    2. วลีในเครื่องหมายคำพูดที่ปรากฏซ้ำ >= 2 ครั้ง
+    3. คำที่กระจายหลายฉาก (เสี่ยงแปลไม่ตรงกันข้ามฉาก): คำเดี่ยว >= 3 ฉาก, คำนามประสม >= 2 ฉาก
+       พร้อมประโยคตัวอย่างจากฉากต่างกันสูงสุด 3 ประโยค ให้ AI เห็นว่าคำนี้มีหลายความหมาย/หลายบริบทหรือไม่
     """
-    # 1. Template Matches (Strict freq > 0, Case-Insensitive — ห้ามก๊อปคำจากเกมภาษาอื่นที่ freq == 0 เด็ดขาด!)
+    from atf.core.glossary_scanner import term_regex
+
+    scene_ids = scene_ids if scene_ids is not None and len(scene_ids) == len(dialogue_lines) else [str(i) for i in range(len(dialogue_lines))]
+    bodies = [_STAR_TAG_RE.sub(" ", _CTRL_CODE_RE.sub(" ", ln)) for ln in dialogue_lines]
+
     template_matched: Dict[str, Any] = {}
-    tmpl_counts: Counter = Counter()
-    dialogue_lines_low = [ln.lower() for ln in dialogue_lines]
-    dic_keys_low = [(t_key, t_key.lower()) for t_key in template_dic if t_key]
-    for line_low in dialogue_lines_low:
-        for t_key, t_low in dic_keys_low:
-            if t_low in line_low:
-                tmpl_counts[t_key] += 1
-    for t_key, cnt in tmpl_counts.items():
+    for t_key, t_val in template_dic.items():
+        if not t_key or not isinstance(t_val, dict):
+            continue
+        rx = term_regex(t_key)
+        cnt = sum(1 for body in bodies if rx.search(body))
         if cnt > 0:
-            entry = dict(template_dic[t_key])
+            entry = dict(t_val)
             entry["frequency"] = cnt
             entry["source_origin"] = "template"
             template_matched[t_key] = entry
 
     word_counts: Counter = Counter()
+    word_scenes: Dict[str, Set[str]] = defaultdict(set)
     word_samples: Dict[str, List[str]] = defaultdict(list)
+    compounds: Set[str] = set()
+    surfaces: Dict[str, Set[str]] = {}
     quoted_counts: Counter = Counter()
     quoted_samples: Dict[str, List[str]] = defaultdict(list)
 
-    for line in dialogue_lines:
-        body = _CTRL_CODE_RE.sub(" ", line)
-        body_no_star = _STAR_TAG_RE.sub(" ", body)
-
-        # Quoted terms (CJK & Latin)
-        for m in _QUOTED_CJK_RE.findall(body_no_star):
+    for line, body, sid in zip(dialogue_lines, bodies, scene_ids):
+        for m in _QUOTED_CJK_RE.findall(body):
             q = (m[0] or m[1]).strip()
             if q and q.lower() not in known_entities_low and not re.search(r"[\.!\?]", q):
                 quoted_counts[q] += 1
                 if len(quoted_samples[q]) < 2:
-                    quoted_samples[q].append(line[:150])
-        for q_raw in _QUOTED_LATIN_RE.findall(body_no_star):
+                    quoted_samples[q].append(body.strip()[:150])
+        for q_raw in _QUOTED_LATIN_RE.findall(body):
             q = q_raw.strip()
-            w_cnt = len(q.split())
-            if 1 <= w_cnt <= 3 and q.lower() not in known_entities_low and not re.search(r"[.!?,]", q):
+            if re.fullmatch(r"[A-Za-z\u00C0-\u024F][A-Za-z\u00C0-\u024F' -]*", q) and len(q.split()) <= 3 and q.lower() not in known_entities_low:
                 quoted_counts[q] += 1
                 if len(quoted_samples[q]) < 2:
-                    quoted_samples[q].append(line[:150])
+                    quoted_samples[q].append(body.strip()[:150])
 
-        seen_in_line: Set[str] = set()
-        for tok in _LATIN_WORD_RE.findall(body_no_star):
-            wl = tok.lower()
-            if wl in known_entities_low or re.search(r"(.)\1{2,}", wl):
+        for term in dict.fromkeys(extract_terms(body, compounds, surfaces)):
+            if term.lower() in known_entities_low or re.search(r"(.)\1{2,}", term):
                 continue
-            word_counts[wl] += 1
-            if wl not in seen_in_line:
-                seen_in_line.add(wl)
-                if len(word_samples[wl]) < 2:
-                    word_samples[wl].append(line[:150])
-
-        for tok in _CJK_TERM_RE.findall(body_no_star):
-            if tok.lower() in known_entities_low:
-                continue
-            word_counts[tok] += 1
-            if tok not in seen_in_line:
-                seen_in_line.add(tok)
-                if len(word_samples[tok]) < 2:
-                    word_samples[tok].append(line[:150])
+            word_counts[term] += 1
+            if sid not in word_scenes[term] and len(word_samples[term]) < 3:
+                word_samples[term].append(body.strip()[:150])
+            word_scenes[term].add(sid)
 
     candidates: List[Dict[str, Any]] = []
     seen_terms_low: Set[str] = {k.lower() for k in template_matched}
 
-    # เพิ่ม Quoted Phrases ที่ปรากฏ >= 2 ครั้งก่อน
     for q_term, cnt in quoted_counts.most_common(max_quoted):
         if cnt < 2 or q_term.lower() in seen_terms_low:
             continue
         seen_terms_low.add(q_term.lower())
-        candidates.append({
-            "term": q_term,
-            "source_kind": "quoted_phrase",
-            "frequency": cnt,
-            "samples": quoted_samples[q_term][:2],
-        })
+        candidates.append({"term": q_term, "source_kind": "quoted_phrase", "frequency": cnt, "samples": quoted_samples[q_term][:2]})
 
-    # เพิ่ม High-Frequency Content Words จาก Corpus (freq >= 8, เรียงจากความถี่สูงสุด)
-    added_words = 0
-    for w_term, cnt in word_counts.most_common(max_words * 2):
-        if cnt < 8:
-            break
-        if w_term.lower() in seen_terms_low:
-            continue
-        seen_terms_low.add(w_term.lower())
+    def spread(t: str) -> int:
+        return len(word_scenes[t])
+
+    picked = [t for t in word_counts if spread(t) >= (2 if t in compounds else 3) and t.lower() not in seen_terms_low]
+    # shortcut: เกมใหญ่ตัดที่ max_words คำที่กระจายมากสุด — ถ้าพบว่าตกหล่นให้เพิ่ม max_words
+    for t in sorted(picked, key=lambda t: (-spread(t), -word_counts[t], t))[:max_words]:
         candidates.append({
-            "term": w_term,
+            "term": t,
             "source_kind": "corpus_term",
-            "frequency": cnt,
-            "samples": word_samples[w_term][:1],
+            "frequency": word_counts[t],
+            "scenes": spread(t),
+            "samples": word_samples[t][:3],
+            **({"variants": sorted(surfaces[t])[:8]} if surfaces.get(t) else {}),
         })
-        added_words += 1
-        if added_words >= max_words:
-            break
-
     return template_matched, candidates
+
+
+def build_dic_llm_prompt(chunk: List[Dict[str, Any]]) -> Tuple[str, str]:
+    system_prompt = """You are the ATF Lead Video Game Localization Lexicographer (source -> Thai).
+Each input term comes from the ACTUAL game script with its frequency, the number of scenes it appears in, and sample lines from DIFFERENT scenes.
+Select ONLY terms whose Thai translation must be fixed in advance, because an unguided translator working scene by scene would likely get them wrong or inconsistent. A term qualifies for exactly one of these reasons:
+- POLYSEMY: the samples show the term carries different meanings here, and each meaning needs a different Thai word.
+- CONTEXT: one meaning, but the right Thai wording changes with the situation (who speaks, register, scene type).
+- STORY_TERM: the term has a special meaning or rendering in THIS game (a mechanic, stat, location type, title, recurring in-world name or catchphrase), or a game-genre convention that differs from the dictionary meaning (e.g. card-game "Battle" -> "แบทเทิล", not "การต่อสู้").
+- CONSISTENCY: a recurring, characteristic expression (several scenes) with several plausible Thai renderings, where switching between them would read as inconsistent.
+- REGISTER: adult anatomy/acts, slang, profanity or insults that translators tend to sanitize; fix a natural, non-evasive Thai word.
+REJECT every term that a competent translator renders correctly and consistently without guidance: ordinary words with one obvious Thai translation (today, work, prepare, tired, wait, really, time...), even when frequent.
+Do NOT invent terms that are not in the input list.
+Output ONLY one raw JSON object (no markdown, no commentary):
+{
+  "dictionary": {
+    "<EXACT_TERM_FROM_INPUT>": {
+      "source": "<exact term>",
+      "reason": "POLYSEMY" | "CONTEXT" | "STORY_TERM" | "CONSISTENCY" | "REGISTER",
+      "scope": "game" | "universal",
+      "th": "<primary Thai rendering>",
+      "category": "<short category, e.g. Game Mechanic / Lore, Adult / Anatomy, Slang / Profanity, Expression>",
+      "contexts": {"<when (short Thai description)>": "<Thai rendering>"},
+      "prohibited": ["<wrong/awkward/over-sanitized renderings to forbid>"],
+      "notes": "<brief Thai guidance>"
+    }
+  }
+}
+- POLYSEMY and CONTEXT entries MUST list at least 2 contexts, each tied to the situation in the samples.
+- scope "universal" ONLY when the rendering is correct in ANY game (generic adult/slang vocabulary); everything tied to this game's story or mechanics is "game".
+- `known_parts` = parts of the term whose Thai is already fixed (glossary or earlier entries): reuse exactly that Thai for the part.
+- Related terms in this list (one contains another, e.g. X and "Y's X") must render their shared part identically.
+- Skip a term that is just an inflected, elongated or extended form of another listed or known term when that term's rendering already covers it (e.g. an elongated moan of a verb that is already listed).
+- When no term qualifies, return exactly {"dictionary": {}, "note": "no qualifying terms in this batch"} (never a bare empty object)."""
+
+    user_prompt = (
+        f"Review these {len(chunk)} terms from the actual script and return ONLY the ones that qualify:\n\n"
+        + json.dumps(chunk, ensure_ascii=False, indent=2)
+        + "\n\nReturn ONLY the raw JSON object."
+    )
+    return system_prompt, user_prompt
 
 
 def normalize_sfx_wrapper_symmetry(source_term: str, raw_val: str) -> str:
@@ -635,51 +703,12 @@ CRITICAL WRAPPER SYMMETRY INVARIANT (1:1 ASTERISK RULE):
       "prohibited": ["<clunky meta-prose or literal transliteration to forbid>"]
     }
   }
-}"""
+}
+If no pattern qualifies, return exactly {"sfx_lexicon": {}, "note": "no qualifying patterns in this batch"} (never a bare empty object)."""
 
     user_prompt = (
         f"Classify each of the {len(chunk)} harvested items as 'onomatopoeia' or 'stage_action' and produce contextual Thai rules "
         f"(preserving exact 1:1 *...* wrapper symmetry; skip non-SFX placeholders):\n\n"
-        + json.dumps(chunk, ensure_ascii=False, indent=2)
-        + "\n\nReturn ONLY the raw JSON object."
-    )
-    return system_prompt, user_prompt
-
-
-def build_dic_llm_prompt(chunk: List[Dict[str, Any]]) -> Tuple[str, str]:
-    system_prompt = """You are the ATF Lead Video Game Localization Lexicographer & Adult/Slang Terminology Curator.
-Your mission is to inspect high-frequency words and phrases harvested from an ACTUAL game script and select ONLY high-value terms that belong in `dic_glossary.json` (Custom Dictionary, Adult Lexicon, Slang, Profanity, Recurring Fetish/Role Titles, Game Mechanics, and Idiomatic Localization Traps).
-
-CRITICAL INVARIANTS:
-1. STRICT SELECTIVITY — SKIP ALL ordinary everyday words (pronouns, auxiliary verbs, basic adjectives, common nouns like "really", "home", "night", "people", "thank", "work", "ready", "maybe", "today", "something", etc.).
-2. SELECT ONLY terms that require consistent, bold, non-evasive Thai localization across the entire game:
-   - Adult / Anatomy (explicit genitalia & erotic body terms -> raw natural Thai equivalents, NO clinical euphemisms!)
-   - Adult / Action & Climax (sexual acts, oral, penetration, climax/orgasm verbs & nouns -> explicit natural Thai, NO evasive dodging!)
-   - Adult / Role & Fetish Titles (e.g. Mistress, Goddess, Slave, Mommy, Daddy, Master, Pet when used as recurring relationship/fetish titles)
-   - Slang / Profanity / Insults (vulgar curses, sharp slang, idiomatic insults that LLMs tend to over-sanitize)
-   - Game Mechanic / Lore / Quoted Special Terms (recurring system/story terms unique to this game)
-3. Zero Evasion & Natural Thai Register:
-   - Provide the exact primary Thai term (`th`), contextual variations (`contexts`), and awkward/clinical/censored translations to forbid (`prohibited`).
-   - Do NOT invent terms that are NOT in the input list.
-4. Output ONLY a single raw JSON object with key "dictionary" (no markdown fences, no commentary):
-{
-  "dictionary": {
-    "<EXACT_TERM_FROM_INPUT>": {
-      "source": "<exact term from input>",
-      "th": "<primary natural Thai translation>",
-      "category": "Adult / Anatomy" | "Adult / Action" | "Adult / Climax" | "Adult / Role & Fetish" | "Slang / Profanity" | "Game Mechanic / Lore",
-      "contexts": {
-        "<context_key (คำอธิบายบริบทภาษาไทยสั้นๆ)>": "<natural Thai translation(s)>"
-      },
-      "prohibited": ["<clinical, awkward, literal, or over-sanitized translations to forbid>"],
-      "notes": "<brief Thai localization guidance>"
-    }
-  }
-}"""
-
-    user_prompt = (
-        f"Filter the {len(chunk)} actual-script terms below and return ONLY the high-value terms that belong in dic_glossary.json "
-        f"(ignore all ordinary everyday words):\n\n"
         + json.dumps(chunk, ensure_ascii=False, indent=2)
         + "\n\nReturn ONLY the raw JSON object."
     )
@@ -796,6 +825,9 @@ def promote_universal_entries_to_templates(
         # ไม่ promote ชื่อเกม / Lore เฉพาะเรื่องเข้า Template สากล
         if any(x in cat for x in ("lore", "game mechanic", "title", "proper noun")):
             continue
+        # คำจาก AI ต้องถูกระบุ scope=universal (เดิม promote ทุกคำ ทำให้คำทั่วไปอย่าง boy/second ติดคำแปลตายตัวข้ามเกม)
+        if v.get("source_origin") == "llm_new" and v.get("scope") != "universal":
+            continue
         clean_v = {ck: cv for ck, cv in v.items() if ck not in ("frequency", "samples", "source_origin")}
         matched_k = k if k in t_dic_map else dic_low_idx.get(k.lower())
         if matched_k is not None:
@@ -821,7 +853,7 @@ def extract_sfx_and_dic(
     dic_only: bool = False,
     promote_to_template: bool = False,
     sfx_batch_size: int = 35,
-    dic_batch_size: int = 120,
+    dic_batch_size: int = 60,
 ) -> None:
     manifest = load_manifest()
     csv_path = manifest.get("raw_pre_csv") or manifest.get("output_processed_csv", "")
@@ -849,7 +881,20 @@ def extract_sfx_and_dic(
     print("   (Template-First Grounded + Onomatopoeia vs Stage-Action + 1:1 *...*)")
     print("=" * 80)
 
-    dialogue_lines, corpus_source = load_dialogue_corpus(scenes_path, csv_path)
+    scene_ids: List[str] = []
+    hidden_rows = hidden_csv_rows(manifest, csv_path)
+    dialogue_lines, corpus_source = load_dialogue_corpus(scenes_path, csv_path, scene_ids, hidden_rows)
+    plugins_csv = manifest.get("output_plugins_csv") or ""
+    plugin_texts = load_plugin_texts(plugins_csv)
+    for txt, sid in plugin_texts:
+        dialogue_lines.append(txt)
+        scene_ids.append(sid)
+    if hidden_rows:
+        print(f"[*] Hidden CSV Rows      : {len(hidden_rows):,} แถวที่เกมไม่แสดงบนจอ (ชื่อ BGM/ภาพ/อีเวนต์, note) ถูกตัดออกจากคลังคำ")
+    if plugin_texts:
+        print(f"[*] Plugin UI Texts      : {len(plugin_texts):,} ข้อความจาก {os.path.basename(plugins_csv)}")
+    elif str(manifest.get("engine", "")).lower() == "rpgm":
+        print("[!] ยังไม่มีข้อความจากปลั๊กอิน: รัน 'python atf.py plugins --extract' ก่อน เพื่อไม่ให้ศัพท์ใน UI ของปลั๊กอินตกหล่น")
     if not dialogue_lines:
         print(f"❌ [Error] ไม่พบข้อมูลบทสนทนาใน {scenes_path} หรือ {csv_path}")
         sys.exit(1)
@@ -873,6 +918,7 @@ def extract_sfx_and_dic(
         dialogue_lines,
         known_entities_low,
         dic_template_doc.get("dictionary", {}),
+        scene_ids=scene_ids,
     )
 
     print(f"\n[✔] Stage 1 SFX Harvest  : {len(tmpl_sfx_matched)} template match(es) (freq>0) + {len(sfx_candidates)} script SFX/action candidate(s)")
@@ -896,12 +942,13 @@ def extract_sfx_and_dic(
                 final_sfx[k] = v
 
     if not reset_dic:
+        from atf.core.glossary_scanner import term_regex
         existing_dic_doc = load_json_safe(output_dic_path) or {}
         pruned_stale_dic = 0
         for k, v in (existing_dic_doc.get("dictionary") or {}).items():
             if not isinstance(v, dict):
                 continue
-            if v.get("manual") or any(k.lower() in ln.lower() for ln in dialogue_lines):
+            if v.get("manual") or any(term_regex(w).search(ln) for w in [k] + list(v.get("variants") or []) for ln in dialogue_lines):
                 final_dic[k] = v
             else:
                 pruned_stale_dic += 1
@@ -947,18 +994,23 @@ def extract_sfx_and_dic(
         print("👉 รัน 'python atf.py prepare-sfx-dic' (โดยไม่ใส่ --offline) เพื่อส่งให้ ChatGPT คัดกรองและสร้างคำแปลไทยครบ 100%!\n")
         return
 
+    for g_term in [k for k in final_dic if k in load_glossary_renderings(glossary_path)]:
+        final_dic.pop(g_term)  # glossary คือคำแปลหลัก: คำเดียวกันใน dic จะซ้อนและอาจขัดกันตอนแปล
     # 2. โหลด Checkpoint (รองรับการรีเซ็ตเฉพาะ SFX หรือเฉพาะ DIC เมื่อสั่ง --sfx-only --fresh / --dic-only --fresh)
     completed_batches: Set[str] = set()
     if os.path.exists(checkpoint_path):
         cp = load_json_safe(checkpoint_path) or {}
-        if str(cp.get("version", "")) in ("7.0", "7.1"):
+        cp_ver = str(cp.get("version", ""))
+        if cp_ver in ("7.0", "7.1", "7.2"):
             prev_completed = set(cp.get("completed_batches", []))
             if not reset_sfx:
                 completed_batches.update(b for b in prev_completed if b.startswith("SFX_"))
                 final_sfx.update(cp.get("sfx_lexicon", {}))
-            if not reset_dic:
+            if not reset_dic and cp_ver == "7.2":  # ชุดคำ DIC ก่อน 7.2 มาจากตัวสกัดแบบเก่า: batch id ไม่ตรงกัน
                 completed_batches.update(b for b in prev_completed if b.startswith("DIC_"))
-                final_dic.update(cp.get("dictionary", {}))
+                for ck, cv in (cp.get("dictionary") or {}).items():
+                    if not (isinstance(final_dic.get(ck), dict) and final_dic[ck].get("manual")):  # ไม่ทับคำที่แก้มือ
+                        final_dic[ck] = cv
             if completed_batches:
                 print(f"📂 [Checkpoint Resumed] ผ่านแล้ว {len(completed_batches)} batch(es)")
 
@@ -996,7 +1048,7 @@ def extract_sfx_and_dic(
                 "dictionary": final_dic,
             })
         atomic_write_json(checkpoint_path, {
-            "version": "7.0",
+            "version": "7.2",
             "last_updated": time.time(),
             "completed_batches": sorted(list(completed_batches)),
             "sfx_lexicon": final_sfx,
@@ -1044,15 +1096,25 @@ def extract_sfx_and_dic(
     sfx_pending_items = [c for c in sfx_candidates if c["term"].lower() not in final_sfx_low] if not dic_only else []
     dic_pending_items = [c for c in dic_candidates if c["term"].lower() not in final_dic_low] if not sfx_only else []
 
+    glossary_th = load_glossary_renderings(glossary_path)
+    # คำที่ซ้อนกัน (生自画像 / ピカヌの生自画像, イク / イクッ) ให้อยู่ batch เดียวกัน: เรียงตามคำที่สั้นที่สุดที่อยู่ในคำนั้น
+    pending_terms = [c["term"] for c in dic_pending_items]
+    def family_root(t: str) -> str:
+        roots = [o for o in pending_terms if o != t and len(o) >= 2 and o in t]
+        return min(roots, key=len) if roots else t
+    dic_pending_items.sort(key=lambda c: (family_root(c["term"]), len(c["term"])))
     sfx_chunks = [sfx_pending_items[i : i + sfx_batch_size] for i in range(0, len(sfx_pending_items), sfx_batch_size)]
     dic_chunks = [dic_pending_items[i : i + dic_batch_size] for i in range(0, len(dic_pending_items), dic_batch_size)]
 
     sfx_lookup = {c["term"].lower(): c for c in sfx_candidates}
     dic_lookup = {c["term"].lower(): c for c in dic_candidates}
 
-    need_bridge = any(f"SFX_{i+1:02d}" not in completed_batches for i in range(len(sfx_chunks))) or any(
-        f"DIC_{i+1:02d}" not in completed_batches for i in range(len(dic_chunks))
-    )
+    # ชื่อ batch ผูกกับคำในชุด: checkpoint จากรอบก่อน/เวอร์ชันเกมก่อนต้องไม่ทำให้คำชุดใหม่ถูกข้าม
+    def _chunk_id(prefix: str, idx: int, chunk: List[Dict[str, Any]]) -> str:
+        return f"{prefix}_{idx:02d}_" + hashlib.sha1("|".join(sorted(c["term"].lower() for c in chunk)).encode("utf-8")).hexdigest()[:8]
+    sfx_ids = [_chunk_id("SFX", i, ch) for i, ch in enumerate(sfx_chunks, 1)]
+    dic_ids = [_chunk_id("DIC", i, ch) for i, ch in enumerate(dic_chunks, 1)]
+    need_bridge = any(b not in completed_batches for b in sfx_ids + dic_ids)
     if need_bridge:
         wait_for_bridge_ready(BRIDGE_URL)
 
@@ -1064,7 +1126,7 @@ def extract_sfx_and_dic(
         print(f"🔊 [STAGE 2A: SFX CALIBRATION] กำลังสังเคราะห์ sfx_glossary.json ({len(sfx_chunks)} batches / {len(sfx_pending_items)} candidates)")
         print("-" * 80)
         for idx, chunk in enumerate(sfx_chunks, start=1):
-            b_id = f"SFX_{idx:02d}"
+            b_id = sfx_ids[idx - 1]
             if b_id in completed_batches:
                 continue
             print(f"  [{idx}/{len(sfx_chunks)}] 🔊 กำลังวิเคราะห์ SFX Batch {b_id} ({len(chunk)} patterns)...")
@@ -1121,41 +1183,67 @@ def extract_sfx_and_dic(
             print(f"      ✅ [SFX OK] คัดเลือกเสียง SFX ได้ {added_here} รายการ (สะสมทั้งหมด {len(final_sfx)} patterns)")
 
     # --- Stage 2B: Custom Dictionary & Adult/Slang Lexicon Curation ---
+    rejected_dic: List[str] = []
     if dic_chunks:
         print("\n" + "-" * 80)
         print(f"📚 [STAGE 2B: CUSTOM DICTIONARY] กำลังคัดกรอง dic_glossary.json ({len(dic_chunks)} batches / {len(dic_pending_items)} candidates)")
         print("-" * 80)
         for idx, chunk in enumerate(dic_chunks, start=1):
-            b_id = f"DIC_{idx:02d}"
+            b_id = dic_ids[idx - 1]
             if b_id in completed_batches:
                 continue
             print(f"  [{idx}/{len(dic_chunks)}] 📚 กำลังคัดกรอง Dictionary Batch {b_id} ({len(chunk)} terms)...")
+            known_now = dict(glossary_th, **{k: str(v.get("th") or "") for k, v in final_dic.items() if isinstance(v, dict)})
+            for c in chunk:
+                rel = related_renderings(c["term"], known_now)
+                if rel:
+                    c["known_parts"] = rel
             res_map = process_llm_batch_no_skip(b_id, chunk, build_dic_llm_prompt, "dictionary", BRIDGE_URL, chat_state)
             added_here = 0
             for k, v in res_map.items():
                 if not isinstance(v, dict) or not v.get("th"):
                     continue
                 orig = dic_lookup.get(k.strip().lower())
-                if not orig:
-                    # ป้องกัน LLM แต่งคำที่ไม่ได้ปรากฏในชุดที่ส่งไป (Zero Hallucination)
+                if not orig or orig["term"] in glossary_th:
+                    # ป้องกัน LLM แต่งคำที่ไม่ได้ปรากฏในชุดที่ส่งไป (Zero Hallucination) และไม่ซ้ำคำที่ glossary กำหนดไว้แล้ว
                     continue
                 canon_k = orig["term"]
+                reason = str(v.get("reason", "")).strip().upper()
+                ctx = v.get("contexts", {}) if isinstance(v.get("contexts"), dict) else {}
+                if reason not in DIC_REASONS or (reason in ("POLYSEMY", "CONTEXT") and len(ctx) < 2):
+                    rejected_dic.append(f"{canon_k} ({reason or 'no reason'}, {len(ctx)} contexts)")
+                    continue
                 final_dic[canon_k] = {
                     "source_origin": "llm_new",
                     "source": canon_k,
+                    "reason": reason,
+                    "scope": "universal" if str(v.get("scope", "")).strip().lower() == "universal" else "game",
                     "th": str(v.get("th", "")).strip(),
                     "category": str(v.get("category", "Slang / Special Term")).strip(),
-                    "contexts": v.get("contexts", {}) if isinstance(v.get("contexts"), dict) else {},
+                    "contexts": ctx,
                     "prohibited": v.get("prohibited", []) if isinstance(v.get("prohibited"), list) else [],
                     "notes": str(v.get("notes", "")).strip(),
                     "frequency": orig["frequency"],
+                    **({"variants": orig["variants"]} if orig.get("variants") else {}),
                 }
                 added_here += 1
             completed_batches.add(b_id)
             save_outputs_and_checkpoint()
             print(f"      ✅ [DIC OK] คัดเลือกศัพท์เฉพาะ/สแลงได้ {added_here} คำ (สะสมทั้งหมด {len(final_dic)} คำ)")
 
+    for g_term in [k for k in final_dic if k in glossary_th]:
+        final_dic.pop(g_term)  # รวมคำจาก checkpoint เก่าที่ glossary มีอยู่แล้ว
+    for k, v in final_dic.items():
+        if isinstance(v, dict) and not v.get("variants") and dic_lookup.get(k.lower(), {}).get("variants"):
+            v["variants"] = dic_lookup[k.lower()]["variants"]
     save_outputs_and_checkpoint()
+    inconsistent = find_inconsistent_entries(final_dic, dict(glossary_th, **{k: str(v.get("th") or "") for k, v in final_dic.items() if isinstance(v, dict)}))
+    if inconsistent:
+        with open(review_md_path, "a", encoding="utf-8") as rf:
+            rf.write("\n\n## ⚠️ คำแปลไม่สอดคล้องกับคำที่อยู่ข้างใน (ตรวจ/แก้ก่อนแปล)\n" + "\n".join(f"- {x}" for x in inconsistent) + "\n")
+        print(f"⚠️ [Dic Consistency] {len(inconsistent)} คำมีคำแปลไม่ตรงกับคำที่อยู่ข้างใน — ดูท้ายไฟล์ {os.path.basename(review_md_path)}")
+    if rejected_dic:
+        print(f"🧹 [Dic Filter] ไม่รับ {len(rejected_dic)} คำที่ AI ส่งมาโดยไม่มีเหตุผลตามเกณฑ์ หรือหลายความหมายแต่ให้บริบทไม่ถึง 2: {', '.join(rejected_dic[:20])}")
 
     print("\n" + "=" * 80)
     print("🎉 [SFX & Custom Dictionary Complete] สกัดและคัดกรองข้อมูลจากสคริปต์เกมจริงสำเร็จ 100%!")
